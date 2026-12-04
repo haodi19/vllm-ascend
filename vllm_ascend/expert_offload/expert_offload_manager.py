@@ -1868,7 +1868,8 @@ class ExpertOffloadManager:
                         scoring_func: str = "softmax",
                         e_score_correction_bias: torch.Tensor | None = None,
                         routed_scaling_factor: float = 1.0,
-                        is_hash_routed: bool = False) -> int:
+                        is_hash_routed: bool = False,
+                        before_weight_wait=None) -> int:
         """Incrementally page in needed experts, overwriting unused slots.
 
         Routes to prefill pool (full-overwrite) when num_tokens exceeds
@@ -2058,6 +2059,7 @@ class ExpertOffloadManager:
                 current_compute_stream,
                 self._update_weights_guarded,
                 args,
+                before_wait=before_weight_wait,
             )
         else:
             self._update_weights_guarded(args)
@@ -3126,12 +3128,16 @@ class ExpertOffloadManager:
                 "[EXPERT-OFFLOAD] %s host callback keeps failing; further "
                 "tracebacks suppressed", where)
 
-    def _launch_offload_callback(self, stream, callback, args):
+    def _launch_offload_callback(self, stream, callback, args, before_wait=None):
         dispatcher = getattr(self, '_host_dispatcher', None)
         if dispatcher is None:
+            if before_wait is not None:
+                raise RuntimeError('input overlap requires native MTE')
             torch_npu.npu._launch_host_func(stream, callback, args)
-        else:
+        elif before_wait is None:
             dispatcher.launch(stream, callback, args)
+        else:
+            dispatcher.launch(stream, callback, args, before_wait=before_wait)
 
     def _update_weights_guarded(self, args):
         """_update_weights, with the report-thread exception made visible."""

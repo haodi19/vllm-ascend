@@ -21,6 +21,21 @@ spec.loader.exec_module(runner)
 
 
 class NativeRunnerTests(unittest.TestCase):
+    def test_overlap_controls_are_independent_and_do_not_enable_pipeline(self):
+        source = (ROOT / "script/test_graph2.sh").read_text(encoding="utf-8")
+        for cap in (1, 2):
+            for overlap in (False, True):
+                cmd = runner.service_command(
+                    source, "native", Path("test.so"), 8156, prefetch_experts=cap, overlap_input=overlap
+                )
+                offload = json.loads(cmd[cmd.index("--additional-config") + 1])["expert_offload_config"]
+                self.assertEqual(offload["host_update_backend"], "native")
+                self.assertEqual(offload["expert_prefetch_num"], cap)
+                self.assertEqual(offload["native_overlap_input_quant"], overlap)
+                self.assertEqual(offload["host_sync_dma_cpu"], -1)
+        with self.assertRaisesRegex(ValueError, "requires --case native"):
+            runner.service_command(source, "native_pipeline", Path("test.so"), 8156, overlap_input=True)
+
     def test_bound_workers_verified_and_included_in_results_and_summary(self):
         with tempfile.TemporaryDirectory() as temp:
             code, output, _, _, _ = self.run_mock_comparison(Path(temp), "pipeline", host_cpus=(62, 63))

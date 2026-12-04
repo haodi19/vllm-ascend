@@ -566,6 +566,8 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         # decode path would read stale slots for expert_id >= num_device_experts,
         # producing garbled output (only the first num_device_experts are
         # resident on NPU when offload is enabled).
+        prepared_input = []
+        before_weight_wait = None
         use_prefill_pool = False
         prefill_slot = -1
         num_tokens = topk_ids.size(0)
@@ -573,6 +575,13 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             from vllm_ascend.expert_offload import ExpertOffloadManager
             mgr = ExpertOffloadManager.get_instance()
             is_mc = getattr(layer, 'enable_multi_card', False)
+            if (mgr.offload_config.native_overlap_input_quant and _EXTRA_CTX.capturing
+                    and num_tokens <= mgr.offload_threshold):
+                if is_mc or pertoken_scale is not None or apply_router_weight_on_input:
+                    raise ValueError('input overlap requires single-card unquantized W4A8 input')
+                def before_weight_wait():
+                    prepared_input.append(torch_npu.npu_dynamic_quant(x))
+                    logger.info_once("[MOE-NATIVE] INPUT_QUANT_OVERLAP_CAPTURED")
             if is_mc:
                 mgr.update_weights_multi_card(
                     layer, topk_ids, log2phy, topk_weights,
@@ -590,6 +599,7 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
                     topk_ids,
                     log2phy,
                     topk_weights,
+                    before_weight_wait=before_weight_wait,
                     hidden_states=x,
                     router_logits=router_logits,
                     renormalize=renormalize,
@@ -712,9 +722,12 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             w1_scale_bias = [layer.w13_scale_bias.detach()] if hasattr(layer, "w13_scale_bias") else None
             w2_scale_bias = [layer.w2_scale_bias.detach()] if hasattr(layer, "w2_scale_bias") else None
 
+        if before_weight_wait is not None and len(prepared_input) != 1:
+            raise RuntimeError("native input overlap was requested but not captured")
+        moe_input, moe_scale = prepared_input[0] if prepared_input else (x, pertoken_scale)
         final_hidden_states = moe_comm_method.fused_experts(
             fused_experts_input=build_fused_experts_input(
-                hidden_states=x,
+                hidden_states=moe_input,
                 topk_weights=topk_weights,
                 topk_ids=topk_ids,
                 w1=w1,
@@ -726,7 +739,7 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
                 mc2_mask=mc2_mask,
                 apply_router_weight_on_input=apply_router_weight_on_input,
                 log2phy=log2phy,
-                pertoken_scale=pertoken_scale,
+                pertoken_scale=moe_scale,
                 activation=activation,
                 w1_scale=w1_scale,
                 w2_scale=w2_scale,

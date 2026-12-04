@@ -372,7 +372,7 @@ def stop_process_group(proc):
     proc.wait(timeout=10)
 
 
-def service_command(source, case, library, port, host_cpus=None):
+def service_command(source, case, library, port, host_cpus=None, prefetch_experts=None, overlap_input=False):
     match = re.search(r"(?m)^vllm\s+serve\s+", source)
     if match is None:
         raise ValueError("test script must contain vllm serve")
@@ -401,6 +401,15 @@ def service_command(source, case, library, port, host_cpus=None):
         expert_prefetch_wait_timing=False,
         host_sync_diagnose_prefetch_wait_at_join=bool(offload.get("expert_prefetch_enabled")),
     )
+    if prefetch_experts is not None:
+        if not offload.get("expert_prefetch_enabled"):
+            raise ValueError("prefetch comparison requires enabled expert prefetch")
+        offload["expert_prefetch_num"] = prefetch_experts
+        offload["native_overlap_input_quant"] = overlap_input
+    if overlap_input:
+        if case != "native":
+            raise ValueError("input overlap comparison requires --case native")
+        offload["native_overlap_input_quant"] = True
     # Keep all other workload/cache/model settings from the original script.
     words[index] = json.dumps(config)
     words[words.index("--port") + 1] = str(port)
@@ -418,6 +427,8 @@ def main():
         default="all",
         help="all: Python/native/native_full; pipeline: Python/native/native_pipeline; both: Python/native",
     )
+    parser.add_argument("--prefetch-experts", type=int, choices=(1, 2), default=None)
+    parser.add_argument("--overlap-input-quant", action="store_true")
     parser.add_argument("--npu", type=int, required=True)
     parser.add_argument(
         "--host-cpus",
@@ -559,7 +570,12 @@ def main():
         # Parse selected commands before compiling or touching the NPU. A syntax
         # error in the local launch script must not waste the hardware checks.
         source = args.test_script.read_text(encoding="utf-8")
-        commands = {case: service_command(source, case, library, args.port, host_cpus) for case in cases}
+        commands = {
+            case: service_command(
+                source, case, library, args.port, host_cpus, args.prefetch_experts, args.overlap_input_quant
+            )
+            for case in cases
+        }
         report(f"HOST_CPUS={args.host_cpus}; planner applies to all MTE cases; DMA applies to native_pipeline only")
         report(f"PASS launch command parsing: {args.test_script}")
         wait_port_free(args.port)
@@ -567,7 +583,14 @@ def main():
             wait_port_free(args.timing_port)
         report(f"PASS initial port check: {args.port}")
         library = prepare_native_components(args, env, step, report)
-        commands = {case: service_command(source, case, library, args.port, host_cpus) for case in cases}
+        if args.overlap_input_quant:
+            step("NPU input quantization parity", [sys.executable, "-B", "script/test_native_input_quant.py"])
+        commands = {
+            case: service_command(
+                source, case, library, args.port, host_cpus, args.prefetch_experts, args.overlap_input_quant
+            )
+            for case in cases
+        }
         reference = None
         means = {}
         timings = {}
@@ -606,6 +629,10 @@ def main():
                             if time.monotonic() >= deadline:
                                 raise TimeoutError(f"{case} startup timeout")
                             time.sleep(2)
+                    if args.overlap_input_quant and "INPUT_QUANT_OVERLAP_CAPTURED" not in log_path.read_text(
+                        errors="replace"
+                    ):
+                        raise RuntimeError("requested input overlap is not active in the model graph")
                     host_affinity = read_host_affinity(log_path, case, host_cpus)
                     if host_affinity is not None:
                         report(f"HOST_AFFINITY_VERIFIED {case}: {json.dumps(host_affinity)}")

@@ -26,6 +26,9 @@ def validate_native_update_config(config):
         raise ValueError("planner and DMA submitter require different CPUs")
     if mode not in ("python", "native", "native_full", "native_pipeline"):
         raise ValueError("host_update_backend must be python, native, native_full or native_pipeline")
+    overlap = config.get("native_overlap_input_quant", False)
+    if type(overlap) is not bool or (overlap and mode != "native"):
+        raise ValueError("native_overlap_input_quant must be boolean and requires native")
     if mode == "python":
         return
     required = {

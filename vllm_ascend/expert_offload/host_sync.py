@@ -773,8 +773,13 @@ class MteHostDispatcher:
             raise RuntimeError("pipeline demand wait must use its original compute stream")
         self.wait(pointer, self._completion_address(slot, request), state)
 
-    def launch(self, stream, callback, args):
+    def launch(self, stream, callback, args, before_wait=None):
         slot, pointer, request, state = self._publish_task(stream, callback, args)
+        if before_wait is not None:
+            before_wait()
+            # Drain Torch submission before inserting the strict ACL wait.
+            if int(stream.npu_stream) != pointer:
+                raise RuntimeError("input preparation changed the compute stream")
         if (
             getattr(self.manager.offload_config, "host_sync_diagnose_prefetch_report_wait", False)
             and stream == self.manager._prefetch_stream

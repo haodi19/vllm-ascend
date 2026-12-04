@@ -7,6 +7,40 @@
 
 ## 实现与兼容范围
 
+### native 预取覆盖与输入量化重叠对照
+
+新增 `script/run_native_overlap_suite.py`，在原 native 上分别验证两项变化：
+预取缺失专家上限从 1 增至 2；W4A8 decode 图中把输入动态量化放到按需 publish
+之后、严格 wait 之前，与权重 H2D 并行。保留单个 C++ Host 工作线程，
+不启用 native_pipeline，不提前提交缓存映射。输入分组仍在权重就绪后执行；
+本实现没有把整个输入整理流程前移。原始浮点输入仍用于下一层专家预测。
+
+四组为 baseline、prefetch2、input_overlap、combined；默认依次测试 token5 和
+token128，每组 5 次预热、20 次正式请求，再在同一服务采 profile。正式计时不启用
+MSTX/profiler。沿用原来的 Host 间隔、加载流空泡及两种重统计流程；
+原分析不能可靠分类的样本仍标为不可用或估算。
+
+```bash
+nohup python -u -B script/run_native_overlap_suite.py --npu 6 \
+  --output-root ./bench_results/native_overlap_opt_01 \
+  > native_overlap_opt_01.log 2>&1 < /dev/null &
+tail -f native_overlap_opt_01.log
+```
+
+只跑 token5：追加 `--tokens 5`。只跑某一组：追加 `--variant input_overlap` 等。
+不同未运行组或另一种长度可用同一个根目录追加，已存在的组拒绝覆盖。
+需要 NUMA node1 时，在 Python 命令前加 `numactl --membind=1`。
+结果布局为 `token5/baseline/native/`、`token5/baseline/profile/native/` 等，
+各组和两种输出长度的所有摘要统一写入根目录 `summary.txt`。
+
+输入重叠默认关闭，通过 `expert_offload_config.native_overlap_input_quant=true`
+启用，仅允许 native。运行前自动执行小张量量化一致性测试，覆盖 eager、图重放、
+FP16/BF16、1/2/3 行和零输入；不一致即停止该组。随后还检查模型图的启用标记，
+避免不支持的量化路径被误当成已优化。四组生成内容及用量不一致时，总摘要标记
+不可作为等价工作量收益。增加预取并不保证收益，必须结合 Decode/TPOT 实测。
+
+本地 CPU 回归不能代替 NPU 量化一致性、真实模型输出和性能验收。
+
 2026-11-26 增加 `native_pipeline`，在 native 的共享最终 scale 布局和 C++ 任务基础上，
 参考同事的提前预测、规划与 DMA 提交分离思路：
 
