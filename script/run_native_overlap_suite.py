@@ -89,13 +89,21 @@ def summarize(root):
             except (ValueError, KeyError, OSError) as exc:
                 comparable = False
                 details.append(f"UNAVAILABLE {variant}: {exc}\n")
-        match = len(signatures) > 1 and len(set(signatures.values())) == 1
-        if len(signatures) > 1 and not match:
+        match = len(set(signatures.values())) == 1 if len(signatures) > 1 else None
+        if match is False:
             comparable = False
+        match_status = "NOT_CHECKED" if match is None else str(match)
+        match_note = (
+            "Fewer than two completed groups; cross-group output comparison is unavailable.\n"
+            if match is None
+            else "Output comparison covers only the completed groups listed above.\n"
+        )
+        if match is False:
+            match_note += "Different outputs must not be treated as an equivalent-workload speedup.\n"
         sections.append(
-            f"\ntoken{tokens}: OUTPUT_USAGE_MATCH={match}; completed={list(signatures)}\n"
-            "Different outputs must not be treated as an equivalent-workload speedup.\n"
-            "| Group | Decode mean ms | TPOT mean ms/token |\n| --- | --- | --- |\n"
+            f"\ntoken{tokens}: OUTPUT_USAGE_MATCH={match_status}; completed={list(signatures)}\n"
+            + match_note
+            + "| Group | Decode mean ms | TPOT mean ms/token |\n| --- | --- | --- |\n"
             + "\n".join(rows)
             + "\n"
             + "".join(details)

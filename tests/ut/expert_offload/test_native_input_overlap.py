@@ -41,6 +41,25 @@ class HandoffOrder(unittest.TestCase):
                 self.assertFalse(suite.summarize(root))
             self.assertIn("OUTPUT_USAGE_MATCH=False", (root / "summary.txt").read_text())
 
+    def test_summary_distinguishes_insufficient_groups_from_mismatch(self):
+        for variants, expected in ((["prefetch2"], "NOT_CHECKED"), (["baseline", "prefetch2"], "True")):
+            with self.subTest(variants=variants), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                for variant in variants:
+                    path = root / "token5" / variant / "native"
+                    path.mkdir(parents=True)
+                    row = dict(
+                        output_match=True,
+                        stream_samples=[dict(digest="same", usage={"completion_tokens": 5})] * 20,
+                        timing={key: {"raw": {"mean": 1}} for key in ("decode_ms", "tpot_ms")},
+                    )
+                    (path / "timing_result.json").write_text(json.dumps(row))
+                with patch.object(suite, "rebuild", return_value="Host gaps and bubble report"):
+                    suite.summarize(root)
+                report = (root / "summary.txt").read_text()
+                self.assertIn(f"OUTPUT_USAGE_MATCH={expected};", report)
+                self.assertNotIn("Different outputs", report)
+
     def test_prepare_is_between_publish_and_strict_wait(self):
         tree = ast.parse((ROOT / "vllm_ascend/expert_offload/host_sync.py").read_text(encoding="utf-8"))
         cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "MteHostDispatcher")
