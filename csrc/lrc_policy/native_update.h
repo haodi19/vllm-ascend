@@ -220,6 +220,30 @@ class NativeUpdate {
     auto work = plan();
     transfer->submit(work.loads, measurement.get(), context);
     commit(work);
+    // Capture-only evidence. No Python/GIL or formatting during timed requests.
+    if (measurement.get()) {
+      auto join = [](const std::set<Id>& values) {
+        std::string result;
+        for (auto value : values) {
+          if (!result.empty()) result += ",";
+          result += std::to_string(value);
+        }
+        return result;
+      };
+      std::set<Id> requested;
+      for (size_t r = 0; r < static_cast<size_t>(ids.shape[0]); ++r)
+        for (size_t c = 0; c < static_cast<size_t>(ids.shape[1]); ++c) {
+          auto e = ids.id(r, c);
+          if (e >= 0 && e < mapping.shape[0]) requested.insert(e);
+        }
+      size_t bytes_per_expert = 0;
+      for (auto size : transfer->sizes) bytes_per_expert += size;
+      NativeRange evidence(measurement.get(), "expert_load_evidence",
+          context + "|requested=" + join(requested) +
+          "|loaded=" + join(std::set<Id>(work.missing.begin(), work.missing.end())) +
+          "|evicted=" + join(std::set<Id>(work.victims.begin(), work.victims.end())) +
+          "|bytes=" + std::to_string(bytes_per_expert * work.loads.size()));
+    }
   }
 
   Plan plan() {

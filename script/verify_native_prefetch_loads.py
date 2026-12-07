@@ -1,0 +1,105 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Read capture-only native expert evidence; append counts to the suite summary."""
+
+import argparse
+import json
+from pathlib import Path
+
+MARKER = "\nNATIVE_PREFETCH_LOAD_VERIFICATION\n"
+
+
+def analyze(events):
+    records = {}
+    for event in events:
+        name = event.get("name", "")
+        if not name.startswith("moe_offload/expert_load_evidence|") or event.get("ph") not in ("X", "B"):
+            continue
+        fields = dict(part.split("=", 1) for part in name.split("|")[1:])
+        call = int(fields["call"])
+        if call in records:
+            raise ValueError("duplicate call ID: multiple captures/processes cannot be merged")
+        for key in ("requested", "loaded", "evicted"):
+            fields[key] = {int(x) for x in fields[key].split(",") if x}
+        fields["bytes"] = int(fields["bytes"])
+        records[call] = fields
+    if not records:
+        raise ValueError("no native expert evidence; capture with the updated extension")
+    pending = {}
+    pairs = []
+    unmatched_reactive = 0
+    for call, row in sorted(records.items()):
+        layer = row["layer"]
+        if row["kind"] == "prefetch":
+            if layer in pending:
+                raise ValueError("two prefetches without an intervening demand")
+            pending[layer] = (call, row)
+        else:
+            if layer not in pending:
+                unmatched_reactive += 1
+                continue
+            pf_call, pf = pending.pop(layer)
+            useful = pf["loaded"] & row["requested"]
+            if useful & row["loaded"]:
+                raise ValueError("prefetched expert reloaded before paired demand; inspect mapping")
+            pairs.append(dict(layer=layer, prefetch_call=pf_call, reactive_call=call,
+                              requested=sorted(row["requested"]), prefetch_loaded=sorted(pf["loaded"]),
+                              useful=sorted(useful), unused_this_demand=sorted(pf["loaded"] - useful),
+                              reactive_loaded=sorted(row["loaded"]), prefetch_evicted=sorted(pf["evicted"]),
+                              prefetch_bytes=pf["bytes"], reactive_bytes=row["bytes"]))
+    if not pairs:
+        raise ValueError("no complete prefetch/demand pairs")
+    stats = {key: sum(len(p[key]) for p in pairs) for key in
+             ("prefetch_loaded", "useful", "unused_this_demand", "reactive_loaded")}
+    stats.update(pairs=len(pairs), unmatched_prefetch=len(pending), unmatched_reactive=unmatched_reactive,
+                 prefetch_bytes=sum(p["prefetch_bytes"] for p in pairs),
+                 reactive_bytes=sum(p["reactive_bytes"] for p in pairs))
+    return stats, pairs
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, required=True)
+    args = parser.parse_args()
+    lines = ["Native paired expert loads; profile requests only, not timed requests.",
+             "Counts are per-call unique experts, summed across matched layer visits.",
+             "Unused means unused by the paired demand, not necessarily useless to future steps.",
+             "| tokens | case | pairs | prefetch loads | used by demand | unused by demand | demand loads | H2D MiB |",
+             "| --- | --- | --- | --- | --- | --- | --- | --- |"]
+    failed = False
+    for tokens in (5, 128):
+        workloads = {}
+        for case in ("baseline", "prefetch2"):
+            folder = args.root / f"token{tokens}" / case
+            if not folder.exists():
+                continue
+            try:
+                traces = list((folder / "profile").rglob("trace_view.json"))
+                if len(traces) != 1:
+                    raise ValueError(f"expected one profile trace, found {len(traces)}")
+                data = json.loads(traces[0].read_text(encoding="utf-8"))
+                stats, pairs = analyze(data if isinstance(data, list) else data["traceEvents"])
+                workloads[case] = [(p["layer"], p["requested"]) for p in pairs]
+                (folder / "prefetch_load_verification.json").write_text(
+                    json.dumps(dict(source=str(traces[0]), stats=stats, pairs=pairs), indent=2), encoding="utf-8")
+                s = stats
+                lines.append(f"| {tokens} | {case} | {s['pairs']} | {s['prefetch_loaded']} | {s['useful']} | "
+                             f"{s['unused_this_demand']} | {s['reactive_loaded']} | "
+                             f"{(s['prefetch_bytes'] + s['reactive_bytes']) / 2**20:.3f} |")
+                lines.append(f"Unpaired {tokens}/{case}: prefetch={s['unmatched_prefetch']}, "
+                             f"reactive={s['unmatched_reactive']} (excluded from paired totals).")
+            except (ValueError, KeyError, OSError) as exc:
+                failed = True
+                lines.append(f"UNAVAILABLE {tokens}/{case}: {exc}")
+        if len(workloads) == 2:
+            lines.append(f"token{tokens} SAME_LAYER_DEMAND_SEQUENCE={workloads['baseline'] == workloads['prefetch2']}; "
+                         "if False, aggregate counts alone cannot establish load reduction on identical routing.")
+    report = MARKER + "\n".join(lines) + "\n"
+    summary = args.root / "summary.txt"
+    original = summary.read_text(encoding="utf-8") if summary.exists() else ""
+    summary.write_text(original.split(MARKER)[0] + report, encoding="utf-8")
+    print(report)
+    raise SystemExit(int(failed))
+
+
+if __name__ == "__main__":
+    main()
