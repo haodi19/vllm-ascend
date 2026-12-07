@@ -427,7 +427,7 @@ def main():
         default="all",
         help="all: Python/native/native_full; pipeline: Python/native/native_pipeline; both: Python/native",
     )
-    parser.add_argument("--prefetch-experts", type=int, choices=(1, 2), default=None)
+    parser.add_argument("--prefetch-experts", type=int, choices=(1, 2, 3, 4, 6, 8), default=None)
     parser.add_argument("--overlap-input-quant", action="store_true")
     parser.add_argument("--npu", type=int, required=True)
     parser.add_argument(

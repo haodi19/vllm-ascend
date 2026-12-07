@@ -15,6 +15,17 @@ def event(call, kind, requested, loaded):
 
 
 class EvidenceTest(unittest.TestCase):
+    def test_weighted_hit_rate_and_prefetch_contribution(self):
+        pairs = [dict(requested=[1, 2, 3], reactive_loaded=[3], useful=[1]),
+                 dict(requested=[4], reactive_loaded=[], useful=[])]
+        stats = MODULE.hit_statistics(pairs)
+        self.assertEqual(stats["hit_pct"], 75)
+        self.assertEqual(stats["prefetch_hit_pct"], 25)
+        self.assertEqual(stats["other_hits"], 2)
+        self.assertAlmostEqual(pairs[0]["demand_hit_rate"], 2 / 3)
+        with self.assertRaises(ValueError):
+            MODULE.hit_statistics([dict(requested=[1], reactive_loaded=[1], useful=[1])])
+
     def test_pairing_and_unused(self):
         stats, pairs = MODULE.analyze([event(1, "reactive", "0", "0"),
                                       event(2, "prefetch", "1,2", "1,2"),

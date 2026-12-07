@@ -11,6 +11,8 @@ from summarize_native_moe_results import rebuild
 
 ROOT = Path(__file__).resolve().parents[1]
 VARIANTS = {"baseline": (1, False), "prefetch2": (2, False), "input_overlap": (1, True), "combined": (2, True)}
+DEFAULT_VARIANTS = tuple(VARIANTS)
+VARIANTS.update({f"prefetch{cap}": (cap, False) for cap in (3, 4, 6, 8)})
 
 
 def command(args, tokens, variant, output):
@@ -59,6 +61,7 @@ def summarize(root):
         "combined=cap2+input quantization overlap.\n"
         "Each group: 5 warmups, 20 timed requests, separate profile phase in the same service.\n"
         "Input grouping remains after weight readiness; only quantization moves before the wait.\n"
+        "prefetch3/4/6/8 change only the prefetch cap; no input quantization overlap.\n"
     ]
     comparable = True
     for tokens in (5, 128):
@@ -116,7 +119,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--npu", type=int, required=True)
     parser.add_argument("--tokens", type=int, choices=(5, 128), nargs="+", default=[5, 128])
-    parser.add_argument("--variant", choices=tuple(VARIANTS), nargs="+", default=list(VARIANTS))
+    parser.add_argument("--variant", choices=tuple(VARIANTS), nargs="+", default=list(DEFAULT_VARIANTS))
     parser.add_argument("--output-root", type=Path, required=True)
     parser.add_argument("--port", type=int, default=8156)
     parser.add_argument("--timing-port", type=int, default=18156)
