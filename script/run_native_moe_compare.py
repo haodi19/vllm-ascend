@@ -40,6 +40,7 @@ from native_moe_profile import (
     report_profiles,
     verify_full_submit,
 )
+from native_startup_watchdog import POST_WEIGHT_IDLE_SECONDS, StartupProgress
 from run_host_sync_stage2 import target_cmake_args
 from run_verified_cpp_tests import request as control_request
 from summarize_native_moe_results import SUMMARY_HEADER, rebuild, write_summary
@@ -646,6 +647,7 @@ def main():
                 samples, completed, phase = [], 0, "timing"
                 try:
                     deadline = time.monotonic() + args.startup_timeout
+                    progress = StartupProgress(log_path)
                     while True:
                         if proc.poll() is not None:
                             raise RuntimeError(f"{case} service exited: {proc.returncode}; see {log_path}")
@@ -656,6 +658,12 @@ def main():
                                 check_timing_status(status, case)
                             break
                         except (OSError, ValueError, urllib.error.URLError):
+                            if progress.stalled():
+                                report(
+                                    f"STARTUP_STALLED {case}: weight loading finished; "
+                                    f"no new service log for {POST_WEIGHT_IDLE_SECONDS}s; cleaning up current group"
+                                )
+                                raise TimeoutError(f"{case} startup timeout")
                             if time.monotonic() >= deadline:
                                 raise TimeoutError(f"{case} startup timeout")
                             time.sleep(2)
