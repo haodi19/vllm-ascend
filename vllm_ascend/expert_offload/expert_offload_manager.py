@@ -838,6 +838,9 @@ class ExpertOffloadManager:
                 and self._host_dispatcher is None):
             from vllm_ascend.expert_offload.host_sync import MteHostDispatcher
             self._host_dispatcher = MteHostDispatcher(self, self.offload_config.host_sync_library)
+            if getattr(self.offload_config, "native_parallel_demand", False):
+                self._parallel_demand_dispatcher = MteHostDispatcher(
+                    self, self.offload_config.host_sync_library, demand_worker=True)
             logger.info("[MOE-MTE] real offload callback dispatch enabled; capacity=%d",
                         self._host_dispatcher.SLOT_CAPACITY)
 
@@ -1891,6 +1894,12 @@ class ExpertOffloadManager:
         except ValueError:
             return 0
         self._finish_pending_predict(layer_idx)
+        native = getattr(self, "_native_update", None)
+        if (native is not None and getattr(native, "parallel_demand", False)
+                and _EXTRA_CTX.capturing and log2phy is not None
+                and topk_ids.size(0) <= self.offload_threshold):
+            native.update_parallel(layer_idx, topk_ids, topk_weights, log2phy)
+            return 0
         dispatcher = getattr(self, '_host_dispatcher', None)
         if (dispatcher is not None
                 and self.offload_config.host_sync_diagnose_prefetch_wait_at_join):
@@ -2915,6 +2924,9 @@ class ExpertOffloadManager:
         dispatcher = getattr(self, '_host_dispatcher', None)
         if dispatcher is not None:
             dispatcher.close()
+        demand_dispatcher = getattr(self, '_parallel_demand_dispatcher', None)
+        if demand_dispatcher is not None:
+            demand_dispatcher.close()
         timing = getattr(self, '_callback_timing', None)
         if timing is not None:
             timing.close()
@@ -3809,7 +3821,11 @@ class ExpertOffloadManager:
         # rows into global_counts, so extra rows simply make the placement better
         # informed, with multiplicity carrying the weight.
         k_ids = topk_ids.size(1)
-        topk_ids_h = self.topk_ids_h[:num_tokens, :k_ids]
+        native = getattr(self, "_native_update", None)
+        parallel = native is not None and getattr(native, "parallel_demand", False) and _EXTRA_CTX.capturing
+        ids_buffer = native.prefetch_ids if parallel else self.topk_ids_h
+        scores_buffer = native.prefetch_scores if parallel else self.topk_weights_h
+        topk_ids_h = ids_buffer[:num_tokens, :k_ids]
         topk_ids_h.copy_(topk_ids.to(torch.int32), non_blocking=_EXTRA_CTX.capturing)
         # staged whenever the predictor produced weights, was gated on
         # the LRC policy plus a non-zero cache_router_weight. The single-card
@@ -3821,7 +3837,7 @@ class ExpertOffloadManager:
         topk_weights_h = None
         if topk_weights is not None:
             k_w = topk_weights.size(1)
-            topk_weights_h = self.topk_weights_h[:num_tokens, :k_w]
+            topk_weights_h = scores_buffer[:num_tokens, :k_w]
             topk_weights_h.copy_(topk_weights.to(dtype=torch.float32),
                                  non_blocking=_EXTRA_CTX.capturing)
         log2phy_h = self._prefetch_log2phy_h

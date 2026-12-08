@@ -37,6 +37,8 @@ def mark_loading_stream(identity):
         f"moe_offload/loading_stream|schema={identity['schema']}|"
         f"stream_id={identity['stream_id']}|device={identity['device']}"
     )
+    if "role" in identity:
+        name += f"|role={identity['role']}"
     marker = mstx.range_start(name)
     if not isinstance(marker, int) or marker <= 0:
         raise ValueError("loading-stream MSTX marker was not created")

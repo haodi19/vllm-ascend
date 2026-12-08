@@ -124,7 +124,7 @@ def check_timing_status(status, case, before=None):
             raise RuntimeError("Native task measurements were enabled during formal timing")
 
 
-def analyze_profile(trace, case, expected_count, stream_name, report):
+def analyze_profile(trace, case, expected_count, stream_name, report, *, parallel_demand=False):
     scan = scan_trace(trace, require_mte=True)
     if not scan["usable"] or scan["host_callbacks"] != expected_count:
         report(
@@ -138,6 +138,10 @@ def analyze_profile(trace, case, expected_count, stream_name, report):
         except Exception as exc:
             report(f"HOST_NESTING_AUDIT_FAILED {type(exc).__name__}: {exc}")
         raise RuntimeError(f"Incomplete profile: callbacks={scan['host_callbacks']}/{expected_count}; {scan['issues']}")
+    if parallel_demand:
+        from native_parallel_profile import analyze_parallel
+
+        return analyze_parallel(trace, scan, report)
     for row in scan["host_gaps"]:
         report("HOST_CALLBACK_GAP " + case + " " + json.dumps(row, ensure_ascii=False))
     capture = io.StringIO()
@@ -368,7 +372,14 @@ def profile_cases(
         mapping["aligned_trace"] = str(trace)
         report(f"ALIGNED_PROFILE {case}: {captures[0]}")
         report("CLOCK_ALIGNMENT " + case + " " + json.dumps(mapping))
-        scan, details = analyze_profile(trace, case, counters["count"], args.bubble_stream_name, report)
+        scan, details = analyze_profile(
+            trace,
+            case,
+            counters["count"],
+            args.bubble_stream_name,
+            report,
+            parallel_demand=counters.get("parallel_demand", False),
+        )
         (artifacts / "bubble_details.log").write_text(details, encoding="utf-8")
         bubble_stats = [
             json.loads(line.split(" ", 1)[1])

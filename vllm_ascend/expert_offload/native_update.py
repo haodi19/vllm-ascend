@@ -29,6 +29,16 @@ def validate_native_update_config(config):
     overlap = config.get("native_overlap_input_quant", False)
     if type(overlap) is not bool or (overlap and mode != "native"):
         raise ValueError("native_overlap_input_quant must be boolean and requires native")
+    parallel = config.get("native_parallel_demand", False)
+    if type(parallel) is not bool:
+        raise ValueError("native_parallel_demand must be boolean")
+    if parallel and (
+        mode != "native"
+        or overlap
+        or not config.get("expert_prefetch_enabled")
+        or config.get("expert_predictor", "fate") != "fate"
+    ):
+        raise ValueError("native_parallel_demand requires native FATE prefetch without input-quant overlap")
     if mode == "python":
         return
     required = {
@@ -183,6 +193,8 @@ class NativeUpdateRuntime:
         self.tables = []
         self.full_submit = manager.offload_config.host_update_backend in ("native_full", "native_pipeline")
         self.pipeline = None
+        self.parallel_demand = getattr(manager.offload_config, "native_parallel_demand", False)
+        self.demand_tables = []
         self.descriptors = []
         self.prefill_tables = []
         self.prefill_targets = []
@@ -215,6 +227,20 @@ class NativeUpdateRuntime:
                 self.pipeline = self.native.NativePipeline(manager.offload_config.host_sync_library, False)
         for layer_idx, layer in enumerate(manager.moe_layers):
             self.tables.append(self._prepare_layer(layer_idx, layer, expert_weight))
+        if self.parallel_demand:
+            if not hasattr(self.native, "link_native_parallel_tasks"):
+                raise RuntimeError("rebuild lrc_policy for parallel demand")
+            self.demand_stream = self.torch.npu.Stream()
+            self.demand_stream.synchronize()
+            pointer = int(self.demand_stream.npu_stream)
+            self.demand_tables = [table.fork_stream(pointer) for table in self.tables]
+            # Prefetch and demand previously reused the same IDs/scores. Retain
+            # separate pinned inputs until both device completion gates pass.
+            self.prefetch_ids = self.torch.empty_like(manager.topk_ids_h, pin_memory=True)
+            self.prefetch_scores = self.torch.empty_like(manager.topk_weights_h, pin_memory=True)
+            print(
+                "[MOE-NATIVE] PARALLEL_DEMAND ready; independent workers/streams; reserved in-flight slots", flush=True
+            )
         if self.full_submit:
             for layer_idx in range(len(self.tables)):
                 self.prefill_tables.append(self._prepare_prefill_layer(layer_idx))
@@ -445,7 +471,9 @@ class NativeUpdateRuntime:
                 raise ValueError("native request buffers must be pinned CPU tensors")
         return self.native.native_update_task(
             self.manager.cache_policy._native,
-            self.tables[index],
+            self.demand_tables[index]
+            if getattr(self, "parallel_demand", False) and not prefetch
+            else self.tables[index],
             index,
             ids.numpy(),
             scores.numpy() if scores is not None else None,
@@ -456,3 +484,42 @@ class NativeUpdateRuntime:
             # until Session.close() retires the registered capsules with the GIL.
             (self, ids, scores, mapping),
         )
+
+    def update_parallel(self, index, ids, scores, device_mapping):
+        """Capture demand publication at routing readiness, before prefetch join.
+
+        The prefetch stream still waits behind the compute gate to avoid polling
+        monopolizing device resources. Only demand's final mapping reaches NPU.
+        """
+        manager = self.manager
+        stream = self.torch.npu.current_stream()
+        prefetch = manager._host_dispatcher
+        demand = manager._parallel_demand_dispatcher
+        paired_task = None
+        record = prefetch.deferred_prefetch.get(index)
+        if record is not None:
+            token = record[0]
+            slot = prefetch.deferred_waits[token][1]
+            paired_task = prefetch.native_tasks[slot]
+        done = prefetch.finish_prefetch_at_join(stream, index, parallel_demand=True)
+        if (done is None) != (paired_task is None):
+            raise RuntimeError("parallel demand lost its prefetch dependency")
+        with manager._prefetch_state_lock:
+            if index in manager._prefetch_layer_npu_event:
+                raise RuntimeError("unexpected eager prefetch in parallel graph capture")
+        rows = ids.shape[0]
+        ids_host = manager.topk_ids_h[:rows]
+        ids_host.copy_(ids, non_blocking=True)
+        scores_host = None
+        if scores is not None and manager.offload_config.cache_router_weight != 0:
+            scores_host = manager.topk_weights_h[:rows]
+            scores_host.copy_(scores.to(dtype=self.torch.float32), non_blocking=True)
+        manager.log2phy_h.copy_(device_mapping, non_blocking=True)
+        args = (ids_host, manager.log2phy_np, manager.moe_layers[index], index, scores_host, False)
+        demand.parallel_prefetch_task = paired_task
+        demand.launch(stream, None, args)
+        # Host completion includes the in-flight prefetch dependency. Join the
+        # device tail as well before reusing shared prefetch staging next layer.
+        if done is not None:
+            stream.wait_event(done)
+        device_mapping.copy_(manager.log2phy_h, non_blocking=True)

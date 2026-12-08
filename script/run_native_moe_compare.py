@@ -372,7 +372,9 @@ def stop_process_group(proc):
     proc.wait(timeout=10)
 
 
-def service_command(source, case, library, port, host_cpus=None, prefetch_experts=None, overlap_input=False):
+def service_command(
+    source, case, library, port, host_cpus=None, prefetch_experts=None, overlap_input=False, parallel_demand=False
+):
     match = re.search(r"(?m)^vllm\s+serve\s+", source)
     if match is None:
         raise ValueError("test script must contain vllm serve")
@@ -383,6 +385,7 @@ def service_command(source, case, library, port, host_cpus=None, prefetch_expert
     config = json.loads(words[index])
     offload = config["expert_offload_config"]
     offload.update(
+        native_parallel_demand=parallel_demand,
         host_update_backend=case,
         host_sync_backend="mte",
         host_sync_load_stream="ordinary",
@@ -410,6 +413,9 @@ def service_command(source, case, library, port, host_cpus=None, prefetch_expert
         if case != "native":
             raise ValueError("input overlap comparison requires --case native")
         offload["native_overlap_input_quant"] = True
+    if parallel_demand:
+        if case != "native" or overlap_input or not offload.get("expert_prefetch_enabled"):
+            raise ValueError("parallel demand requires native prefetch without input quantization overlap")
     # Keep all other workload/cache/model settings from the original script.
     words[index] = json.dumps(config)
     words[words.index("--port") + 1] = str(port)
@@ -429,6 +435,7 @@ def main():
     )
     parser.add_argument("--prefetch-experts", type=int, choices=(1, 2, 3, 4, 6, 8), default=None)
     parser.add_argument("--overlap-input-quant", action="store_true")
+    parser.add_argument("--parallel-demand", action="store_true")
     parser.add_argument("--npu", type=int, required=True)
     parser.add_argument(
         "--host-cpus",
@@ -572,7 +579,14 @@ def main():
         source = args.test_script.read_text(encoding="utf-8")
         commands = {
             case: service_command(
-                source, case, library, args.port, host_cpus, args.prefetch_experts, args.overlap_input_quant
+                source,
+                case,
+                library,
+                args.port,
+                host_cpus,
+                args.prefetch_experts,
+                args.overlap_input_quant,
+                args.parallel_demand,
             )
             for case in cases
         }
@@ -583,11 +597,27 @@ def main():
             wait_port_free(args.timing_port)
         report(f"PASS initial port check: {args.port}")
         library = prepare_native_components(args, env, step, report)
+        if args.parallel_demand:
+            step(
+                "native parallel CPU regression",
+                [sys.executable, "-B", "tests/ut/expert_offload/test_native_parallel_demand.py"],
+            )
+            step(
+                "NPU parallel demand strict graph parity",
+                [sys.executable, "-B", "script/test_native_parallel_graph.py", "--library", str(library)],
+            )
         if args.overlap_input_quant:
             step("NPU input quantization parity", [sys.executable, "-B", "script/test_native_input_quant.py"])
         commands = {
             case: service_command(
-                source, case, library, args.port, host_cpus, args.prefetch_experts, args.overlap_input_quant
+                source,
+                case,
+                library,
+                args.port,
+                host_cpus,
+                args.prefetch_experts,
+                args.overlap_input_quant,
+                args.parallel_demand,
             )
             for case in cases
         }

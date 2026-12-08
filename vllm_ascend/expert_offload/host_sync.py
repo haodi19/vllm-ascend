@@ -385,7 +385,7 @@ class MteHostDispatcher:
     REPORT_WAIT_TIMEOUT_MS = 30_000
     WAIT_EXIT_SUMMARY_INTERVAL = 32
 
-    def __init__(self, manager, library_path):
+    def __init__(self, manager, library_path, *, demand_worker=False):
         # Optional runtime dependencies are loaded only for the opt-in backend.
         import torch
         import torch_npu
@@ -405,6 +405,9 @@ class MteHostDispatcher:
         self.warmup_wait.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_uint64]
         self.warmup_wait.restype = None
         self.entries = [None] * self.SLOT_CAPACITY
+        self.native_tasks = {}
+        self.parallel_pairs = []
+        self.parallel_prefetch_task = None
         self.entry_streams = [None] * self.SLOT_CAPACITY
         self.report_wait_streams = set()
         self.report_wait_samples = 0
@@ -446,7 +449,20 @@ class MteHostDispatcher:
         self.signal_host_address = info["host_address"]
         for slot in range(self.SLOT_CAPACITY):
             self.session.register_task(slot, lambda slot=slot: self._run(slot))
-        self.allocated_scan = configure_mte_worker(self.session, manager.offload_config)
+        if demand_worker:
+            # The second worker inherits the process CPU set rather than sharing
+            # an explicitly pinned prefetch core. No per-request thread creation.
+            from types import SimpleNamespace
+
+            worker_config = SimpleNamespace(
+                host_sync_scan_mode="allocated",
+                host_sync_idle_probe="atomic",
+                host_sync_idle_mode="yield",
+                host_sync_worker_cpu=-1,
+            )
+        else:
+            worker_config = manager.offload_config
+        self.allocated_scan = configure_mte_worker(self.session, worker_config)
         self.session.start()
         if (
             getattr(manager.offload_config, "host_sync_worker_cpu", -1) >= 0
@@ -465,9 +481,9 @@ class MteHostDispatcher:
             )
         self.alias = self.session.begin_device_access()
         print(
-            f"[MOE-MTE WORKER] scan={getattr(manager.offload_config, 'host_sync_scan_mode', 'all')} "
-            f"probe={getattr(manager.offload_config, 'host_sync_idle_probe', 'locked')} "
-            f"idle={getattr(manager.offload_config, 'host_sync_idle_mode', 'yield')}",
+            f"[MOE-MTE WORKER] scan={getattr(worker_config, 'host_sync_scan_mode', 'all')} "
+            f"probe={getattr(worker_config, 'host_sync_idle_probe', 'locked')} "
+            f"idle={getattr(worker_config, 'host_sync_idle_mode', 'yield')}",
             flush=True,
         )
         self.entries[0] = (lambda args: None, None)
@@ -727,6 +743,10 @@ class MteHostDispatcher:
         native = getattr(getattr(self, "manager", None), "_native_update", None)
         if native is not None:
             task = native.task(args)
+            if getattr(native, "parallel_demand", False) and not args[5] and self.parallel_prefetch_task is not None:
+                self.parallel_pairs.append(native.native.link_native_parallel_tasks(self.parallel_prefetch_task, task))
+                self.parallel_prefetch_task = None
+            self.native_tasks[slot] = task
             if self.pipeline is not None:
                 task, index = native.native.native_pipeline_task(
                     task,
@@ -893,7 +913,7 @@ class MteHostDispatcher:
             self.deferred_prefetch[layer_idx] = (token, destination, source, slot, stream)
             self._log_wait_placement("early_wait_enqueued", layer=layer_idx, slot=slot)
 
-    def finish_prefetch_at_join(self, main_stream, layer_idx):
+    def finish_prefetch_at_join(self, main_stream, layer_idx, *, parallel_demand=False):
         if self.join_capture_failed:
             raise RuntimeError("cannot continue after failed MTE join capture")
         if not self.deferred_prefetch:
@@ -914,7 +934,7 @@ class MteHostDispatcher:
         with self.torch.npu.stream(prefetch_stream):
             prefetch_stream.wait_event(gate)
             slot = self.wait_for_join(prefetch_stream, token) if early_slot is None else early_slot
-            if self.pipeline is None:
+            if self.pipeline is None and not parallel_demand:
                 destination.copy_(source, non_blocking=True)
             done = prefetch_stream.record_event()
             self.join_events.append(done)

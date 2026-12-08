@@ -7,6 +7,46 @@
 
 ## 实现与兼容范围
 
+### native 预取与按需并行扩展
+
+`native_parallel_demand=true` 仅扩展原 `native` 的 FATE decode 图，默认关闭。
+路由结果就绪后，计算流直接发布按需请求，不先等待预取完成。
+预取和按需各使用一个常驻 C++ 工作线程及独立加载流；不在每次请求时创建线程。
+eager、prefill、预测方法及原 native 默认执行路径保持不变。
+
+预取先完成规划并保留在途目标槽位，再释放缓存策略锁进行搬运。
+按需使用这份规划识别已驻留、预取在途及真正缺失的专家：复用在途专家，
+其余缺失专家在另一条流加载。槽位不足时，按需等待预取完成后才回收未使用的槽位。
+按需独立搬运和预取依赖均完成后，才发布最终映射、放行设备消费；
+预取的临时映射不会单独写回设备。两侧使用独立的专家 ID/分数缓冲。
+
+对照组 `baseline/parallel1` 使用相同预取上限 1，`prefetch2/parallel2` 使用相同上限 2。
+每组仍为同服务内 5 次预热、20 次无 profiler/MSTX 正式计时，随后独立采集 profile。
+测试入口先运行小张量双工作线程、双加载流组图的严格完成和权重/scale/映射检查，失败则停止。
+本地 CPU 回归不能代替 NPU 检查；本扩展尚无实机性能结论。
+
+```bash
+source /data/libvirt/images/l00992607/moeoffload/env.sh
+cd /data/libvirt/images/l00992607/moeoffload/vllm-ascend
+git pull --ff-only origin dev/moeoffload-worker-poll
+nohup numactl --membind=1 python -u -B script/run_native_overlap_suite.py \
+  --npu 6 --tokens 5 128 --variant baseline parallel1 prefetch2 parallel2 \
+  --output-root ./bench_results/native_parallel_01 \
+  > native_parallel_01.log 2>&1 < /dev/null &
+tail -f native_parallel_01.log
+```
+
+只跑 token5 时使用 `--tokens 5`；单独补跑某组时使用 `--variant parallel2` 等。
+未运行的组可继续写入相同根目录；已有组拒绝覆盖，新一轮改用 `_02`。
+最终返回根目录的 `summary.txt`，各组 profile 仍在对应 `token*/组/profile/native/`。
+
+并行 profile 记录两条实际加载流，分别统计全窗口空泡及两流占用区间并集的空泡
+（10≤间隔<5000μs，不额外做 IQR）；后者不表示整卡空闲。
+Host 按同层/下一层访问次序配对，保留负间隔及实际重叠时长，不再删除重叠样本。
+另记录在途期间按需规划、独立搬运完成、槽位不足退回等待、复用在途专家的次数。
+原两种串行 Host 间隔重统计在对照组保留，在并行组明确标为不适用；
+并行组计算早/晚分类暂不可用，不伪造边界或补零。
+
 ### native 预取覆盖与输入量化重叠对照
 
 新增 `script/run_native_overlap_suite.py`，在原 native 上分别验证两项变化：

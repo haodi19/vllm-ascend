@@ -327,6 +327,12 @@ def render(root, data, cases=CASES):
         ]
     )
     subset = {c: overlaps[c] for c in cases if c in overlaps}
+    for case, profile in profiles.items():
+        parallel = profile["scan"].get("parallel_demand")
+        if parallel:
+            from native_parallel_profile import render_parallel
+
+            lines.extend([f"\n{case}：预取/按需并行统计", *render_parallel(parallel)])
     if subset:
         try:
             overlap_lines = []

@@ -82,6 +82,7 @@ class CallbackTimings:
         self.errors = self.dropped = 0
         self.server = None
         self.loading_stream = None
+        self.additional_loading_streams = []
 
     def start(self):
         with self.condition:
@@ -98,11 +99,12 @@ class CallbackTimings:
             return
         from vllm_ascend.expert_offload.profile_loading_stream import mark_loading_stream
 
-        self.marker_attempts += 1
-        try:
-            mark_loading_stream(self.loading_stream)
-        except Exception:
-            self.marker_errors += 1
+        for identity in [self.loading_stream, *self.additional_loading_streams]:
+            self.marker_attempts += 1
+            try:
+                mark_loading_stream(identity)
+            except Exception:
+                self.marker_errors += 1
 
     def range_start(self, name):
         if self.mstx is None:

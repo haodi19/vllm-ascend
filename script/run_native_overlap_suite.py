@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 VARIANTS = {"baseline": (1, False), "prefetch2": (2, False), "input_overlap": (1, True), "combined": (2, True)}
 DEFAULT_VARIANTS = tuple(VARIANTS)
 VARIANTS.update({f"prefetch{cap}": (cap, False) for cap in (3, 4, 6, 8)})
+VARIANTS.update({f"parallel{cap}": (cap, False) for cap in (1, 2, 3, 4, 6, 8)})
 
 
 def command(args, tokens, variant, output):
@@ -51,6 +52,8 @@ def command(args, tokens, variant, output):
     ]
     if overlap:
         cmd.append("--overlap-input-quant")
+    if variant.startswith("parallel"):
+        cmd.append("--parallel-demand")
     return cmd
 
 
@@ -62,6 +65,8 @@ def summarize(root):
         "Each group: 5 warmups, 20 timed requests, separate profile phase in the same service.\n"
         "Input grouping remains after weight readiness; only quantization moves before the wait.\n"
         "prefetch3/4/6/8 change only the prefetch cap; no input quantization overlap.\n"
+        "parallel1/2/3/4/6/8: same cap, demand publication before prefetch join; "
+        "independent native worker/load stream.\n"
     ]
     comparable = True
     for tokens in (5, 128):

@@ -52,6 +52,8 @@ class NativeTimings(CallbackTimings):
             mstx_errors=result["marker_errors"] + self.marker_errors,
             loading_stream=self.loading_stream,
             native=True,
+            parallel_demand=bool(self.additional_loading_streams),
+            additional_loading_streams=self.additional_loading_streams,
             pipeline=self.pipeline is not None,
             pipeline_jobs=(self.pipeline.submitted_count() - self.pipeline_start) if self.pipeline else None,
             scope=(
@@ -73,5 +75,10 @@ def install_native_profile(manager, port):
     collector = NativeTimings(profiler, manager._native_update.pipeline)
     device = current_device()
     collector.loading_stream = loading_stream_identity(manager.load_stream, device)
+    if getattr(manager._native_update, "parallel_demand", False):
+        collector.loading_stream["role"] = "prefetch"
+        identity = loading_stream_identity(manager._native_update.demand_stream, device)
+        identity["role"] = "demand"
+        collector.additional_loading_streams.append(identity)
     collector.serve(port, clock_device=device)
     manager._callback_timing = collector

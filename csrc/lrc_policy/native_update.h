@@ -4,6 +4,8 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <condition_variable>
+#include <chrono>
 #include "native_task.h"
 #include "native_profile.h"
 #ifndef _WIN32
@@ -23,13 +25,14 @@ class NativeTransfers {
   std::vector<size_t> sizes;
   void* stream;
   bool cpu;
+  std::string library_path;
   std::shared_ptr<NativeRanges> profiler;
   uint64_t batches = 0, copies = 0, bytes = 0;
   std::vector<std::pair<Id, Id>> identity_loads;
   NativeTransfers(Addresses src, Addresses dst, std::vector<size_t> lengths,
                   uintptr_t stream_ptr, const std::string& library, bool cpu_test)
       : sources(std::move(src)), destinations(std::move(dst)), sizes(std::move(lengths)),
-        stream(reinterpret_cast<void*>(stream_ptr)), cpu(cpu_test) {
+        stream(reinterpret_cast<void*>(stream_ptr)), cpu(cpu_test), library_path(library) {
     if (sources.empty() || destinations.empty() || sizes.empty())
       throw std::invalid_argument("empty native transfer table");
     for (auto size : sizes) if (!size) throw std::invalid_argument("zero copy size");
@@ -164,6 +167,25 @@ struct NativeArray {
   }
 };
 
+// One captured prefetch/demand pair. No Python objects are touched on replay.
+// The prospective mapping is private: it never advertises in-flight weights to
+// the device. Demand publishes its final mapping only after BOTH copies finish.
+struct NativeParallelState {
+  std::mutex mutex;
+  std::condition_variable changed;
+  uint64_t produced = 0, consumed = 0;
+  bool ready = false, done = false, failed = false;
+  bool hold_for_cpu_test = false, demand_copied = false;
+  std::vector<Id> mapping, reserved;
+  template <typename Predicate>
+  void wait(std::unique_lock<std::mutex>& lock, Predicate predicate) {
+    if (!changed.wait_for(lock, std::chrono::milliseconds(NativeTransfers::kCopyTimeoutMs),
+                          [&] { return failed || predicate(); }))
+      throw std::runtime_error("parallel prefetch dependency timed out");
+    if (failed) throw std::runtime_error("parallel prefetch/demand dependency failed");
+  }
+};
+
 class NativeUpdate {
  public:
   MoeNativeTask task;
@@ -176,6 +198,7 @@ class NativeUpdate {
   std::unique_ptr<NativeArray> scores;
   Id layer, cap;
   bool prefetch;
+  std::shared_ptr<NativeParallelState> parallel;
   struct Plan {
     std::vector<std::pair<Id, Id>> loads;
     std::vector<Id> victims, missing;
@@ -205,21 +228,28 @@ class NativeUpdate {
         throw std::invalid_argument("native scores must match IDs and be float32/64");
     }
     task.context = this;
-    task.run = [](void* self) { static_cast<NativeUpdate*>(self)->execute(); };
+    task.run = &NativeUpdate::run_task;
   }
+
+  static void run_task(void* self) { static_cast<NativeUpdate*>(self)->execute(); }
 
   void execute() {
     NativeMeasurement measurement(transfer->profiler);
     const std::string context = measurement.call ?
         "backend=cpp|layer=" + std::to_string(layer) + "|kind=" +
         (prefetch ? "prefetch" : "reactive") + "|rows=" + std::to_string(ids.shape[0]) +
-        "|call=" + std::to_string(measurement.call) : "";
+        "|call=" + std::to_string(measurement.call) + (parallel ? "|parallel=1" : "") : "";
     NativeRange host_range(measurement.get(), "host_callback", context);
     NativeRange update_range(measurement.get(), "update_weights", context);
-    std::lock_guard<std::recursive_mutex> guard(policy->mutex);
-    auto work = plan();
-    transfer->submit(work.loads, measurement.get(), context);
-    commit(work);
+    Plan work;
+    if (parallel) {
+      work = execute_parallel(measurement.get(), context);
+    } else {
+      std::lock_guard<std::recursive_mutex> guard(policy->mutex);
+      work = plan();
+      transfer->submit(work.loads, measurement.get(), context);
+      commit(work);
+    }
     // Capture-only evidence. No Python/GIL or formatting during timed requests.
     if (measurement.get()) {
       auto join = [](const std::set<Id>& values) {
@@ -246,7 +276,93 @@ class NativeUpdate {
     }
   }
 
-  Plan plan() {
+  Plan execute_parallel(NativeRanges* ranges, const std::string& context) {
+    auto& state = *parallel;
+    try {
+      Plan work;
+      bool planned_inflight = false, slot_fallback = false, copied_inflight = false;
+      size_t reused_inflight = 0;
+      {
+        std::unique_lock<std::mutex> lock(state.mutex);
+        if (state.failed) throw std::runtime_error("parallel pair previously failed");
+        if (prefetch) {
+          if (state.produced != state.consumed)
+            throw std::runtime_error("parallel prefetch reused before demand completion");
+          state.ready = state.done = state.demand_copied = false;
+          work = plan();
+          // Reserve destination slots before releasing the planning lock.
+          commit(work);
+          state.mapping.resize(mapping.shape[0]);
+          for (Id e = 0; e < mapping.shape[0]; ++e) state.mapping[e] = mapping.mapping(e);
+          state.reserved = work.missing;
+          ++state.produced;
+          state.ready = true;
+          state.changed.notify_all();
+          if (transfer->cpu) state.wait(lock, [&] { return !state.hold_for_cpu_test; });
+        } else {
+          NativeRange dependency(ranges, "prefetch_plan_wait", context);
+          state.wait(lock, [&] { return state.ready && state.produced == state.consumed + 1; });
+          for (Id e = 0; e < mapping.shape[0]; ++e) mapping.write(e, state.mapping[e]);
+          // In-flight destinations cannot be evicted. If they occupy too much
+          // of the cache, safely wait and then reclaim unused prefetched slots.
+          std::unordered_set<Id> needed, protected_ids;
+          for (Id r = 0; r < ids.shape[0]; ++r) for (Id c = 0; c < ids.shape[1]; ++c) {
+            auto e = ids.id(r, c);
+            if (e >= 0 && e < mapping.shape[0]) needed.insert(e);
+          }
+          protected_ids = needed;
+          if (!state.done) protected_ids.insert(state.reserved.begin(), state.reserved.end());
+          size_t missing = 0, available = 0;
+          for (auto e : needed) if (mapping.mapping(e) < 0) ++missing;
+          for (Id e = 0; e < mapping.shape[0]; ++e)
+            if (mapping.mapping(e) >= 0 && !protected_ids.count(e)) ++available;
+          if (missing > available) {
+            slot_fallback = true;
+            NativeRange fallback(ranges, "prefetch_slot_wait", context);
+            state.wait(lock, [&] { return state.done; });
+          }
+          planned_inflight = !state.done;
+          if (planned_inflight)
+            for (auto e : state.reserved) reused_inflight += needed.count(e);
+          work = plan(state.done ? std::vector<Id>{} : state.reserved);
+        }
+      }
+      // Separate streams and transfer descriptors; no cache-policy mutex is
+      // held while either thread waits for DMA completion.
+      transfer->submit(work.loads, ranges, context);
+      {
+        std::unique_lock<std::mutex> lock(state.mutex);
+        if (prefetch) {
+          state.done = true;
+          state.changed.notify_all();
+        } else {
+          copied_inflight = !state.done && !work.loads.empty();
+          state.demand_copied = true;
+          state.changed.notify_all();
+          NativeRange dependency(ranges, "prefetch_dependency_wait", context);
+          state.wait(lock, [&] { return state.done; });
+          commit(work);
+          ++state.consumed;
+        }
+      }
+      if (ranges && !prefetch) {
+        NativeRange evidence(ranges, "parallel_execution", context +
+            "|planned_inflight=" + std::to_string(planned_inflight) +
+            "|copied_inflight=" + std::to_string(copied_inflight) +
+            "|slot_fallback=" + std::to_string(slot_fallback) +
+            "|reused_inflight=" + std::to_string(reused_inflight) +
+            "|demand_loads=" + std::to_string(work.loads.size()));
+      }
+      return work;
+    } catch (...) {
+      std::lock_guard<std::mutex> lock(state.mutex);
+      state.failed = true;
+      state.changed.notify_all();
+      throw;
+    }
+  }
+
+  Plan plan(const std::vector<Id>& protected_inflight = {}) {
     std::lock_guard<std::recursive_mutex> guard(policy->mutex);
     const Id n = mapping.shape[0];
     std::vector<Id> resident, original(n);
@@ -290,6 +406,7 @@ class NativeUpdate {
     // Expert selection and victim ordering are unchanged; physical slot pairing
     // can differ. The mapping is committed only after all transfers complete.
     std::sort(missing.begin(), missing.end());
+    needed.insert(protected_inflight.begin(), protected_inflight.end());
     auto victims = policy->choose(layer, resident, needed, missing.size());
     if (victims.size() != missing.size()) throw std::runtime_error("native expert cache has insufficient slots");
     std::vector<std::pair<Id, Id>> loads;
@@ -328,7 +445,51 @@ inline void bind_native_update(py::module_& m) {
         t.enqueue(loads);
       })
       .def("enqueue_all", &NativeTransfers::enqueue_all, py::call_guard<py::gil_scoped_release>())
-      .def("set_profiler", [](NativeTransfers& t, std::shared_ptr<NativeRanges> p) { t.profiler = std::move(p); });
+      .def("set_profiler", [](NativeTransfers& t, std::shared_ptr<NativeRanges> p) { t.profiler = std::move(p); })
+      .def("fork_stream", [](NativeTransfers& t, uintptr_t stream) {
+        if (!t.cpu && stream == reinterpret_cast<uintptr_t>(t.stream))
+          throw std::invalid_argument("parallel copies require independent streams");
+        auto copy = std::make_shared<NativeTransfers>(t.sources, t.destinations, t.sizes, stream, t.library_path, t.cpu);
+        copy->profiler = t.profiler;
+        return copy;
+      });
+  py::class_<NativeParallelState, std::shared_ptr<NativeParallelState>>(m, "NativeParallelState")
+      .def("status", [](NativeParallelState& s) {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        py::dict d;
+        d["produced"] = s.produced; d["consumed"] = s.consumed;
+        d["ready"] = s.ready; d["done"] = s.done;
+        d["demand_copied"] = s.demand_copied; d["failed"] = s.failed;
+        return d;
+      })
+      .def("release_cpu_test", [](NativeParallelState& s) {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        s.hold_for_cpu_test = false;
+        s.changed.notify_all();
+      });
+  m.def("link_native_parallel_tasks", [](py::capsule pf, py::capsule demand, bool hold_cpu_test) {
+    auto get = [](py::capsule c) {
+      if (!c.name() || std::string(c.name()) != MoeNativeTask::capsule_name)
+        throw std::invalid_argument("invalid native capsule");
+      auto* task = static_cast<MoeNativeTask*>(c.get_pointer());
+      if (!task || task->abi != 1 || task->run != &NativeUpdate::run_task || !task->context)
+        throw std::invalid_argument("parallel pair requires native update tasks");
+      return static_cast<NativeUpdate*>(task->context);
+    };
+    auto* p = get(pf); auto* d = get(demand);
+    if (!p->prefetch || d->prefetch || p->layer != d->layer || p->policy != d->policy ||
+        p->parallel || d->parallel || p->transfer == d->transfer ||
+        p->transfer->cpu != d->transfer->cpu ||
+        p->transfer->sources != d->transfer->sources || p->transfer->destinations != d->transfer->destinations ||
+        p->transfer->sizes != d->transfer->sizes || p->mapping.data == d->mapping.data ||
+        (!p->transfer->cpu && p->transfer->stream == d->transfer->stream) ||
+        (hold_cpu_test && (!p->transfer->cpu || !d->transfer->cpu)))
+      throw std::invalid_argument("invalid parallel prefetch/demand pair");
+    auto state = std::make_shared<NativeParallelState>();
+    state->hold_for_cpu_test = hold_cpu_test;
+    p->parallel = d->parallel = state;
+    return state;
+  }, py::arg("prefetch"), py::arg("demand"), py::arg("hold_cpu_test") = false);
   m.def("native_update_task", [](std::shared_ptr<Policy> policy, std::shared_ptr<NativeTransfers> table,
                                  Id layer, py::array ids, py::object scores, py::array mapping,
                                  bool prefetch, Id cap, py::object owners) {

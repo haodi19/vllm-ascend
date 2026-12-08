@@ -308,6 +308,7 @@ def report_scope(report):
 
 def reanalyze(runs, output, report):
     results, reference, requested_cases = {}, None, set()
+    not_applicable = set()
     with (output / "prefetch_overlap_details.log").open("w", encoding="utf-8") as details:
         for root, case, trace in saved_traces(runs):
             requested_cases.add(case)
@@ -316,6 +317,10 @@ def reanalyze(runs, output, report):
                 raise ValueError("Python/native saved output references differ")
             reference = expected
             counters = json.loads(saved_case_file(root, case, "profile_counters.json").read_text(encoding="utf-8"))
+            if counters.get("parallel_demand"):
+                report(f"{case}: 两种串行Host间隔重统计不适用于并行协议；独立记录有符号间隔和实际重叠。")
+                not_applicable.add(case)
+                continue
             if bool(counters.get("native")) != (case in ("native", "native_full", "native_pipeline")):
                 raise ValueError(f"{case}: saved counters do not identify the expected update backend")
             report(f"START {case}: physical_npu={device}; trace={trace}")
@@ -356,10 +361,12 @@ def reanalyze(runs, output, report):
                 # Preserve the other case and the reason; never present missing results as zero.
                 report(f"CASE_UNAVAILABLE {case}: {type(exc).__name__}: {exc}")
     (output / "prefetch_overlap.json").write_text(json.dumps(results, ensure_ascii=False), encoding="utf-8")
+    if not results and not_applicable == requested_cases and requested_cases:
+        return "OVERLAP_NOT_APPLICABLE_PARALLEL_PROTOCOL"
     render(results, report)
     if (
         not results
-        or set(results) != requested_cases
+        or set(results) | not_applicable != requested_cases
         or any(
             r.get("coordinate_estimate", r)["classification"]["unmapped"]["count"] == len(r["rows"])
             for r in results.values()
