@@ -3,10 +3,10 @@
 
 import argparse
 import json
-import subprocess
 import sys
 from pathlib import Path
 
+from native_group_recovery import MAX_GROUP_ATTEMPTS, UnsafeRecovery, run_group
 from summarize_native_moe_results import rebuild
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -68,6 +68,12 @@ def summarize(root):
         "parallel1/2/3/4/6/8: same cap, demand publication before prefetch join; "
         "independent native worker/load stream.\n"
     ]
+    attempt_log = root / "status.txt"
+    if attempt_log.exists():
+        sections.append(
+            "GROUP_ATTEMPTS (failed startup attempts: saved in retry_history, excluded from performance tables):\n"
+            + attempt_log.read_text(encoding="utf-8")
+        )
     comparable = True
     for tokens in (5, 128):
         token_root = root / f"token{tokens}"
@@ -134,19 +140,38 @@ def main():
     root = args.output_root.resolve()
     root.mkdir(parents=True, exist_ok=True)
     jobs = [(t, v, root / f"token{t}" / v) for t in args.tokens for v in args.variant]
-    if len({p for _, _, p in jobs}) != len(jobs) or any(p.exists() for _, _, p in jobs):
-        parser.error("selected results already exist or are duplicated; use a fresh _02 directory")
+    if len({p for _, _, p in jobs}) != len(jobs):
+        parser.error("selected groups are duplicated")
     lock = root / ".suite.lock"
-    lock.mkdir()  # Atomic exclusion; never overwrite another run.
+    try:
+        lock.mkdir()  # Atomic exclusion; never overwrite another run.
+    except FileExistsError:
+        parser.error(f"suite lock exists: {lock}; wait for the current batch to exit before resuming")
     failed = False
     try:
+        print(
+            f"RECOVERY: startup timeout only; max_attempts={MAX_GROUP_ATTEMPTS}; "
+            "completed groups reused; failed attempts kept in retry_history; cleanup required",
+            flush=True,
+        )
         for tokens, variant, output in jobs:
-            print(f"START token{tokens}/{variant}", flush=True)
-            code = subprocess.call(command(args, tokens, variant, output), cwd=ROOT)
+            try:
+                code = run_group(
+                    args,
+                    tokens,
+                    variant,
+                    output,
+                    command(args, tokens, variant, output),
+                    ROOT,
+                    report=lambda message: print(message, flush=True),
+                )
+            except UnsafeRecovery as exc:
+                print(f"RECOVERY_STOP: {exc}; no further service started", flush=True)
+                failed = True
+                break
             failed |= code != 0
-            with (root / "status.txt").open("a", encoding="utf-8") as log:
-                log.write(f"token={tokens} variant={variant} exit={code}\n")
-            failed |= not summarize(root)
+            summarize(root)
+        failed |= not summarize(root)
     finally:
         lock.rmdir()
     print(f"BATCH_EXIT={int(failed)} SUMMARY_FILE={root / 'summary.txt'}", flush=True)

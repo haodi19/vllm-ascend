@@ -1,0 +1,144 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Group-local startup retries: preserve successes, logs and cleanup boundaries."""
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / "script"))
+import native_group_recovery as recovery  # noqa: E402
+
+
+class GroupRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.output = self.root / "token5/parallel1"
+        self.args = SimpleNamespace(output_root=self.root, port=8156, timing_port=18156)
+        self.messages = []
+
+    def write_attempt(self, error=recovery.STARTUP_TIMEOUT_ERROR, cleanup=True):
+        artifacts = self.output / "native"
+        artifacts.mkdir(parents=True, exist_ok=True)
+        (artifacts / "run_status.json").write_text(json.dumps(dict(exit_code=1, error=error)), encoding="utf-8")
+        (self.output / "run_details.log").write_text(
+            "HOST_SERVICE_GROUP_EXITED pgid=12345\n" if cleanup else "cleanup failed\n", encoding="utf-8"
+        )
+
+    def success(self):
+        self.write_attempt()
+        artifacts = self.output / "native"
+        (artifacts / "run_status.json").write_text(json.dumps(dict(exit_code=0, error="")), encoding="utf-8")
+        (artifacts / "timing_result.json").write_text(
+            json.dumps(dict(output_match=True, stream_samples=[dict(completion_tokens=5)] * 20)), encoding="utf-8"
+        )
+        (artifacts / "profile_report.json").write_text(json.dumps(dict(scan=dict(usable=True))), encoding="utf-8")
+
+    def run_group(self):
+        return recovery.run_group(self.args, 5, "parallel1", self.output, ["fake"], ROOT, self.messages.append)
+
+    def test_timeout_retries_only_current_group_and_preserves_attempt(self):
+        other = self.root / "token5/baseline"
+        other.mkdir(parents=True)
+        (other / "keep.txt").write_text("completed", encoding="utf-8")
+        calls = []
+
+        def child(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                self.write_attempt()
+                return 1
+            self.success()
+            return 0
+
+        with (
+            patch.object(recovery, "verify_retryable") as verify,
+            patch.object(recovery.subprocess, "call", side_effect=child),
+            patch.object(recovery.time, "sleep") as sleep,
+        ):
+            self.assertEqual(self.run_group(), 0)
+        self.assertEqual(len(calls), 2)
+        verify.assert_called_once()
+        sleep.assert_called_once_with(30)
+        self.assertTrue((self.root / "retry_history/token5/parallel1/attempt_01/native/run_status.json").exists())
+        self.assertEqual((other / "keep.txt").read_text(), "completed")
+
+    def test_resume_skips_complete_group_without_launch(self):
+        self.success()
+        with patch.object(recovery.subprocess, "call") as child:
+            self.assertEqual(self.run_group(), 0)
+        child.assert_not_called()
+
+    def test_failed_profile_does_not_restart_model_or_discard_timing(self):
+        self.success()
+        self.write_attempt(error="RuntimeError: profile validation failed")
+        with patch.object(recovery.subprocess, "call") as child:
+            self.assertEqual(self.run_group(), 1)
+        child.assert_not_called()
+        self.assertTrue((self.output / "native/timing_result.json").exists())
+
+    def test_three_attempt_limit_survives_resume(self):
+        def child(*args, **kwargs):
+            self.write_attempt()
+            return 1
+
+        with (
+            patch.object(recovery, "verify_retryable"),
+            patch.object(recovery.subprocess, "call", side_effect=child) as invoke,
+            patch.object(recovery.time, "sleep"),
+        ):
+            self.assertEqual(self.run_group(), 1)
+            self.assertEqual(invoke.call_count, 3)
+            self.assertEqual(self.run_group(), 1)
+            self.assertEqual(invoke.call_count, 3)
+
+    def test_missing_cleanup_aborts_before_any_restart(self):
+        self.write_attempt(cleanup=False)
+        with patch.object(recovery.subprocess, "call") as child, self.assertRaises(recovery.UnsafeRecovery):
+            self.run_group()
+        child.assert_not_called()
+
+    def test_live_group_and_occupied_port_reject_recovery(self):
+        self.write_attempt()
+        with (
+            patch.object(Path, "exists", return_value=True),
+            patch.object(recovery, "group_members", return_value=[12346]),
+            patch.object(recovery, "wait_port_free") as ports,
+        ):
+            with self.assertRaises(recovery.UnsafeRecovery):
+                recovery.verify_retryable(self.output, (8156, 18156))
+            ports.assert_not_called()
+        with (
+            patch.object(Path, "exists", return_value=True),
+            patch.object(recovery, "group_members", return_value=[]),
+            patch.object(recovery, "wait_port_free", side_effect=RuntimeError("port occupied")),
+            self.assertRaises(recovery.UnsafeRecovery),
+        ):
+            recovery.verify_retryable(self.output, (8156, 18156))
+
+    def test_confirmed_cleanup_and_free_ports_allow_recovery(self):
+        self.write_attempt()
+        with (
+            patch.object(Path, "exists", return_value=True),
+            patch.object(recovery, "group_members", return_value=[]) as members,
+            patch.object(recovery, "wait_port_free") as ports,
+        ):
+            recovery.verify_retryable(self.output, (8156, 18156))
+        members.assert_called_once_with(12345)
+        self.assertEqual([call.args[0] for call in ports.call_args_list], [8156, 18156])
+
+    def test_archive_rejects_destination_outside_run(self):
+        self.write_attempt()
+        with self.assertRaises(ValueError):
+            recovery.archive_attempt(self.root, self.output, self.root.parent / "outside", 1)
+        self.assertTrue(self.output.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
