@@ -94,6 +94,7 @@ class NativeRunnerTests(unittest.TestCase):
         profile_error=False,
         host_cpus=None,
         reference_pair=False,
+        profile_only=False,
     ):
         """Exercise the complete runner without processes, Torch or NPU."""
         library = directory / "libhost_sync_device.so"
@@ -119,6 +120,8 @@ class NativeRunnerTests(unittest.TestCase):
             argv += ["--host-cpus", "auto"]
         if reference_pair:
             argv += ["--reference-serial-pair"]
+        if profile_only:
+            argv += ["--profile-only"]
         sample = dict(
             digest="same",
             usage=dict(completion_tokens=5),
@@ -177,11 +180,12 @@ class NativeRunnerTests(unittest.TestCase):
             return child
 
         def capture(*args, **kwargs):
-            if reference_pair:
-                self.assertEqual(stopped, services)
+            if profile_only:
+                self.assertEqual(services, [])
+                self.assertEqual(requests.call_count, 0)
                 self.assertNotIn("live_service", kwargs)
+                self.assertIsNone(args[7])
                 self.assertEqual(list(args[1]), ["python", "native"])
-                self.assertEqual(requests.call_count, 6)
                 return {}
             self.assertIs(kwargs["live_service"], services[-1])
             self.assertNotIn(services[-1], stopped)
@@ -234,19 +238,28 @@ class NativeRunnerTests(unittest.TestCase):
         self.assertEqual(stopped, services)
         return code, output, launched, requests.call_count, profiles
 
-    def test_reference_pair_times_without_instrumentation_then_restarts_for_profile(self):
+    def test_reference_pair_reuses_each_timed_service_for_profile(self):
         with tempfile.TemporaryDirectory() as temp:
             code, output, launched, count, profiles = self.run_mock_comparison(Path(temp), reference_pair=True)
             self.assertEqual(code, 0)
             self.assertEqual(launched, ["python", "native"])
             self.assertEqual(count, 6)
-            profiles.assert_called_once()
+            self.assertEqual(profiles.call_count, 2)
             for case in launched:
                 result = json.loads((output / case / "timing_result.json").read_text())
-                self.assertEqual(result["instrumentation"], {"mode": "disabled_at_launch"})
+                self.assertEqual(result["instrumentation"]["mode"], "same_service_gated_v1")
                 command = json.loads((output / case / "command.json").read_text())
                 config = json.loads(command[command.index("--additional-config") + 1])["expert_offload_config"]
                 self.assertEqual(config["native_reference_serial"], case == "native")
+
+    def test_reference_profile_only_skips_all_timing_requests(self):
+        with tempfile.TemporaryDirectory() as temp:
+            code, output, launched, count, profiles = self.run_mock_comparison(
+                Path(temp), reference_pair=True, profile_only=True
+            )
+            self.assertEqual((code, launched, count), (0, [], 0))
+            profiles.assert_called_once()
+            self.assertFalse(list(output.rglob("timing_result.json")))
 
     def test_marker_leak_rejects_timing_before_profile_or_result_acceptance(self):
         for case in ("python", "native", "native_full"):

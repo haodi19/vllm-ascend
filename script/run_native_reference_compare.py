@@ -20,10 +20,12 @@ def main():
     output = next_output(ROOT, "native_reference", reserve=False)
     print("CURRENT SOURCES: Python MTE combined vs original shared-scale native serial body.", flush=True)
     print(
-        "token5; cap1; no CPU binding/input overlap/parallel demand/pipeline; 5 warmups + 20 timed requests.",
+        "token5; cap1; no CPU binding/input overlap/parallel demand/pipeline; profile only, no timed requests.",
         flush=True,
     )
-    print("Fresh profile service for each case, 5 warmups; no native per-expert evidence markers.", flush=True)
+    print(
+        "Each case: one service, 5 warmups then 1 profile request; no native per-expert evidence markers.", flush=True
+    )
     print(f"SUMMARY_FILE={output / 'summary.txt'}", flush=True)
     result = subprocess.run(
         [
@@ -32,14 +34,13 @@ def main():
             "-B",
             str(ROOT / "script/run_native_moe_compare.py"),
             "--reference-serial-pair",
+            "--profile-only",
             "--npu",
             str(args.npu),
             "--max-tokens",
             "5",
             "--warmup-requests",
             "5",
-            "--requests",
-            "20",
             "--profile-timeout",
             "600",
             "--output-dir",

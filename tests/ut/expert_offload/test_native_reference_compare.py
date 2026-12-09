@@ -28,6 +28,8 @@ class ReferenceDirectoryTest(unittest.TestCase):
                 self.assertTrue(output.is_dir())
                 outputs.append(output.name)
                 self.assertIn("--reference-serial-pair", command)
+                self.assertIn("--profile-only", command)
+                self.assertNotIn("--requests", command)
                 self.assertEqual(command[command.index("--max-tokens") + 1], "5")
                 return Mock(returncode=0)
 

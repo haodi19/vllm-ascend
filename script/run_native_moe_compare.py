@@ -450,7 +450,7 @@ def main():
     parser.add_argument(
         "--reference-serial-pair",
         action="store_true",
-        help="Current-source original native vs Python MTE; fresh warmed profile services",
+        help="Current-source original native vs Python MTE",
     )
     parser.add_argument("--npu", type=int, required=True)
     parser.add_argument(
@@ -470,6 +470,9 @@ def main():
     parser.add_argument("--skip-build", action="store_true")
     parser.add_argument("--library", type=Path, help="existing handshake library, required with --skip-build")
     parser.add_argument("--skip-profile", action="store_true", help="Timing only; omit the diagnostic capture phase")
+    parser.add_argument(
+        "--profile-only", action="store_true", help="Warm up and capture once per service; no timing run"
+    )
     parser.add_argument(
         "--profile-only-from",
         type=Path,
@@ -501,7 +504,9 @@ def main():
         if args.profile_only_from or args.overlap_input_quant or args.parallel_demand or args.host_cpus != "none":
             parser.error("reference serial pair cannot combine with continuation, overlap, parallel or CPU binding")
         args.case, args.prefetch_experts = "both", 1
-    same_service_profile = not args.skip_profile and not args.reference_serial_pair
+    if args.profile_only and (args.skip_profile or args.profile_only_from):
+        parser.error("--profile-only cannot combine with --skip-profile or --profile-only-from")
+    same_service_profile = not args.skip_profile
     if args.profile_only_from and args.host_cpus != "none":
         parser.error("Profile continuation preserves saved CPU bindings; do not pass --host-cpus")
     try:
@@ -645,6 +650,13 @@ def main():
             )
             for case in cases
         }
+        if args.profile_only:
+            report("PROFILE_ONLY: each case starts once; warmup then capture; no formal latency measurements")
+            for case, command in commands.items():
+                (case_directory(root, case) / "command.json").write_text(json.dumps(command), encoding="utf-8")
+            profile_cases(args, commands, root, env, report, wait_port_free, stop_process_group, None)
+            exit_code, error = 0, ""
+            return exit_code
         reference = None
         means = {}
         timings = {}
@@ -807,14 +819,6 @@ def main():
             if not args.skip_profile:
                 wait_port_free(args.timing_port, timeout=PORT_RELEASE_TIMEOUT)
             report(f"STOP service={case}; port={args.port} reusable")
-        if args.reference_serial_pair and not args.skip_profile:
-            report(
-                "REFERENCE_SERIAL: original task body; no expert evidence; "
-                f"fresh profile services, {args.warmup_requests} warmups"
-            )
-            profiles.update(
-                profile_cases(args, commands, root, env, report, wait_port_free, stop_process_group, reference)
-            )
         report("| Version | Decode mean ms (primary) | TTFT mean ms | TPOT mean ms/token | HTTP E2E mean ms |")
         report("| --- | ---: | ---: | ---: | ---: |")
         for case in cases:
@@ -857,7 +861,9 @@ def main():
                 json.dumps(dict(exit_code=exit_code, error=error, job_cases=active_cases)), encoding="utf-8"
             )
         try:
-            rebuild(root)
+            text = rebuild(root)
+            if args.profile_only:
+                write_summary(root, "PROFILE_ONLY: 仅预热及采集；未测正式 Decode/TPOT，计时栏缺失属预期。\n" + text)
             print(f"SUMMARY_FILE={root / 'summary.txt'}", flush=True)
         except Exception as exc:
             report(f"SUMMARY_FAILED {type(exc).__name__}: {exc}; saved results retained")

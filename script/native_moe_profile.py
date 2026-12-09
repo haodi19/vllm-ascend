@@ -232,7 +232,7 @@ def profile_cases(
     live_service=None,
     timing_status=None,
 ):
-    """Reuse a timed service, or launch for continuation/original-protocol control."""
+    """Reuse a timed service, or launch once for profile-only/continuation."""
     if live_service is not None and len(commands) != 1:
         raise ValueError("A live service can profile only its own case")
     repo = Path(__file__).resolve().parents[1]
@@ -256,7 +256,13 @@ def profile_cases(
                 with (artifacts / "profile.log").open("a", encoding="utf-8") as phase_log:
                     phase_log.write(message + "\n")
 
-        mode = "saved-result continuation" if live_service is None else "same service; no reload or second warmup"
+        mode = (
+            "profile only; warmup then capture"
+            if getattr(args, "profile_only", False)
+            else "saved-result continuation"
+            if live_service is None
+            else "same service; no reload or second warmup"
+        )
         report(f"PROFILE_START {case}; {mode}; log={log_path}")
         (artifacts / "profile_command.json").write_text(json.dumps(command), encoding="utf-8")
         log_context = log_path.open("w", encoding="utf-8") if live_service is None else contextlib.nullcontext()
@@ -328,8 +334,13 @@ def profile_cases(
                     counters.get("pipeline") is not True or counters.get("pipeline_jobs") != counters["count"]
                 ):
                     raise RuntimeError("Pipeline planning/DMA counts differ; refusing incomplete profile")
+                if expected_outputs is None:
+                    if not getattr(args, "profile_only", False):
+                        raise RuntimeError("Missing timed output reference")
+                    expected_outputs = [(samples[0]["digest"], samples[0]["usage"])]
                 if any((s["digest"], s["usage"]) != expected_outputs[0] for s in samples):
-                    raise RuntimeError("Profile output differs from timed requests")
+                    raise RuntimeError("Profile output differs from reference output")
+                report(f"PROFILE_OUTPUT_MATCH {case}: PASS; reference=first profile or saved timing")
                 if case in (
                     "native",
                     "native_full",
@@ -400,7 +411,7 @@ def profile_cases(
 
 
 def report_profiles(profiles, root, report):
-    report(f"PROFILE_COMPLETE cases={','.join(profiles)}; each profile output matched the saved timing reference")
+    report(f"PROFILE_COMPLETE cases={','.join(profiles)}; output parity checked during collection")
     report("PROFILE_MEASUREMENT: Host gap = next task entry - previous task return; includes zero-load tasks.")
     if "native_pipeline" in profiles:
         report(

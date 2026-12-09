@@ -44,6 +44,63 @@ def fixture():
 
 
 class NativeProfileTests(unittest.TestCase):
+    def test_profile_only_launches_once_and_only_warms_then_captures(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            args = SimpleNamespace(
+                port=8156,
+                timing_port=18156,
+                startup_timeout=60,
+                max_tokens=5,
+                warmup_requests=5,
+                request_timeout=60,
+                profile_timeout=60,
+                profile_requests=1,
+                bubble_stream_name="auto",
+                profile_only=True,
+            )
+            command = ["python", "--additional-config", '{"expert_offload_config":{}}']
+            child = Mock(pid=123)
+            child.poll.return_value = None
+            controls, captures = [], []
+
+            def request(_opener, _port, path, *args, **kwargs):
+                controls.append(path)
+                if path == "/v1/models":
+                    return dict(data=[dict(id="model")])
+                if path == "/status":
+                    return dict(mstx_enabled=True)
+                if path in ("/clock/before", "/clock/after"):
+                    return dict(samples=[])
+                if path == "/stop":
+                    return dict(mstx_errors=0, errors=0, dropped=0, count=6)
+                return {}
+
+            def completion(*args, **kwargs):
+                captures.append("/start_profile" in controls)
+                return dict(digest="same", usage=dict(completion_tokens=5))
+
+            stop, ports = Mock(), Mock()
+            with (
+                patch.object(profile.subprocess, "Popen", return_value=child) as launch,
+                patch.object(profile, "request", side_effect=request),
+                patch.object(profile, "streaming_completion", side_effect=completion),
+                patch.object(profile, "check_host_memory"),
+                patch.object(profile, "after_service_memory"),
+                patch.object(profile, "wait_profile"),
+                patch.object(profile, "discover_roots", return_value=[root]),
+                patch.object(profile, "align_capture", return_value=dict(status="calibration_validated")),
+                patch.object(profile, "publish_aligned_capture", return_value=dict(status="exported")),
+                patch.object(profile, "analyze_profile", return_value=(dict(host_gaps=[]), "")),
+                patch.object(profile, "report_profiles"),
+            ):
+                profile.profile_cases(args, {"python": command}, root, {}, lambda _: None, ports, stop, None)
+            launch.assert_called_once()
+            stop.assert_called_once_with(child)
+            self.assertEqual(captures, [False] * 5 + [True])
+            self.assertTrue((root / "python/profile_report.json").is_file())
+            self.assertFalse((root / "python/timing_result.json").exists())
+
     def test_timing_gate_checks_both_python_and_native_status(self):
         before = dict(
             pid=123,
