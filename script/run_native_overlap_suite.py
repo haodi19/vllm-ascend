@@ -6,6 +6,7 @@ import json
 import sys
 from pathlib import Path
 
+from analyze_native_pair_process import analyze_group, render_suite
 from native_group_recovery import MAX_GROUP_ATTEMPTS, UnsafeRecovery, run_group
 from summarize_native_moe_results import rebuild
 
@@ -122,6 +123,7 @@ def summarize(root):
             + "\n"
             + "".join(details)
         )
+    sections.append(render_suite(root))
     (root / "summary.txt").write_text("\n".join(sections), encoding="utf-8")
     return comparable
 
@@ -170,6 +172,14 @@ def main():
                 failed = True
                 break
             failed |= code != 0
+            if code == 0 and variant in ("baseline", "prefetch2", "parallel1", "parallel2"):
+                print(f"PAIR_PROCESS token{tokens}/{variant} START", flush=True)
+                try:
+                    analyze_group(output)
+                    print(f"PAIR_PROCESS token{tokens}/{variant} DONE", flush=True)
+                except (OSError, ValueError, KeyError) as exc:
+                    failed = True
+                    print(f"PAIR_PROCESS_UNAVAILABLE token{tokens}/{variant}: {exc}", flush=True)
             summarize(root)
         failed |= not summarize(root)
     finally:
