@@ -21,6 +21,19 @@ spec.loader.exec_module(runner)
 
 
 class NativeRunnerTests(unittest.TestCase):
+    def test_reference_pair_uses_current_sources_and_only_native_reference_task(self):
+        source = (ROOT / "script/test_graph2.sh").read_text(encoding="utf-8")
+        for case in ("python", "native"):
+            cmd = runner.service_command(source, case, Path("test.so"), 8156, prefetch_experts=1, reference_serial=True)
+            config = json.loads(cmd[cmd.index("--additional-config") + 1])["expert_offload_config"]
+            self.assertEqual(config["native_reference_serial"], case == "native")
+            self.assertFalse(config["native_parallel_demand"])
+            self.assertFalse(config["native_overlap_input_quant"])
+            self.assertEqual(config["host_sync_worker_cpu"], -1)
+            self.assertEqual(config["host_sync_scan_mode"], "allocated")
+            self.assertEqual(config["host_sync_idle_probe"], "atomic")
+            self.assertEqual(config["host_sync_idle_mode"], "yield")
+
     def test_overlap_controls_are_independent_and_do_not_enable_pipeline(self):
         source = (ROOT / "script/test_graph2.sh").read_text(encoding="utf-8")
         for cap in (1, 2):
@@ -72,7 +85,15 @@ class NativeRunnerTests(unittest.TestCase):
         self.assertEqual(runner.selected_cases("all"), ("python", "native", "native_full"))
 
     def run_mock_comparison(
-        self, directory, case="both", *, varied_outputs=False, marker_leak=False, profile_error=False, host_cpus=None
+        self,
+        directory,
+        case="both",
+        *,
+        varied_outputs=False,
+        marker_leak=False,
+        profile_error=False,
+        host_cpus=None,
+        reference_pair=False,
     ):
         """Exercise the complete runner without processes, Torch or NPU."""
         library = directory / "libhost_sync_device.so"
@@ -96,6 +117,8 @@ class NativeRunnerTests(unittest.TestCase):
         ]
         if host_cpus:
             argv += ["--host-cpus", "auto"]
+        if reference_pair:
+            argv += ["--reference-serial-pair"]
         sample = dict(
             digest="same",
             usage=dict(completion_tokens=5),
@@ -131,6 +154,8 @@ class NativeRunnerTests(unittest.TestCase):
                     kwargs["stdout"].flush()
                 if config["host_update_backend"] in ("native", "native_full", "native_pipeline"):
                     kwargs["stdout"].write("[MOE-NATIVE] first native graph task completed without Python\n")
+                    if config.get("native_reference_serial"):
+                        kwargs["stdout"].write("[MOE-NATIVE] REFERENCE_SERIAL active;\n")
                     kwargs["stdout"].write(
                         "[MOE-NATIVE] SCALE_MEMORY "
                         + json.dumps(
@@ -152,6 +177,12 @@ class NativeRunnerTests(unittest.TestCase):
             return child
 
         def capture(*args, **kwargs):
+            if reference_pair:
+                self.assertEqual(stopped, services)
+                self.assertNotIn("live_service", kwargs)
+                self.assertEqual(list(args[1]), ["python", "native"])
+                self.assertEqual(requests.call_count, 6)
+                return {}
             self.assertIs(kwargs["live_service"], services[-1])
             self.assertNotIn(services[-1], stopped)
             self.assertEqual(requests.call_count, len(services) * 3)
@@ -202,6 +233,20 @@ class NativeRunnerTests(unittest.TestCase):
             code = runner.main()
         self.assertEqual(stopped, services)
         return code, output, launched, requests.call_count, profiles
+
+    def test_reference_pair_times_without_instrumentation_then_restarts_for_profile(self):
+        with tempfile.TemporaryDirectory() as temp:
+            code, output, launched, count, profiles = self.run_mock_comparison(Path(temp), reference_pair=True)
+            self.assertEqual(code, 0)
+            self.assertEqual(launched, ["python", "native"])
+            self.assertEqual(count, 6)
+            profiles.assert_called_once()
+            for case in launched:
+                result = json.loads((output / case / "timing_result.json").read_text())
+                self.assertEqual(result["instrumentation"], {"mode": "disabled_at_launch"})
+                command = json.loads((output / case / "command.json").read_text())
+                config = json.loads(command[command.index("--additional-config") + 1])["expert_offload_config"]
+                self.assertEqual(config["native_reference_serial"], case == "native")
 
     def test_marker_leak_rejects_timing_before_profile_or_result_acceptance(self):
         for case in ("python", "native", "native_full"):

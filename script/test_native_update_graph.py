@@ -13,7 +13,7 @@ PROFILE_FIRST_GENERATION = 4
 PROFILE_STOP_GENERATION = 7
 
 
-def run(library_path, native_profile=False):
+def run(library_path, native_profile=False, reference_serial=False):
     import _vllm_ascend_lrc as native
     import torch
     import torch_npu  # noqa: F401
@@ -66,7 +66,8 @@ def run(library_path, native_profile=False):
             experimental_config=torch_npu.profiler._ExperimentalConfig(mstx=True),
         )
     policy = native.Policy(1, 4, 32, 0.9, 1.0, 0.5, 0.3, 0.01, True)
-    task = native.native_update_task(
+    task_factory = native.native_reference_update_task if reference_serial else native.native_update_task
+    task = task_factory(
         policy,
         table,
         0,
@@ -189,9 +190,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--library", type=Path, required=True)
     parser.add_argument("--native-profile", action="store_true")
+    parser.add_argument("--reference-serial", action="store_true")
     args = parser.parse_args()
     try:
-        run(args.library, args.native_profile)
+        run(args.library, args.native_profile, args.reference_serial)
     except BaseException:
         traceback.print_exc()
         sys.stdout.flush()

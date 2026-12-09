@@ -1018,6 +1018,8 @@ class ExpertOffloadConfig:
         "host_sync_backend": "callback",
         # Experimental GIL-free MTE graph callbacks; default preserves Python.
         "native_overlap_input_quant": False,  # W4A8 decode: input quantization overlaps demand H2D.
+        # Opt-in original shared-scale serial task, without expert evidence markers.
+        "native_reference_serial": False,
         "native_parallel_demand": False,  # Native graph: publish demand before prefetch joins; reserve in-flight slots.
         "host_update_backend": "python",  # python / native / native_full / native_pipeline
         # MTE load submission; ordinary is the validated late-wait experiment baseline.

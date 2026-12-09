@@ -30,6 +30,9 @@ def validate_native_update_config(config):
     if type(overlap) is not bool or (overlap and mode != "native"):
         raise ValueError("native_overlap_input_quant must be boolean and requires native")
     parallel = config.get("native_parallel_demand", False)
+    reference = config.get("native_reference_serial", False)
+    if type(reference) is not bool or (reference and (mode != "native" or overlap or parallel)):
+        raise ValueError("native_reference_serial requires native without parallel/input overlap")
     if type(parallel) is not bool:
         raise ValueError("native_parallel_demand must be boolean")
     if parallel and (
@@ -194,6 +197,9 @@ class NativeUpdateRuntime:
         self.full_submit = manager.offload_config.host_update_backend in ("native_full", "native_pipeline")
         self.pipeline = None
         self.parallel_demand = getattr(manager.offload_config, "native_parallel_demand", False)
+        self.reference_serial = getattr(manager.offload_config, "native_reference_serial", False)
+        if self.reference_serial and not hasattr(self.native, "native_reference_update_task"):
+            raise RuntimeError("rebuild lrc_policy for original serial native reference")
         self.demand_tables = []
         self.descriptors = []
         self.prefill_tables = []
@@ -255,6 +261,10 @@ class NativeUpdateRuntime:
             "Python callback timers disabled",
             flush=True,
         )
+        if self.reference_serial:
+            print(
+                "[MOE-NATIVE] REFERENCE_SERIAL active; original shared-scale task; expert evidence disabled", flush=True
+            )
         print(
             "[MOE-NATIVE] SCALE_MEMORY "
             + json.dumps(
@@ -469,7 +479,12 @@ class NativeUpdateRuntime:
         for tensor in (ids, scores):
             if tensor is not None and (tensor.device.type != "cpu" or not tensor.is_pinned()):
                 raise ValueError("native request buffers must be pinned CPU tensors")
-        return self.native.native_update_task(
+        factory = (
+            self.native.native_reference_update_task
+            if getattr(self, "reference_serial", False)
+            else self.native.native_update_task
+        )
+        return factory(
             self.manager.cache_policy._native,
             self.demand_tables[index]
             if getattr(self, "parallel_demand", False) and not prefetch

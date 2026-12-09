@@ -30,6 +30,24 @@ except ImportError:
 
 
 class LayoutAndConfig(unittest.TestCase):
+    def test_reference_serial_is_opt_in_and_rejects_parallel_modes(self):
+        good = dict(
+            host_update_backend="native",
+            host_sync_backend="mte",
+            cache_policy_backend="cpp",
+            cache_policy_enabled=True,
+            native_reference_serial=True,
+        )
+        config.validate_native_update_config(good)
+        for extra in (
+            dict(host_update_backend="native_pipeline"),
+            dict(native_parallel_demand=True),
+            dict(native_overlap_input_quant=True),
+            dict(native_reference_serial=1),
+        ):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                config.validate_native_update_config(dict(good, **extra))
+
     def test_binding_config_rejects_silent_misconfiguration(self):
         for fields in (
             {"host_sync_worker_cpu": True},
@@ -647,6 +665,47 @@ class NativeExecution(unittest.TestCase):
         lrc.run_native_update_for_test(self.task(True))
         self.assertEqual(sum(self.mapping[4:] >= 0), 1)
         self.assertEqual(self.policy.step(0), 0)
+
+    def test_reference_serial_replay_matches_policy_and_copied_bytes(self):
+        self.fixture()
+        self.destination[:] = self.source[:4]
+        reference = lrc.Policy(1, 8, 32, 0.9, 1.0, 0.5, 0.3, 0.01, True)
+        reference_map = self.mapping.copy()
+        scores = np.zeros((1, 2), dtype=np.float32)
+        tasks = [
+            lrc.native_reference_update_task(
+                self.policy, self.table, 0, self.ids, scores, self.mapping, prefetch, 1, (self.source, self.destination)
+            )
+            for prefetch in (False, True)
+        ]
+        random = np.random.default_rng(125)
+        for step in range(200):
+            self.ids[:] = random.integers(0, 8, size=(1, 2))
+            scores[:] = random.random((1, 2))
+            prefetch = bool(step % 2)
+            reference.plan(0, self.ids, scores, reference_map, prefetch, 1, False)
+            lrc.run_native_update_for_test(tasks[int(prefetch)])
+            np.testing.assert_array_equal(self.mapping >= 0, reference_map >= 0)
+            self.assertEqual(self.policy.snapshot(0), reference.snapshot(0))
+            for eid in np.flatnonzero(self.mapping >= 0):
+                np.testing.assert_array_equal(self.destination[self.mapping[eid]], self.source[eid])
+
+    def test_reference_worker_failure_does_not_publish_success(self):
+        self.fixture()
+        self.mapping[0] = 100
+        task = lrc.native_reference_update_task(
+            self.policy, self.table, 0, self.ids, None, self.mapping, False, 1, (self.source, self.destination)
+        )
+        with hs.Session(slots=1, backend="cpu") as session:
+            session.register_task(0, lambda: self.fail("unexpected Python fallback"))
+            session.install_native_task(0, task)
+            session.start()
+            session.submit_for_test(0, 1)
+            with self.assertRaises(RuntimeError):
+                session.wait(0, 1)
+            state = session.snapshot(0)
+            self.assertEqual(state["done_generation"], 0)
+            self.assertEqual(state["error_generation"], 1)
 
     def test_random_replay_matches_existing_planner_residency_and_lrc(self):
         self.fixture()

@@ -232,7 +232,7 @@ def profile_cases(
     live_service=None,
     timing_status=None,
 ):
-    """Reuse a timed service; launch only for explicit saved-result continuation."""
+    """Reuse a timed service, or launch for continuation/original-protocol control."""
     if live_service is not None and len(commands) != 1:
         raise ValueError("A live service can profile only its own case")
     repo = Path(__file__).resolve().parents[1]
@@ -339,6 +339,12 @@ def profile_cases(
                 ):
                     raise RuntimeError("Native profile did not execute native graph tasks")
                 if case in ("native", "native_full", "native_pipeline"):
+                    if getattr(
+                        args, "reference_serial_pair", False
+                    ) and "[MOE-NATIVE] REFERENCE_SERIAL active;" not in log_path.read_text(
+                        encoding="utf-8", errors="replace"
+                    ):
+                        raise RuntimeError("original serial native profile path was not activated")
                     report_native_scale_memory(log_path, report)
                     if case in ("native_full", "native_pipeline"):
                         verify_full_submit(log_path)

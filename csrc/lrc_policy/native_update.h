@@ -233,6 +233,71 @@ class NativeUpdate {
 
   static void run_task(void* self) { static_cast<NativeUpdate*>(self)->execute(); }
 
+  // Original shared-scale serial body: retain lock lifetime and omit later evidence work.
+  // Original shared-scale serial body for controlled comparisons. Keep its
+  // lock and local lifetimes; opt-in only, without per-expert capture evidence.
+  void execute_reference() {
+    NativeMeasurement measurement(transfer->profiler);
+    const std::string context = measurement.call ?
+        "backend=cpp|layer=" + std::to_string(layer) + "|kind=" +
+        (prefetch ? "prefetch" : "reactive") + "|rows=" + std::to_string(ids.shape[0]) +
+        "|call=" + std::to_string(measurement.call) : "";
+    NativeRange host_range(measurement.get(), "host_callback", context);
+    NativeRange update_range(measurement.get(), "update_weights", context);
+    std::lock_guard<std::recursive_mutex> guard(policy->mutex);
+    const Id n = mapping.shape[0];
+    std::vector<Id> resident, original(n);
+    std::set<Id> occupied;
+    for (Id e = 0; e < n; ++e) {
+      original[e] = mapping.mapping(e);
+      if (original[e] < -1 || original[e] >= static_cast<Id>(transfer->destinations.size()) ||
+          (original[e] >= 0 && !occupied.insert(original[e]).second))
+        throw std::runtime_error("native mapping has invalid or duplicate slots");
+      if (original[e] >= 0) resident.push_back(e);
+    }
+    std::vector<std::vector<Id>> rows(ids.shape[0], std::vector<Id>(ids.shape[1]));
+    std::vector<std::vector<double>> values;
+    if (scores) values.assign(ids.shape[0], std::vector<double>(ids.shape[1]));
+    std::unordered_set<Id> needed;
+    std::vector<Id> candidates;
+    std::vector<double> best(n, -std::numeric_limits<double>::infinity());
+    for (Id r = 0; r < ids.shape[0]; ++r) for (Id c = 0; c < ids.shape[1]; ++c) {
+      Id e = ids.id(r, c);
+      rows[r][c] = e;
+      double value = scores ? scores->score(r, c) : -static_cast<double>(c * ids.shape[0] + r);
+      if (scores) values[r][c] = value;
+      if (e < 0 || e >= n) {
+        if (prefetch) throw std::runtime_error("invalid prefetch expert ID");
+        continue;
+      }
+      needed.insert(e);
+      if (original[e] < 0 && value > best[e]) {
+        if (best[e] == -std::numeric_limits<double>::infinity()) candidates.push_back(e);
+        best[e] = value;
+      }
+    }
+    if (!prefetch) policy->observe_values(layer, rows, values, bool(scores));
+    std::vector<Id> missing;
+    if (prefetch) {
+      std::stable_sort(candidates.begin(), candidates.end(), [&](Id a, Id b) { return best[a] > best[b]; });
+      candidates.resize(std::min(static_cast<size_t>(cap), candidates.size()));
+      missing = candidates;
+    } else for (Id e : needed) if (original[e] < 0) missing.push_back(e);
+    // Explicit deterministic ordering, independent of Python's hash table.
+    // Expert selection and victim ordering are unchanged; physical slot pairing
+    // can differ. The mapping is committed only after all transfers complete.
+    std::sort(missing.begin(), missing.end());
+    auto victims = policy->choose(layer, resident, needed, missing.size());
+    if (victims.size() != missing.size()) throw std::runtime_error("native expert cache has insufficient slots");
+    std::vector<std::pair<Id, Id>> loads;
+    for (size_t i = 0; i < missing.size(); ++i) loads.emplace_back(original[victims[i]], missing[i]);
+    transfer->submit(loads, measurement.get(), context);
+    for (size_t i = 0; i < missing.size(); ++i) {
+      mapping.write(victims[i], -1);
+      mapping.write(missing[i], loads[i].first);
+    }
+  }
+
   void execute() {
     NativeMeasurement measurement(transfer->profiler);
     const std::string context = measurement.call ?
@@ -494,6 +559,15 @@ inline void bind_native_update(py::module_& m) {
                                  Id layer, py::array ids, py::object scores, py::array mapping,
                                  bool prefetch, Id cap, py::object owners) {
     auto* update = new NativeUpdate(policy, table, layer, ids, scores, mapping, prefetch, cap, owners);
+    return py::capsule(&update->task, MoeNativeTask::capsule_name, [](void* ptr) {
+      delete static_cast<NativeUpdate*>(static_cast<MoeNativeTask*>(ptr)->context);
+    });
+  });
+  m.def("native_reference_update_task", [](std::shared_ptr<Policy> policy, std::shared_ptr<NativeTransfers> table,
+                                 Id layer, py::array ids, py::object scores, py::array mapping,
+                                 bool prefetch, Id cap, py::object owners) {
+    auto* update = new NativeUpdate(policy, table, layer, ids, scores, mapping, prefetch, cap, owners);
+    update->task.run = [](void* self) { static_cast<NativeUpdate*>(self)->execute_reference(); };
     return py::capsule(&update->task, MoeNativeTask::capsule_name, [](void* ptr) {
       delete static_cast<NativeUpdate*>(static_cast<MoeNativeTask*>(ptr)->context);
     });

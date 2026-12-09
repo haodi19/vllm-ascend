@@ -9,9 +9,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def next_output(root):
+def next_output(root, prefix="native_serial"):
     for number in range(1, 10000):
-        output = root / "bench_results" / f"native_serial_{number:02d}"
+        output = root / "bench_results" / f"{prefix}_{number:02d}"
         try:
             output.mkdir(parents=True, exist_ok=False)
         except FileExistsError:

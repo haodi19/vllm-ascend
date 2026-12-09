@@ -137,6 +137,7 @@ def validate_native_components(library, args, step):
             "--library",
             str(library),
             *([] if args.skip_profile else ["--native-profile"]),
+            *(["--reference-serial"] if getattr(args, "reference_serial_pair", False) else []),
         ],
         timeout=180,
     )
@@ -374,7 +375,15 @@ def stop_process_group(proc):
 
 
 def service_command(
-    source, case, library, port, host_cpus=None, prefetch_experts=None, overlap_input=False, parallel_demand=False
+    source,
+    case,
+    library,
+    port,
+    host_cpus=None,
+    prefetch_experts=None,
+    overlap_input=False,
+    parallel_demand=False,
+    reference_serial=False,
 ):
     match = re.search(r"(?m)^vllm\s+serve\s+", source)
     if match is None:
@@ -386,6 +395,7 @@ def service_command(
     config = json.loads(words[index])
     offload = config["expert_offload_config"]
     offload.update(
+        native_reference_serial=reference_serial and case == "native",
         native_parallel_demand=parallel_demand,
         host_update_backend=case,
         host_sync_backend="mte",
@@ -437,6 +447,11 @@ def main():
     parser.add_argument("--prefetch-experts", type=int, choices=(1, 2, 3, 4, 6, 8), default=None)
     parser.add_argument("--overlap-input-quant", action="store_true")
     parser.add_argument("--parallel-demand", action="store_true")
+    parser.add_argument(
+        "--reference-serial-pair",
+        action="store_true",
+        help="Current-source original native vs Python MTE; fresh warmed profile services",
+    )
     parser.add_argument("--npu", type=int, required=True)
     parser.add_argument(
         "--host-cpus",
@@ -482,6 +497,11 @@ def main():
         help="Persistent parent for fresh numbered handshake builds, independent of results",
     )
     args = parser.parse_args()
+    if args.reference_serial_pair:
+        if args.profile_only_from or args.overlap_input_quant or args.parallel_demand or args.host_cpus != "none":
+            parser.error("reference serial pair cannot combine with continuation, overlap, parallel or CPU binding")
+        args.case, args.prefetch_experts = "both", 1
+    same_service_profile = not args.skip_profile and not args.reference_serial_pair
     if args.profile_only_from and args.host_cpus != "none":
         parser.error("Profile continuation preserves saved CPU bindings; do not pass --host-cpus")
     try:
@@ -560,7 +580,8 @@ def main():
             error = "" if exit_code == 0 else "profile 补采未完成"
             return exit_code
         report(
-            f"CASES={','.join(cases)}; one service per case; profiler/MSTX inactive during timed requests. "
+            f"CASES={','.join(cases)}; same_service_profile={same_service_profile}; "
+            "profiler/MSTX inactive during timed requests. "
             "python=Python MTE; native=current shared-scale baseline; "
             "native_full=also C++ eager/prefill batch submission; "
             "native_pipeline=early prediction + separate DMA queue + device completion. All keep strict completion."
@@ -588,6 +609,7 @@ def main():
                 args.prefetch_experts,
                 args.overlap_input_quant,
                 args.parallel_demand,
+                args.reference_serial_pair,
             )
             for case in cases
         }
@@ -619,6 +641,7 @@ def main():
                 args.prefetch_experts,
                 args.overlap_input_quant,
                 args.parallel_demand,
+                args.reference_serial_pair,
             )
             for case in cases
         }
@@ -631,7 +654,7 @@ def main():
             check_host_memory(f"before timing/{case}", report)
             command = commands[case]
             artifacts = case_directory(root, case)
-            if not args.skip_profile:
+            if same_service_profile:
                 directory = root / "profile" / case
                 directory.mkdir(parents=True)
                 command = profile_command(command, directory, args.timing_port)
@@ -653,7 +676,7 @@ def main():
                             raise RuntimeError(f"{case} service exited: {proc.returncode}; see {log_path}")
                         try:
                             models = request("/v1/models")
-                            if not args.skip_profile:
+                            if same_service_profile:
                                 status = control_request(opener, args.timing_port, "/status")
                                 check_timing_status(status, case)
                             break
@@ -684,7 +707,7 @@ def main():
                     )
                     timing_before = timing_after = None
                     for i in range(args.warmup_requests + args.requests):
-                        if i == args.warmup_requests and not args.skip_profile:
+                        if i == args.warmup_requests and same_service_profile:
                             timing_before = control_request(opener, args.timing_port, "/status")
                             check_timing_status(timing_before, case)
                         result = streaming_completion(opener, args.port, body, timeout=args.request_timeout)
@@ -699,7 +722,7 @@ def main():
                             f"REQUEST {case} {i + 1}/{args.warmup_requests + args.requests}; "
                             f"e2e_ms={elapsed:.3f}; decode_ms={result['decode_us'] / 1000:.3f}"
                         )
-                    if not args.skip_profile:
+                    if same_service_profile:
                         timing_after = control_request(opener, args.timing_port, "/status")
                         check_timing_status(timing_after, case, timing_before)
                         report(f"TIMING_MSTX_ZERO {case}: collector_pid={timing_after['pid']}; marker_delta=0")
@@ -712,6 +735,12 @@ def main():
                     ):
                         raise RuntimeError("no confirmed native graph execution; refusing fallback-only comparison")
                     if case in ("native", "native_full", "native_pipeline"):
+                        if (
+                            args.reference_serial_pair
+                            and "[MOE-NATIVE] REFERENCE_SERIAL active;"
+                            not in log_path.read_text(encoding="utf-8", errors="replace")
+                        ):
+                            raise RuntimeError("original serial native path was not activated")
                         report_native_scale_memory(log_path, report)
                         if case in ("native_full", "native_pipeline"):
                             verify_full_submit(log_path)
@@ -735,7 +764,7 @@ def main():
                         stream_samples=samples,
                         timing=timings[case],
                         instrumentation=dict(mode="same_service_gated_v1", before=timing_before, after=timing_after)
-                        if not args.skip_profile
+                        if same_service_profile
                         else dict(mode="disabled_at_launch"),
                         output_match=True,
                         output_match_scope="within_case" if len(cases) == 1 else "paired_run",
@@ -743,7 +772,7 @@ def main():
                     )
                     (artifacts / "timing_result.json").write_text(json.dumps(result), encoding="utf-8")
                     report("RESULT " + json.dumps(result))
-                    if not args.skip_profile:
+                    if same_service_profile:
                         phase = "profile"
                         report(f"PROFILE_PHASE {case}: reuse service pid={proc.pid}; timed requests saved")
                         profiles.update(
@@ -778,6 +807,14 @@ def main():
             if not args.skip_profile:
                 wait_port_free(args.timing_port, timeout=PORT_RELEASE_TIMEOUT)
             report(f"STOP service={case}; port={args.port} reusable")
+        if args.reference_serial_pair and not args.skip_profile:
+            report(
+                "REFERENCE_SERIAL: original task body; no expert evidence; "
+                f"fresh profile services, {args.warmup_requests} warmups"
+            )
+            profiles.update(
+                profile_cases(args, commands, root, env, report, wait_port_free, stop_process_group, reference)
+            )
         report("| Version | Decode mean ms (primary) | TTFT mean ms | TPOT mean ms/token | HTTP E2E mean ms |")
         report("| --- | ---: | ---: | ---: | ---: |")
         for case in cases:
