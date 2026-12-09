@@ -17,7 +17,7 @@ def main():
     args = parser.parse_args()
     if sys.platform != "linux" or args.npu < 0:
         parser.error("Run in the Linux container after sourcing env.sh; NPU must be non-negative")
-    output = next_output(ROOT, "native_reference")
+    output = next_output(ROOT, "native_reference", reserve=False)
     print("CURRENT SOURCES: Python MTE combined vs original shared-scale native serial body.", flush=True)
     print(
         "token5; cap1; no CPU binding/input overlap/parallel demand/pipeline; 5 warmups + 20 timed requests.",

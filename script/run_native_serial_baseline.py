@@ -9,9 +9,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def next_output(root, prefix="native_serial"):
+def next_output(root, prefix="native_serial", *, reserve=True):
     for number in range(1, 10000):
         output = root / "bench_results" / f"{prefix}_{number:02d}"
+        if not reserve:
+            # The comparison runner creates its output exclusively. It remains
+            # the final guard against concurrent launches choosing the same path.
+            if not output.exists() and not output.is_symlink():
+                return output
+            continue
         try:
             output.mkdir(parents=True, exist_ok=False)
         except FileExistsError:
