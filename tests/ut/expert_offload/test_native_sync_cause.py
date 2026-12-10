@@ -19,6 +19,7 @@ class SyncCauseTest(unittest.TestCase):
         for case in runner.VARIANTS:
             cmd = runner.command(self.args(), case, Path("out"))
             self.assertIn("--profile-only", cmd)
+            self.assertIn("--diagnose-scheduler", cmd)
             for flag, value in (
                 ("--max-tokens", "128"),
                 ("--prefetch-experts", "1"),

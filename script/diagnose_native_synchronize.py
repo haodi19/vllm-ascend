@@ -234,6 +234,7 @@ def analyze(trace):
         rows.append(
             dict(
                 call=item["call"],
+                tid=host["tid"],
                 layer=int(host["meta"]["layer"]),
                 kind=kind,
                 loaded=loaded,
@@ -331,6 +332,28 @@ def render(label, data):
                         summary[key + "_n"] = len(available)
                         summary[key + "_mean"] = statistics.mean(available) if available else None
                     lines.append("COMPLETION_SCHEDULING " + json.dumps(summary))
+                runqueue = [r for r in cpu if r.get("schedule", {}).get("runqueue_us") is not None]
+                if runqueue:
+                    lines.append(
+                        "COMPLETION_RUNQUEUE "
+                        + json.dumps(
+                            dict(
+                                kind=kind,
+                                loads=bucket,
+                                n=len(runqueue),
+                                wall_mean_us=statistics.mean(r["wall_us"] for r in runqueue),
+                                cpu_mean_us=statistics.mean(r["cpu_us"] for r in runqueue),
+                                runqueue_mean_us=statistics.mean(r["schedule"]["runqueue_us"] for r in runqueue),
+                                residual_mean_us=statistics.mean(
+                                    r["wall_us"] - r["cpu_us"] - r["schedule"]["runqueue_us"] for r in runqueue
+                                ),
+                                scope=(
+                                    "Runqueue bracket includes probe reads outside API. "
+                                    "Signed residual is not exact blocking time."
+                                ),
+                            )
+                        )
+                    )
     order = data["submission_order"]
     lines.append(
         f"HOST_SUBMISSION_ORDER unmatched_calls={order['unmatched_calls']}; "

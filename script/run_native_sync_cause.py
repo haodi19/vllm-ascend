@@ -12,6 +12,7 @@ from pathlib import Path
 from diagnose_native_synchronize import analyze, render
 from moe_host_memory import drop_page_cache, group_members
 from native_group_recovery import UnsafeRecovery, archive_attempt, verify_retryable
+from native_scheduler_evidence import render_resources, require_schedstats
 from run_native_moe_compare import wait_port_free
 from run_native_overlap_suite import command as suite_command
 from run_native_serial_baseline import next_output
@@ -105,7 +106,7 @@ def command(args, variant, output):
         raise ValueError("Only baseline and parallel1 belong to this diagnosis")
     result = suite_command(args, 128, variant, output)
     result[result.index("--requests") + 1] = "1"
-    result.extend(("--profile-only", "--startup-timeout", "900"))
+    result.extend(("--profile-only", "--startup-timeout", "900", "--diagnose-scheduler"))
     return result
 
 
@@ -192,12 +193,20 @@ def summarize(root):
                 json.dumps(result, ensure_ascii=False), encoding="utf-8"
             )
             lines.extend(render(variant, result))
+            lines.extend(render_resources(output / "native/scheduler_resources.json", result["rows"]))
             loaded = [r for r in result["rows"] if r["loaded"] > 0]
             evidence = [r for r in loaded if (r.get("completion") or {}).get("schedule") is not None]
             lines.append(f"SCHEDULING_COVERAGE {variant}: {len(evidence)}/{len(loaded)} nonzero-load calls")
             if not loaded or len(evidence) != len(loaded):
                 complete = False
                 lines.append("EVIDENCE_INCOMPLETE: missing scheduler markers; do not claim root cause")
+            runqueue = [r for r in evidence if r["completion"]["schedule"].get("runqueue_us") is not None]
+            lines.append(f"RUNQUEUE_COVERAGE {variant}: {len(runqueue)}/{len(loaded)} nonzero-load calls")
+            if len(runqueue) != len(loaded):
+                complete = False
+                lines.append(
+                    "EVIDENCE_INCOMPLETE: runqueue time unavailable; context-switch counts alone are insufficient"
+                )
             samples = json.loads((output / "native/profile_samples.json").read_text(encoding="utf-8"))
             if len(samples) != 1 or samples[0]["completion_tokens"] != 128:
                 raise ValueError("expected exactly one token128 capture")
@@ -224,6 +233,8 @@ def main():
     args.test_script = ROOT / "script/test_graph2.sh"
     if not args.analyze and (sys.platform != "linux" or args.npu < 0):
         parser.error("Run in the Linux NPU container; nonnegative physical NPU required")
+    if not args.analyze:
+        require_schedstats()  # Fail before building/loading a model if the key evidence is missing.
     root = args.analyze.resolve(strict=True) if args.analyze else next_output(ROOT, "native_sync_cause")
     print(f"RESULTS={root}; physical_npu={args.npu}; inherited NUMA policy; original completion API", flush=True)
     failure = ""

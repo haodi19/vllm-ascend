@@ -453,6 +453,7 @@ def main():
     parser.add_argument("--prefetch-experts", type=int, choices=(1, 2, 3, 4, 6, 8), default=None)
     parser.add_argument("--overlap-input-quant", action="store_true")
     parser.add_argument("--parallel-demand", action="store_true")
+    parser.add_argument("--diagnose-scheduler", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--completion-mode", choices=("stream_sync", "stream_query"), default="stream_sync")
     parser.add_argument(
         "--reference-serial-pair",

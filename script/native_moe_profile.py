@@ -17,6 +17,7 @@ from inspect_native_profile_nesting import audit_host_nesting
 from moe_host_memory import after_service_memory, check_host_memory, log_memory
 from moe_tpot import streaming_completion
 from native_moe_artifacts import case_directory
+from native_scheduler_evidence import require_schedstats, safe_snapshot
 from native_startup_watchdog import POST_WEIGHT_IDLE_SECONDS, StartupProgress
 from run_verified_cpp_tests import check_uninstrumented_window, request, wait_profile
 from verify_memcpy_gaps import inspect_offload_trace
@@ -236,6 +237,9 @@ def profile_cases(
     """Reuse a timed service, or launch once for profile-only/continuation."""
     if live_service is not None and len(commands) != 1:
         raise ValueError("A live service can profile only its own case")
+    scheduler_diagnosis = getattr(args, "diagnose_scheduler", False)
+    if scheduler_diagnosis:
+        require_schedstats()
     repo = Path(__file__).resolve().parents[1]
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     profiles = {}
@@ -321,12 +325,16 @@ def profile_cases(
                     before = request(opener, args.timing_port, "/clock/before", {}, timeout=args.profile_timeout)
                     (artifacts / "clock_samples.json").write_text(json.dumps(before), encoding="utf-8")
                     request(opener, args.timing_port, "/start", {})
+                    scheduler_before = safe_snapshot(child.pid) if scheduler_diagnosis else None
                     try:
                         samples = [
                             streaming_completion(opener, args.port, body, timeout=args.request_timeout)
                             for _ in range(args.profile_requests)
                         ]
                     finally:
+                        if scheduler_diagnosis:
+                            resources = dict(before=scheduler_before, after=safe_snapshot(child.pid))
+                            (artifacts / "scheduler_resources.json").write_text(json.dumps(resources), encoding="utf-8")
                         counters = request(opener, args.timing_port, "/stop", {}, timeout=40)
                     after = request(opener, args.timing_port, "/clock/after", {}, timeout=args.profile_timeout)
                     (artifacts / "clock_samples.json").write_text(json.dumps(after), encoding="utf-8")
