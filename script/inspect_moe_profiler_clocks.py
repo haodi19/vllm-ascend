@@ -391,7 +391,7 @@ def mstx_db_paths(root):
     )
 
 
-def read_mstx_tables(path):
+def read_mstx_tables(path, *, prefix=CALLBACK_PREFIX):
     # A live WAL could require shared-memory writes or make an immutable read stale.
     for suffix in ("-wal", "-journal"):
         journal = Path(str(path) + suffix)
@@ -410,11 +410,11 @@ def read_mstx_tables(path):
                 continue
             rows = connection.execute(
                 f'SELECT message, start_time, end_time FROM "{table}" WHERE message LIKE ? LIMIT ?',
-                (CALLBACK_PREFIX + "%", MAX_MSTX_ROWS + 1),
+                (prefix + "%", MAX_MSTX_ROWS + 1),
             ).fetchall()
             if len(rows) > MAX_MSTX_ROWS:
                 raise ValueError("MSTX row limit exceeded; no partial fit")
-            tables[table] = [row for row in rows if isinstance(row[0], str) and row[0].startswith(CALLBACK_PREFIX)]
+            tables[table] = [row for row in rows if isinstance(row[0], str) and row[0].startswith(prefix)]
         return tables
     finally:
         connection.close()

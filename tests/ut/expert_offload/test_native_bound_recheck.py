@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
+import contextlib
 import json
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -12,6 +14,46 @@ from test_native_pair_process import call  # noqa: E402
 
 
 class BoundRecheckTests(unittest.TestCase):
+    def test_source_inventory_distinguishes_complete_database_from_missing_export(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "PROF_1/host/sqlite/msproftx.db"
+            path.parent.mkdir(parents=True)
+            with contextlib.closing(sqlite3.connect(path)) as db:
+                db.execute("CREATE TABLE MsprofTx(message TEXT, start_time INTEGER, end_time INTEGER)")
+                db.executemany(
+                    "INSERT INTO MsprofTx VALUES (?, ?, ?)",
+                    [
+                        (check.MARKER_PREFIX + "0", 10, 20),
+                        (check.MARKER_PREFIX + "1", 30, 40),
+                        ("moe_offload/host_callback|call=1", 20, 30),
+                    ],
+                )
+                db.commit()
+            result = check.source_inventory(root, [dict(sample=0), dict(sample=1)])
+            record = result["records"][0]
+            self.assertTrue(record["expected_calibration_complete"])
+            self.assertEqual(record["complete_callback_rows"], 1)
+            self.assertEqual(record["missing_count"], 0)
+            with contextlib.closing(sqlite3.connect(path)) as db:
+                db.execute("UPDATE MsprofTx SET end_time = 0 WHERE message = ?", (check.MARKER_PREFIX + "1",))
+                db.commit()
+            record = check.source_inventory(root, [dict(sample=0), dict(sample=1)])["records"][0]
+            self.assertFalse(record["expected_calibration_complete"])
+            self.assertEqual(record["missing_count"], 1)
+
+    def test_source_inventory_never_reads_active_wal_as_complete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(check.source_inventory(root, [dict(sample=0)])["databases"], 0)
+            path = root / "PROF_1/host/sqlite/msproftx.db"
+            path.parent.mkdir(parents=True)
+            path.touch()
+            Path(str(path) + "-wal").write_bytes(b"active")
+            record = check.source_inventory(root, [dict(sample=0)])["records"][0]
+            self.assertEqual(record["status"], "unavailable")
+            self.assertIn("active WAL", record["error"])
+
     def fixture(self):
         samples = [dict(sample=0, phase="before"), dict(sample=1, phase="after")]
         items = [dict(ph="M", name="process_name", pid=2, args=dict(name="Ascend Hardware"))]
