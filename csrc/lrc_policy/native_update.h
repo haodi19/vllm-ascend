@@ -6,10 +6,13 @@
 #include <set>
 #include <condition_variable>
 #include <chrono>
+#include <thread>
+#include "native_completion.h"
 #include "native_task.h"
 #include "native_profile.h"
 #ifndef _WIN32
 #include <dlfcn.h>
+#include <time.h>
 #endif
 
 // Included after Policy. Python is used only while registering descriptors.
@@ -26,13 +29,18 @@ class NativeTransfers {
   void* stream;
   bool cpu;
   std::string library_path;
+  const std::string completion_mode;
   std::shared_ptr<NativeRanges> profiler;
   uint64_t batches = 0, copies = 0, bytes = 0;
+  uint64_t completion_queries = 0;
   std::vector<std::pair<Id, Id>> identity_loads;
   NativeTransfers(Addresses src, Addresses dst, std::vector<size_t> lengths,
-                  uintptr_t stream_ptr, const std::string& library, bool cpu_test)
+                  uintptr_t stream_ptr, const std::string& library, bool cpu_test,
+                  const std::string& completion = "stream_sync")
       : sources(std::move(src)), destinations(std::move(dst)), sizes(std::move(lengths)),
-        stream(reinterpret_cast<void*>(stream_ptr)), cpu(cpu_test), library_path(library) {
+        stream(reinterpret_cast<void*>(stream_ptr)), cpu(cpu_test), library_path(library), completion_mode(completion) {
+    if (completion != "stream_sync" && completion != "stream_query")
+      throw std::invalid_argument("unknown native completion mode");
     if (sources.empty() || destinations.empty() || sizes.empty())
       throw std::invalid_argument("empty native transfer table");
     for (auto size : sizes) if (!size) throw std::invalid_argument("zero copy size");
@@ -57,6 +65,7 @@ class NativeTransfers {
     try {
       copy_ = symbol<Copy>("aclrtMemcpyAsync");
       wait_ = symbol<Wait>("aclrtSynchronizeStreamWithTimeout");
+      if (completion_mode == "stream_query") query_ = symbol<Query>("aclrtStreamQuery");
     } catch (...) { dlclose(library_); library_ = nullptr; throw; }
 #endif
   }
@@ -117,16 +126,54 @@ class NativeTransfers {
     // Keep the native graph baseline's validation order and measured ranges.
     enqueue_impl(loads, ranges, context);
     // Preserve the completion barrier even when this batch has no loads.
-    NativeRange wait_range(ranges, "synchronize", context);
-    if (!cpu) check(wait_(stream, kCopyTimeoutMs), "aclrtSynchronizeStreamWithTimeout");
+    int64_t wall_ns = 0, cpu_ns = -1;
+    const auto before_queries = completion_queries;
+    {
+      NativeRange wait_range(ranges, "synchronize", context);
+      const auto start = ranges ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+      const auto cpu_start = ranges ? thread_cpu_ns() : -1;
+      if (!cpu) {
+        if (completion_mode == "stream_query") {
+          moe_native::query_until_complete(
+              [this](int* status) { return query_(stream, status); },
+              [] { return std::chrono::steady_clock::now(); },
+              [] { std::this_thread::yield(); },
+              std::chrono::milliseconds(kCopyTimeoutMs), completion_queries);
+        } else {
+          check(wait_(stream, kCopyTimeoutMs), "aclrtSynchronizeStreamWithTimeout");
+        }
+      }
+      if (ranges) {
+        const auto cpu_end = thread_cpu_ns();
+        wall_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
+        if (cpu_start >= 0 && cpu_end >= cpu_start) cpu_ns = cpu_end - cpu_start;
+      }
+    }
+    if (ranges) {
+      // Profile only, OUTSIDE synchronize. wall-cpu includes both blocking and
+      // descheduling. No extra clocks or markers in formal timed requests.
+      NativeRange evidence(ranges, "completion_evidence", context + "|mode=" + completion_mode +
+          "|wall_ns=" + std::to_string(wall_ns) + "|cpu_ns=" + std::to_string(cpu_ns) +
+          "|queries=" + std::to_string(completion_queries - before_queries));
+    }
     ++batches;
   }
  private:
   using Copy = int (*)(void*, size_t, const void*, size_t, int, void*);
   using Wait = int (*)(void*, int32_t);
+  using Query = int (*)(void*, int*);
   void* library_ = nullptr;
   Copy copy_ = nullptr;
   Wait wait_ = nullptr;
+  Query query_ = nullptr;
+  static int64_t thread_cpu_ns() {
+#ifndef _WIN32
+    timespec value{};
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &value) == 0)
+      return static_cast<int64_t>(value.tv_sec) * 1000000000LL + value.tv_nsec;
+#endif
+    return -1;
+  }
   static void check(int rc, const char* operation) {
     if (rc) throw std::runtime_error(std::string(operation) + " failed: " + std::to_string(rc));
   }
@@ -505,6 +552,9 @@ inline void bind_native_update(py::module_& m) {
   py::class_<NativeTransfers, std::shared_ptr<NativeTransfers>>(m, "NativeTransfers")
       .def(py::init<NativeTransfers::Addresses, NativeTransfers::Addresses, std::vector<size_t>,
                     uintptr_t, const std::string&, bool>())
+      .def(py::init<NativeTransfers::Addresses, NativeTransfers::Addresses, std::vector<size_t>,
+                    uintptr_t, const std::string&, bool, const std::string&>())
+      .def_readonly("completion_mode", &NativeTransfers::completion_mode)
       .def("enqueue", [](NativeTransfers& t, const std::vector<std::pair<Id, Id>>& loads) {
         py::gil_scoped_release release;
         t.enqueue(loads);
@@ -514,7 +564,8 @@ inline void bind_native_update(py::module_& m) {
       .def("fork_stream", [](NativeTransfers& t, uintptr_t stream) {
         if (!t.cpu && stream == reinterpret_cast<uintptr_t>(t.stream))
           throw std::invalid_argument("parallel copies require independent streams");
-        auto copy = std::make_shared<NativeTransfers>(t.sources, t.destinations, t.sizes, stream, t.library_path, t.cpu);
+        auto copy = std::make_shared<NativeTransfers>(t.sources, t.destinations, t.sizes, stream, t.library_path, t.cpu,
+                                                       t.completion_mode);
         copy->profiler = t.profiler;
         return copy;
       });

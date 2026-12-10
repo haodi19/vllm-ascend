@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -15,6 +16,7 @@ VARIANTS = {"baseline": (1, False), "prefetch2": (2, False), "input_overlap": (1
 DEFAULT_VARIANTS = tuple(VARIANTS)
 VARIANTS.update({f"prefetch{cap}": (cap, False) for cap in (3, 4, 6, 8)})
 VARIANTS.update({f"parallel{cap}": (cap, False) for cap in (1, 2, 3, 4, 6, 8)})
+VARIANTS.update({name: (cap, False) for cap in (1, 2) for name in (f"query{cap}", f"parallel_query{cap}")})
 
 
 def command(args, tokens, variant, output):
@@ -55,6 +57,8 @@ def command(args, tokens, variant, output):
         cmd.append("--overlap-input-quant")
     if variant.startswith("parallel"):
         cmd.append("--parallel-demand")
+    if "query" in variant:
+        cmd.extend(("--completion-mode", "stream_query"))
     return cmd
 
 
@@ -68,6 +72,8 @@ def summarize(root):
         "prefetch3/4/6/8 change only the prefetch cap; no input quantization overlap.\n"
         "parallel1/2/3/4/6/8: same cap, demand publication before prefetch join; "
         "independent native worker/load stream.\n"
+        "query1/2 and parallel_query1/2: replace only graph weight stream completion with aclrtStreamQuery; "
+        "same streams/copies/cache and strict completion; original variants retain stream synchronization.\n"
     ]
     attempt_log = root / "status.txt"
     if attempt_log.exists():
@@ -128,6 +134,22 @@ def summarize(root):
     return comparable
 
 
+def append_completion_diagnosis(root):
+    """Keep the completion comparison and its tail decomposition in one report."""
+    result = subprocess.run(
+        [sys.executable, "-u", "-B", str(ROOT / "script/diagnose_native_synchronize.py"), "--root", str(root)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=1800,
+    )
+    with (root / "summary.txt").open("a", encoding="utf-8") as report:
+        report.write("\nCOMPLETION_WAIT_DIAGNOSIS\n" + result.stdout + result.stderr)
+    print(f"COMPLETION_WAIT_DIAGNOSIS exit={result.returncode}; included in {root / 'summary.txt'}", flush=True)
+    return result.returncode == 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--npu", type=int, required=True)
@@ -172,7 +194,7 @@ def main():
                 failed = True
                 break
             failed |= code != 0
-            if code == 0 and variant in ("baseline", "prefetch2", "parallel1", "parallel2"):
+            if code == 0 and (variant in ("baseline", "prefetch2", "parallel1", "parallel2") or "query" in variant):
                 print(f"PAIR_PROCESS token{tokens}/{variant} START", flush=True)
                 try:
                     analyze_group(output)
@@ -182,6 +204,14 @@ def main():
                     print(f"PAIR_PROCESS_UNAVAILABLE token{tokens}/{variant}: {exc}", flush=True)
             summarize(root)
         failed |= not summarize(root)
+        if 128 in args.tokens and any("query" in name for name in args.variant):
+            print("COMPLETION_WAIT_DIAGNOSIS START (existing profiles only)", flush=True)
+            try:
+                failed |= not append_completion_diagnosis(root)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                failed = True
+                with (root / "summary.txt").open("a", encoding="utf-8") as report:
+                    report.write(f"\nCOMPLETION_WAIT_DIAGNOSIS_UNAVAILABLE: {exc}\n")
     finally:
         lock.rmdir()
     print(f"BATCH_EXIT={int(failed)} SUMMARY_FILE={root / 'summary.txt'}", flush=True)

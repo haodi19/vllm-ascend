@@ -7,6 +7,40 @@
 
 ## 实现与兼容范围
 
+### 加载流完成查询对照
+
+`native_completion_mode` 默认 `stream_sync`，保留原 `aclrtSynchronizeStreamWithTimeout`。
+选择 `stream_query` 时，仅将 native decode 图中权重提交后的完成等待替换为 C++
+`aclrtStreamQuery` 查询循环；继续使用原加载流、相同拷贝、缓存策略及完成门控。
+仅在状态为 COMPLETE 时返回；NOT_READY 时让出 CPU 后继续查询，超时仍为 30 秒，
+API 错误或未知状态直接失败，不提前发布完成，也不自动退回原 API 掩盖失败。
+并行组的两个加载流使用相同完成方式，eager/prefill 路径保持原样。
+
+这是针对搬运后同步长尾的待验证优化，不预设驱动唤醒就是根因。
+采集阶段新增 `completion_evidence`，记录完成等待的 Host 墙钟、线程 CPU 时间与查询次数；
+墙钟减 CPU 时间包含阻塞与失去调度的时间，不能单独当作驱动唤醒时间。
+这些时钟采样和 MSTX 标记在正式计时阶段关闭。
+
+在容器内、项目目录下执行以下命令，后台依次测试 token128 的四组 cap1 配置：
+原串行 `baseline`、查询完成串行 `query1`、原并行 `parallel1`、查询完成并行 `parallel_query1`。
+每组同一服务内 5 次预热、20 次正式计时、随后采 profile；启动前先执行小张量严格完成、
+权重/scale/映射一致性和无 GIL 依赖检查。检查失败不无限重试。
+
+```bash
+python -u -B script/run_native_parallel_retry.py --npu 3 --completion-query
+```
+
+沿用原后台恢复机制：启动/运行失败只重试本组，结束本次进程后清 page cache，成功组保留。
+结果自动使用 `bench_results/native_completion_retry_01`、`_02` 等空闲目录。
+命令直接打印实时日志查看命令；四组数据、同工作量分层比较，以及同步区间的设备占用、
+尾部空闲和线程 CPU 耗时统一进入根目录 `summary.txt`。
+需要指定 NUMA node1 时，在上述命令前加 `numactl --membind=1`。
+
+只测某一组可继续使用 `run_native_overlap_suite.py --variant query1` 或 `parallel_query1`；
+对应 cap2 组为 `query2`、`parallel_query2`。未指定新组或完成方式的原命令保持原路径。
+验收以无 profiler/MSTX 的 Decode、TPOT 及输出一致性为主，同时核对同加载数的同步尾部、
+Host 间隔、加载流空泡和线程 CPU 成本，不能仅凭 profile 中某个分项缩短认定整体优化成功。
+
 ### native 预取与按需并行扩展
 
 `native_parallel_demand=true` 仅扩展原 `native` 的 FATE decode 图，默认关闭。

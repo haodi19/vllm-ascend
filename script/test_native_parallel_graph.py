@@ -10,7 +10,7 @@ import traceback
 from pathlib import Path
 
 
-def run(path):
+def run(path, completion_mode="stream_sync"):
     import _vllm_ascend_lrc as native
     import torch
     import torch_npu  # noqa: F401
@@ -46,6 +46,7 @@ def run(path):
         int(loads[0].npu_stream),
         "",
         False,
+        *([completion_mode] if completion_mode != "stream_sync" else []),
     )
     policy = native.Policy(1, 8, 32, 0.9, 1.0, 0.5, 0.3, 0.01, True)
     tasks = [
@@ -155,9 +156,10 @@ def run(path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--library", type=Path, required=True)
+    parser.add_argument("--completion-mode", choices=("stream_sync", "stream_query"), default="stream_sync")
     args = parser.parse_args()
     try:
-        run(args.library)
+        run(args.library, args.completion_mode)
     except BaseException:
         traceback.print_exc()
         sys.stdout.flush()

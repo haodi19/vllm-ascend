@@ -13,7 +13,7 @@ PROFILE_FIRST_GENERATION = 4
 PROFILE_STOP_GENERATION = 7
 
 
-def run(library_path, native_profile=False, reference_serial=False):
+def run(library_path, native_profile=False, reference_serial=False, completion_mode="stream_sync"):
     import _vllm_ascend_lrc as native
     import torch
     import torch_npu  # noqa: F401
@@ -56,6 +56,7 @@ def run(library_path, native_profile=False, reference_serial=False):
         int(load.npu_stream),
         "",
         False,
+        *([completion_mode] if completion_mode != "stream_sync" else []),
     )
     ranges = profiler = None
     if native_profile:
@@ -191,9 +192,10 @@ def main():
     parser.add_argument("--library", type=Path, required=True)
     parser.add_argument("--native-profile", action="store_true")
     parser.add_argument("--reference-serial", action="store_true")
+    parser.add_argument("--completion-mode", choices=("stream_sync", "stream_query"), default="stream_sync")
     args = parser.parse_args()
     try:
-        run(args.library, args.native_profile, args.reference_serial)
+        run(args.library, args.native_profile, args.reference_serial, args.completion_mode)
     except BaseException:
         traceback.print_exc()
         sys.stdout.flush()

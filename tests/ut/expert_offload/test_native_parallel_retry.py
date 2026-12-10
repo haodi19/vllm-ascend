@@ -125,6 +125,45 @@ class ParallelRetryTests(unittest.TestCase):
             self.assertEqual(retry.retry_loop(self.args, stop), 130)
             run.assert_called_once()
 
+    def test_query_preset_reuses_completed_groups_and_appends_diagnosis(self):
+        self.args.completion_query = True
+        calls = []
+        with (
+            patch.object(retry, "completed", return_value=True),
+            patch.object(retry, "output_signature", return_value=["same"]),
+            patch.object(retry, "analyze_group", side_effect=lambda output: calls.append(output.name)),
+            patch.object(retry, "summarize", return_value=True),
+            patch.object(retry, "append_completion_diagnosis", return_value=True) as diagnose,
+            patch.object(retry, "run_attempt") as run,
+            patch.object(retry, "report"),
+        ):
+            self.assertEqual(retry.retry_loop(self.args, threading.Event()), 0)
+            self.assertEqual(calls, list(retry.COMPLETION_VARIANTS))
+            run.assert_not_called()
+            diagnose.assert_called_once_with(self.args.output_root)
+
+    def test_query_api_failure_is_retained_without_infinite_retry(self):
+        self.args.completion_query = True
+
+        def fail(args, variant, output, stop):
+            self.assertEqual(variant, "query1")
+            output.mkdir(parents=True)
+            (output / "run_details.log").write_text("FAILED aclrtStreamQuery failed: 100000", encoding="utf-8")
+            return 1
+
+        with (
+            patch.object(retry, "completed", side_effect=lambda path, _: path.name == "baseline"),
+            patch.object(retry, "output_signature", return_value=["same"]),
+            patch.object(retry, "analyze_group"),
+            patch.object(retry, "summarize", return_value=True),
+            patch.object(retry, "wait_port_free"),
+            patch.object(retry, "run_attempt", side_effect=fail) as run,
+            patch.object(retry, "report"),
+        ):
+            self.assertEqual(retry.retry_loop(self.args, threading.Event()), 1)
+            run.assert_called_once()
+            self.assertTrue((self.args.output_root / "token128/query1/run_details.log").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

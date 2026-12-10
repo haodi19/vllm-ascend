@@ -31,6 +31,11 @@ def validate_native_update_config(config):
         raise ValueError("native_overlap_input_quant must be boolean and requires native")
     parallel = config.get("native_parallel_demand", False)
     reference = config.get("native_reference_serial", False)
+    completion = config.get("native_completion_mode", "stream_sync")
+    if completion not in ("stream_sync", "stream_query") or (
+        completion != "stream_sync" and (mode != "native" or reference)
+    ):
+        raise ValueError("native_completion_mode requires stream_sync or stream_query on non-reference native")
     if type(reference) is not bool or (reference and (mode != "native" or overlap or parallel)):
         raise ValueError("native_reference_serial requires native without parallel/input overlap")
     if type(parallel) is not bool:
@@ -198,6 +203,9 @@ class NativeUpdateRuntime:
         self.pipeline = None
         self.parallel_demand = getattr(manager.offload_config, "native_parallel_demand", False)
         self.reference_serial = getattr(manager.offload_config, "native_reference_serial", False)
+        self.completion_mode = getattr(manager.offload_config, "native_completion_mode", "stream_sync")
+        if self.completion_mode != "stream_sync" and not hasattr(self.native.NativeTransfers, "completion_mode"):
+            raise RuntimeError("rebuild lrc_policy for native stream completion query")
         if self.reference_serial and not hasattr(self.native, "native_reference_update_task"):
             raise RuntimeError("rebuild lrc_policy for original serial native reference")
         self.demand_tables = []
@@ -233,6 +241,11 @@ class NativeUpdateRuntime:
                 self.pipeline = self.native.NativePipeline(manager.offload_config.host_sync_library, False)
         for layer_idx, layer in enumerate(manager.moe_layers):
             self.tables.append(self._prepare_layer(layer_idx, layer, expert_weight))
+        print(
+            f"[MOE-NATIVE] COMPLETION mode={self.completion_mode}; strict stream completion; "
+            "timeout_ms=30000; applies to graph weight transfers only",
+            flush=True,
+        )
         if self.parallel_demand:
             if not hasattr(self.native, "link_native_parallel_tasks"):
                 raise RuntimeError("rebuild lrc_policy for parallel demand")
@@ -332,7 +345,8 @@ class NativeUpdateRuntime:
             targets["w13_weight_scale_fp32"] = (layer.w13_weight_scale_fp32, tensor_layout(layer.w13_weight_scale_fp32))
         self.targets.append(targets)
         self.descriptors.append((sources, sizes, list(targets)))
-        table = self.native.NativeTransfers(sources, destinations, sizes, self.stream, "", False)
+        extra = (self.completion_mode,) if self.completion_mode != "stream_sync" else ()
+        table = self.native.NativeTransfers(sources, destinations, sizes, self.stream, "", False, *extra)
         if self.profiler is not None:
             table.set_profiler(self.profiler)
         return table

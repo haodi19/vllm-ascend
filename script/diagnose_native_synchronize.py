@@ -15,8 +15,21 @@ from export_moe_aligned_profile import aligned_trace_path
 from verify_memcpy_gaps import read_offload_header, select_host_callbacks, select_loading_track
 
 VARIANTS = ("baseline", "prefetch2", "parallel1", "parallel2")
+QUERY_VARIANTS = ("query1", "query2", "parallel_query1", "parallel_query2")
 STAGES = ("host_callback", "load_submit", "synchronize", "expert_load_evidence")
 EXAMPLE_LIMIT = 5
+
+
+def completion_evidence(stages):
+    row = stages.get("completion_evidence")
+    if row is None:
+        return None
+    meta = row["meta"]
+    mode = meta["mode"]
+    wall, cpu, queries = (int(meta[key]) for key in ("wall_ns", "cpu_ns", "queries"))
+    if mode not in ("stream_sync", "stream_query") or wall < 0 or cpu < -1 or queries < 0:
+        raise ValueError("invalid completion CPU evidence")
+    return dict(mode=mode, wall_us=wall / 1000, cpu_us=cpu / 1000 if cpu >= 0 else None, queries=queries)
 
 
 class Activity:
@@ -174,7 +187,7 @@ def analyze(trace):
             waits.append(interval(event))
             keep = True
         if track[0] == host_pid:
-            if name.startswith("moe_offload/") and stage in STAGES:
+            if name.startswith("moe_offload/") and stage in (*STAGES, "completion_evidence"):
                 meta = fields(event)
                 if meta.get("kind") not in ("prefetch", "reactive"):
                     continue
@@ -218,6 +231,7 @@ def analyze(trace):
                 submit_us=float(stages["load_submit"]["span"][1] - stages["load_submit"]["span"][0]),
                 host_us=float(host["span"][1] - host["span"][0]),
                 api_coverage_us=float(api.duration(*sync["span"])) if api else None,
+                completion=completion_evidence(stages),
                 **measure(sync["span"], activity[key], copies[key], other, wait_activity, margin),
             )
         )
@@ -276,6 +290,27 @@ def render(label, data):
                 f"{mean('other_loading_busy_us'):.3f} | {mean('device_wait_busy_us'):.3f} | "
                 f"{len(api)}/{statistics.mean(api) if api else 'unavailable'} |"
             )
+            completion = [r["completion"] for r in rows if r.get("completion") is not None]
+            cpu = [r for r in completion if r["cpu_us"] is not None]
+            if completion:
+                lines.append(
+                    "COMPLETION_CPU "
+                    + json.dumps(
+                        dict(
+                            kind=kind,
+                            loads=bucket,
+                            n=len(completion),
+                            modes=sorted({r["mode"] for r in completion}),
+                            wall_mean_us=statistics.mean(r["wall_us"] for r in completion),
+                            cpu_n=len(cpu),
+                            cpu_mean_us=statistics.mean(r["cpu_us"] for r in cpu) if cpu else None,
+                            wall_minus_cpu_mean_us=statistics.mean(r["wall_us"] - r["cpu_us"] for r in cpu)
+                            if cpu
+                            else None,
+                            query_count_mean=statistics.mean(r["queries"] for r in completion),
+                        )
+                    )
+                )
     order = data["submission_order"]
     lines.append(
         f"HOST_SUBMISSION_ORDER unmatched_calls={order['unmatched_calls']}; "
@@ -313,6 +348,10 @@ def render(label, data):
         for row in top[:EXAMPLE_LIMIT]:
             lines.append("LONG_SYNC " + json.dumps(row, ensure_ascii=False))
     lines.append("DEVICE_TASK_DURATION " + json.dumps(data["device_tasks"], ensure_ascii=False))
+    lines.append(
+        "COMPLETION_CPU: same Host call/thread clocks; wall-cpu includes blocking and descheduling, "
+        "not a precise driver-wakeup time; absent on older captures, never filled with zero."
+    )
     return lines
 
 
@@ -339,7 +378,10 @@ def main():
     print(f"SUMMARY_FILE={output / 'summary.txt'}", flush=True)
     print("\n".join(lines), flush=True)
     failed = False
-    for variant in VARIANTS:
+    selected = [name for name in (*VARIANTS, *QUERY_VARIANTS) if (root / "token128" / name).is_dir()]
+    if not selected:
+        raise ValueError("no native comparison groups found")
+    for variant in selected:
         folder = root / "token128" / variant
         try:
             traces = list((folder / "profile").rglob("trace_view.json"))

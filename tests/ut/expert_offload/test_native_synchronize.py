@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "script"))
 from diagnose_native_synchronize import (  # noqa: E402
     Activity,
     analyze,
+    completion_evidence,
     measure,
     pair_submission_order,
     render,
@@ -20,6 +21,19 @@ from diagnose_native_synchronize import (  # noqa: E402
 
 
 class SynchronizeTest(unittest.TestCase):
+    def test_completion_cpu_missing_is_not_zero(self):
+        self.assertIsNone(completion_evidence({}))
+        row = {"meta": dict(mode="stream_query", wall_ns="100000", cpu_ns="25000", queries="12")}
+        self.assertEqual(
+            completion_evidence({"completion_evidence": row}),
+            dict(mode="stream_query", wall_us=100, cpu_us=25, queries=12),
+        )
+        row["meta"]["cpu_ns"] = "-1"
+        self.assertIsNone(completion_evidence({"completion_evidence": row})["cpu_us"])
+        row["meta"]["mode"] = "skip_wait"
+        with self.assertRaises(ValueError):
+            completion_evidence({"completion_evidence": row})
+
     def test_partition_and_union(self):
         own = Activity([(0, 20), (10, 30), (50, 60)])
         result = measure(

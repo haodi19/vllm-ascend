@@ -26,11 +26,12 @@ from run_native_moe_memory_retry import (
     report,
     verify_root,
 )
-from run_native_overlap_suite import command, summarize
+from run_native_overlap_suite import append_completion_diagnosis, command, summarize
 from run_native_serial_baseline import next_output
 
 ROOT = Path(__file__).resolve().parents[1]
 VARIANTS = ("baseline", "prefetch2", "parallel1", "parallel2")
+COMPLETION_VARIANTS = ("baseline", "query1", "parallel1", "parallel_query1")
 IDLE_SECONDS = 180
 RETRY_SECONDS = 30
 TAIL_BYTES = 16384
@@ -43,7 +44,7 @@ def output_signature(output):
 
 def clear_failed_group(args, variant):
     verify_root(args.output_root, args.owner)
-    if variant not in VARIANTS:
+    if variant not in (*VARIANTS, *COMPLETION_VARIANTS):
         raise ValueError("unexpected group")
     target = args.output_root / "token128" / variant
     if not target.exists() and not target.is_symlink():
@@ -119,7 +120,9 @@ def retry_loop(args, stop):
     root = args.output_root
     state = dict(status="running", npu=args.npu, tokens=128, completed=[], attempts={})
     reference = None
-    for variant in VARIANTS:
+    completion_comparison = getattr(args, "completion_query", False)
+    selected = COMPLETION_VARIANTS if completion_comparison else VARIANTS
+    for variant in selected:
         output = root / "token128" / variant
         while not stop.is_set():
             verify_root(root, args.owner)
@@ -157,6 +160,18 @@ def retry_loop(args, stop):
             if stop.is_set():
                 break
             if code != 0 or not completed(output, 128):
+                if "query" in variant:
+                    log_path = output / "run_details.log"
+                    log = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
+                    if "aclrtStreamQuery" in log or "strict graph parity exit=" in log:
+                        state["status"] = "query_preflight_or_runtime_failed"
+                        (root / "retry_state.json").write_text(json.dumps(state), encoding="utf-8")
+                        summarize(root)
+                        report(
+                            f"QUERY_CHECK_FAILED {variant}; results retained; "
+                            "no endless retry of an unsupported/failed completion API"
+                        )
+                        return 1
                 report(f"FAILED {variant}; exit={code}; retry in {RETRY_SECONDS}s")
                 clear_failed_group(args, variant)
                 stop.wait(RETRY_SECONDS)
@@ -164,10 +179,12 @@ def retry_loop(args, stop):
             state["status"] = "stopped"
             (root / "retry_state.json").write_text(json.dumps(state), encoding="utf-8")
             return 130
-    state["status"] = "complete"
-    (root / "retry_state.json").write_text(json.dumps(state), encoding="utf-8")
     if not summarize(root):
         raise RuntimeError("final cross-group validation failed; results retained")
+    if completion_comparison and not append_completion_diagnosis(root):
+        raise RuntimeError("completion diagnosis failed; measured results retained in summary.txt")
+    state["status"] = "complete"
+    (root / "retry_state.json").write_text(json.dumps(state), encoding="utf-8")
     report(f"ALL_SUCCESS SUMMARY_FILE={root / 'summary.txt'}")
     return 0
 
@@ -175,6 +192,9 @@ def retry_loop(args, stop):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--npu", type=int, default=3)
+    parser.add_argument(
+        "--completion-query", action="store_true", help="Cap1 serial/parallel x sync/query completion comparison"
+    )
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--output-root", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--owner", help=argparse.SUPPRESS)
@@ -182,7 +202,7 @@ def main():
     if sys.platform != "linux" or args.npu < 0:
         parser.error("Run inside the Linux container with env.sh active")
     if not args.worker:
-        root = next_output(ROOT, "native_parallel_retry")
+        root = next_output(ROOT, "native_completion_retry" if args.completion_query else "native_parallel_retry")
         owner = uuid.uuid4().hex
         (root / OWNER_FILE).write_text(json.dumps(dict(owner=owner)), encoding="utf-8")
         with (root / "run.log").open("w", encoding="utf-8") as log:
@@ -199,6 +219,7 @@ def main():
                     str(root),
                     "--owner",
                     owner,
+                    *(["--completion-query"] if args.completion_query else []),
                 ],
                 cwd=ROOT,
                 stdin=subprocess.DEVNULL,

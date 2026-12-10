@@ -13,7 +13,7 @@ from analyze_callback_gaps import MAX_INTERVALS, events, fields
 SCHEMA = 1
 FILENAME = "pair_process.json"
 MARKER = "\nNATIVE_PAIR_PROCESS\n"
-VARIANTS = ("baseline", "prefetch2", "parallel1", "parallel2")
+VARIANTS = ("baseline", "prefetch2", "parallel1", "parallel2", "query1", "query2", "parallel_query1", "parallel_query2")
 STAGES = ("host_callback", "expert_load_evidence", "synchronize", "parallel_execution")
 
 
@@ -210,6 +210,12 @@ def render_suite(root):
             ("baseline", "parallel1"),
             ("prefetch2", "parallel2"),
             ("baseline", "parallel2"),
+            ("baseline", "query1"),
+            ("parallel1", "parallel_query1"),
+            ("query1", "parallel_query1"),
+            ("prefetch2", "query2"),
+            ("parallel2", "parallel_query2"),
+            ("query2", "parallel_query2"),
         ):
             if a not in data or b not in data:
                 continue

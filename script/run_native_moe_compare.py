@@ -384,6 +384,7 @@ def service_command(
     overlap_input=False,
     parallel_demand=False,
     reference_serial=False,
+    completion_mode="stream_sync",
 ):
     match = re.search(r"(?m)^vllm\s+serve\s+", source)
     if match is None:
@@ -397,6 +398,7 @@ def service_command(
     offload.update(
         native_reference_serial=reference_serial and case == "native",
         native_parallel_demand=parallel_demand,
+        native_completion_mode=completion_mode,
         host_update_backend=case,
         host_sync_backend="mte",
         host_sync_load_stream="ordinary",
@@ -427,6 +429,10 @@ def service_command(
     if parallel_demand:
         if case != "native" or overlap_input or not offload.get("expert_prefetch_enabled"):
             raise ValueError("parallel demand requires native prefetch without input quantization overlap")
+    if completion_mode not in ("stream_sync", "stream_query") or (
+        completion_mode != "stream_sync" and (case != "native" or reference_serial)
+    ):
+        raise ValueError("stream_query completion requires non-reference native")
     # Keep all other workload/cache/model settings from the original script.
     words[index] = json.dumps(config)
     words[words.index("--port") + 1] = str(port)
@@ -447,6 +453,7 @@ def main():
     parser.add_argument("--prefetch-experts", type=int, choices=(1, 2, 3, 4, 6, 8), default=None)
     parser.add_argument("--overlap-input-quant", action="store_true")
     parser.add_argument("--parallel-demand", action="store_true")
+    parser.add_argument("--completion-mode", choices=("stream_sync", "stream_query"), default="stream_sync")
     parser.add_argument(
         "--reference-serial-pair",
         action="store_true",
@@ -500,6 +507,10 @@ def main():
         help="Persistent parent for fresh numbered handshake builds, independent of results",
     )
     args = parser.parse_args()
+    if args.completion_mode != "stream_sync" and (
+        args.case != "native" or args.reference_serial_pair or args.profile_only_from
+    ):
+        parser.error("--completion-mode stream_query requires a fresh --case native run")
     if args.reference_serial_pair:
         if args.profile_only_from or args.overlap_input_quant or args.parallel_demand or args.host_cpus != "none":
             parser.error("reference serial pair cannot combine with continuation, overlap, parallel or CPU binding")
@@ -615,6 +626,7 @@ def main():
                 args.overlap_input_quant,
                 args.parallel_demand,
                 args.reference_serial_pair,
+                args.completion_mode,
             )
             for case in cases
         }
@@ -632,8 +644,30 @@ def main():
             )
             step(
                 "NPU parallel demand strict graph parity",
-                [sys.executable, "-B", "script/test_native_parallel_graph.py", "--library", str(library)],
+                [
+                    sys.executable,
+                    "-B",
+                    "script/test_native_parallel_graph.py",
+                    "--library",
+                    str(library),
+                    "--completion-mode",
+                    args.completion_mode,
+                ],
             )
+        elif args.completion_mode != "stream_sync":
+            step(
+                "NPU query completion strict graph parity",
+                [
+                    sys.executable,
+                    "-B",
+                    "script/test_native_update_graph.py",
+                    "--library",
+                    str(library),
+                    "--completion-mode",
+                    args.completion_mode,
+                ],
+            )
+        report(f"NATIVE_COMPLETION={args.completion_mode}; original streams/copy submission; strict completion")
         if args.overlap_input_quant:
             step("NPU input quantization parity", [sys.executable, "-B", "script/test_native_input_quant.py"])
         commands = {
@@ -647,6 +681,7 @@ def main():
                 args.overlap_input_quant,
                 args.parallel_demand,
                 args.reference_serial_pair,
+                args.completion_mode,
             )
             for case in cases
         }
