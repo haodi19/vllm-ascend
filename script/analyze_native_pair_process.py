@@ -11,11 +11,32 @@ from pathlib import Path
 
 from analyze_callback_gaps import MAX_INTERVALS, events, fields
 
-SCHEMA = 1
+SCHEMA = 2
 FILENAME = "pair_process.json"
 MARKER = "\nNATIVE_PAIR_PROCESS\n"
 VARIANTS = ("baseline", "prefetch2", "parallel1", "parallel2", "query1", "query2", "parallel_query1", "parallel_query2")
-STAGES = ("host_callback", "expert_load_evidence", "synchronize", "parallel_execution")
+STAGES = (
+    "host_callback",
+    "expert_load_evidence",
+    "synchronize",
+    "parallel_execution",
+    "load_submit",
+    "prefetch_plan_wait",
+    "prefetch_dependency_wait",
+    "prefetch_slot_wait",
+    "completion_evidence",
+)
+HOST_COST_PARTS = (
+    ("before_submit", "Host开始→提交开始（规划等）"),
+    ("submit", "load_submit（拷贝提交）"),
+    ("before_sync", "提交结束→同步开始（含采样）"),
+    ("after_sync", "同步结束→Host结束（提交缓存等）"),
+)
+HOST_COST_HINTS = (
+    ("plan_range", "规划标记范围（含规划与等待）"),
+    ("dependency_range", "完成依赖标记范围（含commit）"),
+    ("schedule_probe", "同步前后调度诊断采样"),
+)
 COMPONENTS = (
     ("prefetch_sync", "预取 synchronize"),
     ("prefetch_other", "预取 Host 非 synchronize"),
@@ -45,7 +66,7 @@ def analyze(items):
         start, duration = Decimal(str(event["ts"])), Decimal(str(event["dur"]))
         if not start.is_finite() or not duration.is_finite() or duration < 0:
             raise ValueError("invalid Host timestamp")
-        record[stage] = dict(start=start, end=start + duration, meta=meta)
+        record[stage] = dict(start=start, end=start + duration, meta=meta, tid=str(event.get("tid")))
         if len(records) > MAX_INTERVALS:
             raise ValueError("too many Host calls")
     groups = collections.defaultdict(list)
@@ -113,12 +134,48 @@ def analyze(items):
                     demand_host_us=float(d["end"] - d["start"]),
                     prefetch_sync_us=float(pf["synchronize"]["end"] - pf["synchronize"]["start"]),
                     demand_sync_us=float(row["synchronize"]["end"] - row["synchronize"]["start"]),
+                    prefetch_cost=host_cost(pf),
+                    demand_cost=host_cost(row),
                 )
             )
     if not pairs:
         raise ValueError("no complete pairs with expert evidence")
     pairs.sort(key=lambda p: (p["pid"], p["prefetch_call"]))
     return dict(pairs=pairs, excluded=dict(excluded))
+
+
+def host_cost(record):
+    """Partition nonsync Host time without counting nested copy/wait ranges twice."""
+    try:
+        host, submit, sync = (record[k] for k in ("host_callback", "load_submit", "synchronize"))
+        for event in (submit, sync):
+            if event["tid"] != host["tid"] or any(event["meta"][k] != host["meta"][k] for k in ("layer", "kind")):
+                raise ValueError("Host stage thread/metadata mismatch")
+        stamps = (host["start"], submit["start"], submit["end"], sync["start"], sync["end"], host["end"])
+        if any(a > b for a, b in zip(stamps, stamps[1:])):
+            raise ValueError("Host stage order/nesting mismatch")
+        cost = dict(
+            before_submit=float(submit["start"] - host["start"]),
+            submit=float(submit["end"] - submit["start"]),
+            before_sync=float(sync["start"] - submit["end"]),
+            after_sync=float(host["end"] - sync["end"]),
+        )
+        parallel = host["meta"].get("parallel") == "1" or "parallel_execution" in record
+        reactive = host["meta"]["kind"] == "reactive"
+        for name, stage, lo, hi in (
+            ("plan_range", "prefetch_plan_wait", host["start"], submit["start"]),
+            ("dependency_range", "prefetch_dependency_wait", sync["end"], host["end"]),
+        ):
+            event = record.get(stage)
+            cost[name] = None if parallel and reactive else 0.0
+            if event and event["tid"] == host["tid"] and lo <= event["start"] <= event["end"] <= hi:
+                cost[name] = float(event["end"] - event["start"])
+        probe_ns = int(record.get("completion_evidence", {}).get("meta", {}).get("schedule_probe_ns", -1))
+        cost["schedule_probe"] = probe_ns / 1000 if probe_ns >= 0 else None
+        return cost
+    except (KeyError, ValueError) as exc:
+        # Missing/invalid detail does not discard an otherwise valid Host pair.
+        return dict(error=str(exc))
 
 
 def analyze_group(folder):
@@ -132,6 +189,7 @@ def analyze_group(folder):
         previous = json.loads(output.read_text(encoding="utf-8"))
         if previous.get("schema") == SCHEMA and previous.get("source") == stamp:
             return previous
+    print(f"PAIR_TRACE_SCAN {trace}: 补读Host提交/依赖标记，完成后缓存；不启动解析器/NPU。", flush=True)
     data = dict(schema=SCHEMA, source=stamp, **analyze(events(trace, parse_float=Decimal)))
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
@@ -203,6 +261,51 @@ def render_decomposition(before, after, label):
         row = matched(*enriched, metric=lambda p, key=key: p["components"][key])
         lines.append(f"| {title} | {row['before']:.3f} | {row['after']:.3f} | {row['after'] - row['before']:+.3f} |")
     lines.append(f"| 总过程 | {total['before']:.3f} | {total['after']:.3f} | {total['after'] - total['before']:+.3f} |")
+    return lines
+
+
+def render_host_cost(before, after, label):
+    common = {work_key(p) for p in before} & {work_key(p) for p in after}
+    populations = [[p for p in ps if work_key(p) in common] for ps in (before, after)]
+    total = matched(*populations)
+    if not total["weight"]:
+        return []
+    lines = [
+        f"MATCHED_HOST_NON_SYNC {label}: 同一共同分层及权重n={total['weight']}；单位μs。",
+        "每种Host的前四项相加=非synchronize总时间；辅助标记是其中子集，不能再相加。",
+        "before/after区间含调度与采集开销；不能直接等同CPU计算或纯锁等待。",
+        "prefetch_plan_wait包含映射复制/槽位检查/plan；prefetch_dependency_wait包含commit；均不是纯等待。",
+        "schedule_probe仅profile开启，正式计时不执行；其墙钟耗时也可能包含被调度出去的时间。",
+        "| Host | 分项 | 串行 | 并行 | 并行−串行 |",
+        "| --- | --- | --- | --- | --- |",
+    ]
+    for kind, title in (("prefetch", "预取"), ("demand", "按需")):
+        field = kind + "_cost"
+        errors = [
+            collections.Counter(
+                p.get(field, {}).get("error", "missing detail")
+                for p in ps
+                if not all(k in p.get(field, {}) for k, _ in HOST_COST_PARTS)
+            )
+            for ps in populations
+        ]
+        if any(errors):
+            lines.append(f"HOST_COST_UNAVAILABLE {kind}: {list(map(dict, errors))}; 不丢弃样本重新匹配或补零。")
+            continue
+        for key, name in HOST_COST_PARTS + (("total", "非同步合计"),) + HOST_COST_HINTS:
+            if key != "total" and any(p[field].get(key) is None for ps in populations for p in ps):
+                counts = [sum(p[field].get(key) is not None for p in ps) for ps in populations]
+                lines.append(f"| {title} | {name} | — | — | 标记不完整：{counts}/{list(map(len, populations))} |")
+                continue
+            metric = (
+                (lambda p, f=field: sum(p[f][k] for k, _ in HOST_COST_PARTS))
+                if key == "total"
+                else (lambda p, f=field, k=key: p[f][k])
+            )
+            row = matched(*populations, metric=metric)
+            lines.append(
+                f"| {title} | {name} | {row['before']:.3f} | {row['after']:.3f} | {row['after'] - row['before']:+.3f} |"
+            )
     return lines
 
 
@@ -290,6 +393,7 @@ def render_suite(root, *, sources=None):
             if a in data and b in data:
                 try:
                     lines.extend(render_decomposition(data[a]["pairs"], data[b]["pairs"], f"{a}→{b}"))
+                    lines.extend(render_host_cost(data[a]["pairs"], data[b]["pairs"], f"{a}→{b}"))
                 except (ValueError, KeyError) as exc:
                     lines.append(f"HOST_DECOMPOSITION_UNAVAILABLE {a}/{b}: {exc}")
     return "\n".join(lines) + "\n"

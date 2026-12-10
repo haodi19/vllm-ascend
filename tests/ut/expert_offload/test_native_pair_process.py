@@ -30,7 +30,73 @@ def call(kind, call_id, start, duration, loaded, requested="1,2", extra="", laye
     ] + ([dict(base, name="moe_offload/parallel_execution" + context + extra, ts=end - 1, dur=1)] if extra else [])
 
 
+def detailed_call(kind, call_id, start, duration, loaded, parallel=False):
+    data = call(kind, call_id, start, duration, loaded)
+    data[1].update(ts=start + 20, dur=duration - 30)
+    suffix = data[0]["name"].split("|", 1)[1]
+    for stage, offset, length, extra in (
+        ("load_submit", 5, 10, ""),
+        ("completion_evidence", duration - 8, 1, "|schedule_probe_ns=2000"),
+    ):
+        data.append(dict(data[0], name=f"moe_offload/{stage}|{suffix}{extra}", ts=start + offset, dur=length))
+    if parallel:
+        for event in data:
+            event["name"] += "|parallel=1"
+        if kind == "reactive":
+            for stage, offset in (("prefetch_plan_wait", 1), ("prefetch_dependency_wait", duration - 5)):
+                data.append(dict(data[0], name=f"moe_offload/{stage}|{suffix}|parallel=1", ts=start + offset, dur=2))
+    return data
+
+
 class PairProcessTests(unittest.TestCase):
+    def test_host_cost_partition_is_exact_and_nested_hints_are_not_added(self):
+        origin = Decimal("1795507048074376.043")
+        pair = analysis.analyze(
+            detailed_call("prefetch", 1, origin, 100, "1", parallel=True)
+            + detailed_call("reactive", 2, origin + 50, 200, "2", parallel=True)
+        )["pairs"][0]
+        for kind in ("prefetch", "demand"):
+            parts = pair[kind + "_cost"]
+            self.assertEqual([parts[k] for k, _ in analysis.HOST_COST_PARTS], [5, 10, 5, 10])
+            self.assertEqual(
+                sum(parts[k] for k, _ in analysis.HOST_COST_PARTS), pair[kind + "_host_us"] - pair[kind + "_sync_us"]
+            )
+            self.assertEqual(parts["schedule_probe"], 2)
+        self.assertEqual(pair["demand_cost"]["plan_range"], 2)
+        self.assertEqual(pair["demand_cost"]["dependency_range"], 2)
+
+    def test_host_cost_incomplete_or_wrong_order_does_not_drop_pair(self):
+        data = detailed_call("prefetch", 1, 0, 100, "1") + detailed_call("reactive", 2, 150, 200, "2")
+        for change in ("missing", "order", "thread"):
+            edited = [dict(e) for e in data]
+            submit = next(e for e in edited if e["name"].startswith("moe_offload/load_submit"))
+            if change == "missing":
+                edited.remove(submit)
+            elif change == "order":
+                submit["dur"] = 500
+            else:
+                submit["tid"] = 999
+            result = analysis.analyze(edited)
+            self.assertEqual(len(result["pairs"]), 1)
+            self.assertIn("error", result["pairs"][0]["prefetch_cost"])
+            report = "\n".join(analysis.render_host_cost(result["pairs"], result["pairs"], "test"))
+            self.assertIn("HOST_COST_UNAVAILABLE prefetch", report)
+
+    def test_host_cost_matching_and_missing_parallel_marker(self):
+        a = analysis.analyze(detailed_call("prefetch", 1, 0, 100, "1") + detailed_call("reactive", 2, 150, 200, "2"))[
+            "pairs"
+        ][0]
+        data = detailed_call("prefetch", 1, 0, 100, "1", parallel=True) + detailed_call(
+            "reactive", 2, 50, 200, "2", parallel=True
+        )
+        data = [e for e in data if not e["name"].startswith("moe_offload/prefetch_plan_wait")]
+        b = analysis.analyze(data)["pairs"][0]
+        self.assertIsNone(b["demand_cost"]["plan_range"])
+        report = "\n".join(analysis.render_host_cost([a] * 9, [b] + [dict(b, layer=5)] * 7, "test"))
+        self.assertIn("权重n=1", report)
+        self.assertIn("| 按需 | 非同步合计 | 30.000 | 30.000 | +0.000 |", report)
+        self.assertIn("标记不完整", report)
+
     def test_span_components_handle_serial_overlap_and_containment(self):
         cases = (
             (call("prefetch", 1, 0, 10, "1") + call("reactive", 2, 30, 20, "2"), 20, 0),
