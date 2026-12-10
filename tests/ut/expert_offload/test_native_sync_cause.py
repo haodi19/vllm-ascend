@@ -57,6 +57,17 @@ class SyncCauseTest(unittest.TestCase):
                 self.assertEqual(ports.call_count, 2)
                 drop.assert_called_once()
 
+    def test_same_cpu_pair_forwarded_without_other_workload_changes(self):
+        for case in runner.VARIANTS:
+            original = runner.command(self.args(), case, Path("out"))
+            args = self.args()
+            args.host_cpus = "7,9"
+            bound = runner.command(args, case, Path("out"))
+            index = original.index("--host-cpus") + 1
+            self.assertEqual(bound[index], "7,9")
+            bound[index] = original[index]
+            self.assertEqual(bound, original)
+
     def test_missing_capture_is_not_success(self):
         with tempfile.TemporaryDirectory() as tmp:
             text, complete = runner.summarize(Path(tmp))

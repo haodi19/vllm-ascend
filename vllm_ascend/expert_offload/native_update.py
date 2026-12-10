@@ -15,7 +15,8 @@ def validate_native_update_config(config):
     mode = config.get("host_update_backend", "python")
     worker_cpu = config.get("host_sync_worker_cpu", -1)
     dma_cpu = config.get("host_sync_dma_cpu", -1)
-    for cpu in (worker_cpu, dma_cpu):
+    demand_cpu = config.get("host_sync_demand_cpu", -1)
+    for cpu in (worker_cpu, dma_cpu, demand_cpu):
         if type(cpu) is not int or cpu < -1:
             raise ValueError("Host CPU IDs must be integers >= -1")
     if worker_cpu >= 0 and config.get("host_sync_backend") != "mte":
@@ -30,6 +31,10 @@ def validate_native_update_config(config):
     if type(overlap) is not bool or (overlap and mode != "native"):
         raise ValueError("native_overlap_input_quant must be boolean and requires native")
     parallel = config.get("native_parallel_demand", False)
+    if demand_cpu >= 0 and (not parallel or mode != "native"):
+        raise ValueError("host_sync_demand_cpu requires parallel native demand")
+    if demand_cpu >= 0 and demand_cpu == worker_cpu:
+        raise ValueError("prefetch and demand workers require different CPUs")
     reference = config.get("native_reference_serial", False)
     completion = config.get("native_completion_mode", "stream_sync")
     if completion not in ("stream_sync", "stream_query") or (

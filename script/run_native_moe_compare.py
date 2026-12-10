@@ -407,6 +407,7 @@ def service_command(
         host_sync_idle_mode="yield",
         host_sync_worker_cpu=host_cpus[0] if host_cpus is not None else -1,
         host_sync_dma_cpu=host_cpus[1] if host_cpus is not None and case == "native_pipeline" else -1,
+        host_sync_demand_cpu=host_cpus[1] if host_cpus is not None and parallel_demand else -1,
         host_sync_library=str(library),
         cache_policy_backend="cpp",
         cache_policy_enabled=True,
@@ -464,7 +465,7 @@ def main():
     parser.add_argument(
         "--host-cpus",
         default="none",
-        help="none (original affinity), auto, or PLANNER_CPU,DMA_CPU; no polling/NUMA changes",
+        help="none, auto, or WORKER_CPU,SECOND_CPU; second binds parallel demand or pipeline DMA",
     )
     parser.add_argument("--port", type=int, default=8156)
     parser.add_argument("--test-script", type=Path, default=ROOT / "script/test_graph2.sh")
@@ -631,7 +632,7 @@ def main():
             )
             for case in cases
         }
-        report(f"HOST_CPUS={args.host_cpus}; planner applies to all MTE cases; DMA applies to native_pipeline only")
+        report(f"HOST_CPUS={args.host_cpus}; second CPU binds parallel demand or native_pipeline DMA")
         report(f"PASS launch command parsing: {args.test_script}")
         wait_port_free(args.port)
         if not args.skip_profile:
@@ -742,7 +743,7 @@ def main():
                         errors="replace"
                     ):
                         raise RuntimeError("requested input overlap is not active in the model graph")
-                    host_affinity = read_host_affinity(log_path, case, host_cpus)
+                    host_affinity = read_host_affinity(log_path, case, host_cpus, parallel_demand=args.parallel_demand)
                     if host_affinity is not None:
                         report(f"HOST_AFFINITY_VERIFIED {case}: {json.dumps(host_affinity)}")
                     outputs, samples = [], []

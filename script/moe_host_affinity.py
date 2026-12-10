@@ -7,7 +7,7 @@ from pathlib import Path
 
 
 def resolve_host_cpus(value, *, allowed=None, sysfs=Path("/sys/devices/system/cpu")):
-    """Return planner/submitter logical CPU IDs, or None for inherited affinity.
+    """Return worker/second-worker CPU IDs, or None for inherited affinity.
 
     Auto prefers two cores on the same NUMA node within the inherited cpuset.
     It is a deterministic topology choice, not a claim that the CPUs are idle
@@ -49,16 +49,16 @@ def resolve_host_cpus(value, *, allowed=None, sysfs=Path("/sys/devices/system/cp
     else:
         words = value.split(",")
         if len(words) != 2 or any(not word.isdecimal() for word in words):
-            raise ValueError("--host-cpus must be none, auto, or PLANNER_CPU,DMA_CPU")
+            raise ValueError("--host-cpus must be none, auto, or WORKER_CPU,SECOND_CPU")
         pair = tuple(map(int, words))
         if not set(pair) <= allowed:
             raise ValueError("Requested Host CPUs are outside inherited allowed set")
         if topology(pair[0])[0] == topology(pair[1])[0]:
-            raise ValueError("Planner and DMA CPUs must be on different physical cores, not SMT siblings")
+            raise ValueError("Workers must be on different physical cores, not SMT siblings")
     return pair
 
 
-def read_host_affinity(log_path, case, cpus):
+def read_host_affinity(log_path, case, cpus, *, parallel_demand=False):
     """Require actual worker masks, not merely the requested launch config."""
     if cpus is None:
         return None
@@ -74,6 +74,17 @@ def read_host_affinity(log_path, case, cpus):
     expected = {"planner": cpus[0]}
     if case == "native_pipeline":
         expected["dma"] = cpus[1]
+    if parallel_demand:
+        demand_marker = "[MOE-NATIVE] DEMAND_HOST_AFFINITY "
+        demand = [
+            json.loads(line.split(demand_marker, 1)[1])
+            for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            if demand_marker in line
+        ]
+        if len(demand) != 1:
+            raise RuntimeError(f"Expected one demand affinity record; found {len(demand)}")
+        record["demand"] = demand[0]
+        expected["demand"] = cpus[1]
     for role, cpu in expected.items():
         info = record.get(role) or {}
         if info.get("worker_cpu") != cpu or info.get("worker_affinity") != [cpu]:

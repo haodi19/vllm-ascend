@@ -14,6 +14,7 @@ from export_moe_aligned_profile import publish_aligned_capture
 from inspect_moe_profile import scan_trace
 from inspect_moe_profiler_clocks import discover_roots
 from inspect_native_profile_nesting import audit_host_nesting
+from moe_host_affinity import read_host_affinity
 from moe_host_memory import after_service_memory, check_host_memory, log_memory
 from moe_tpot import streaming_completion
 from native_moe_artifacts import case_directory
@@ -309,6 +310,17 @@ def profile_cases(
                             report(f"PROFILE_WAIT {case}: waiting for service; log={log_path}")
                             next_update = time.monotonic() + 30
                         time.sleep(2)
+                offload = json.loads(command[command.index("--additional-config") + 1])["expert_offload_config"]
+                if offload.get("host_sync_worker_cpu", -1) >= 0:
+                    parallel = offload.get("native_parallel_demand", False)
+                    second_key = "host_sync_demand_cpu" if parallel else "host_sync_dma_cpu"
+                    affinity = read_host_affinity(
+                        log_path,
+                        case,
+                        (offload["host_sync_worker_cpu"], offload.get(second_key, -1)),
+                        parallel_demand=parallel,
+                    )
+                    report(f"HOST_AFFINITY_VERIFIED {case}: {json.dumps(affinity)}")
                 body = dict(
                     model=models["data"][0]["id"],
                     prompt="The future of AI is",

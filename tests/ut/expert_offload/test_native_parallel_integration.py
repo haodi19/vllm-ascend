@@ -26,6 +26,43 @@ spec.loader.exec_module(runtime)
 
 
 class ParallelIntegration(unittest.TestCase):
+    def test_parallel_affinity_is_opt_in_and_reaches_second_worker(self):
+        tree = ast.parse((ROOT / "vllm_ascend/expert_offload/host_sync.py").read_text(encoding="utf-8"))
+        cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "MteHostDispatcher")
+        init = next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == "__init__")
+        branch = next(
+            node
+            for node in init.body
+            if isinstance(node, ast.If) and isinstance(node.test, ast.Name) and node.test.id == "demand_worker"
+        )
+        for demand, selected in ((False, 7), (True, 9), (True, -1)):
+            config = SimpleNamespace(host_sync_worker_cpu=7, host_sync_demand_cpu=selected)
+            values = dict(demand_worker=demand, manager=SimpleNamespace(offload_config=config))
+            exec(compile(ast.Module(body=[branch], type_ignores=[]), "worker_config", "exec"), values)
+            self.assertEqual(values["worker_config"].host_sync_worker_cpu, selected if demand else 7)
+            if demand:
+                self.assertEqual(values["worker_config"].host_sync_idle_mode, "yield")
+
+    def test_parallel_binding_launch_and_validation(self):
+        from run_native_moe_compare import service_command
+
+        source = (ROOT / "script/test_graph2.sh").read_text(encoding="utf-8")
+        for cpus in (None, (7, 9)):
+            cmd = service_command(source, "native", Path("test.so"), 8156, cpus, parallel_demand=True)
+            config = json.loads(cmd[cmd.index("--additional-config") + 1])["expert_offload_config"]
+            self.assertEqual(config["host_sync_worker_cpu"], -1 if cpus is None else 7)
+            self.assertEqual(config["host_sync_demand_cpu"], -1 if cpus is None else 9)
+            self.assertEqual(config["host_sync_dma_cpu"], -1)
+            runtime.validate_native_update_config(config)
+        for change in (
+            dict(host_sync_demand_cpu=True),
+            dict(host_sync_demand_cpu=-2),
+            dict(host_sync_demand_cpu=7),
+            dict(native_parallel_demand=False),
+        ):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                runtime.validate_native_update_config(dict(config, **change))
+
     def test_manager_closes_both_workers_before_transport(self):
         tree = ast.parse((ROOT / "vllm_ascend/expert_offload/expert_offload_manager.py").read_text(encoding="utf-8"))
         cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "ExpertOffloadManager")

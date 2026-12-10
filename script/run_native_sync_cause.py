@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 
 from diagnose_native_synchronize import analyze, render
+from moe_host_affinity import resolve_host_cpus
 from moe_host_memory import drop_page_cache, group_members
 from native_group_recovery import UnsafeRecovery, archive_attempt, verify_retryable
 from native_scheduler_evidence import render_resources, require_schedstats
@@ -177,8 +178,13 @@ def summarize(root):
         "REAL_MODEL_SYNC_CAUSE: baseline vs parallel1; original stream synchronization; cap1; token128.",
         "每组5次预热+1次真实模型采集；没有20次正式计时，不以此报告Decode/TPOT收益。",
         "本次目标：解释已确认的同步尾部增长。新增API墙钟、线程CPU、上下文切换与可用的运行队列等待证据。",
-        "诊断读取仅在采集阶段启用，开销单列；未更改同步方式、CPU绑核或系统schedstats开关。",
+        "诊断读取仅在采集阶段启用，开销单列；保持原同步方式，不修改系统schedstats开关。",
     ]
+    config_path = root / "diagnosis_config.json"
+    if config_path.exists():
+        lines.append("DIAGNOSIS_CONFIG " + config_path.read_text(encoding="utf-8"))
+    else:
+        lines.append("HOST_CPUS=none (original diagnostic runner)")
     lines.extend(allocation_failure_summary(root))
     signatures = {}
     complete = True
@@ -227,15 +233,24 @@ def main():
     parser.add_argument("--npu", type=int, default=3)
     parser.add_argument("--port", type=int, default=8156)
     parser.add_argument("--timing-port", type=int, default=18156)
+    parser.add_argument("--host-cpus", default="none", help="none, auto, or WORKER_CPU,DEMAND_CPU")
     parser.add_argument("--analyze", type=Path, help="Analyze an existing run without NPU/model/build")
     args = parser.parse_args()
-    args.host_cpus = "none"
     args.test_script = ROOT / "script/test_graph2.sh"
     if not args.analyze and (sys.platform != "linux" or args.npu < 0):
         parser.error("Run in the Linux NPU container; nonnegative physical NPU required")
     if not args.analyze:
         require_schedstats()  # Fail before building/loading a model if the key evidence is missing.
-    root = args.analyze.resolve(strict=True) if args.analyze else next_output(ROOT, "native_sync_cause")
+        cpus = resolve_host_cpus(args.host_cpus)
+        if cpus is not None:
+            args.host_cpus = ",".join(map(str, cpus))  # Resolve once; both services use the same core pair.
+    prefix = "native_sync_cause" if args.host_cpus == "none" else "native_sync_affinity"
+    root = args.analyze.resolve(strict=True) if args.analyze else next_output(ROOT, prefix)
+    if not args.analyze:
+        (root / "diagnosis_config.json").write_text(
+            json.dumps(dict(host_cpus=args.host_cpus, npu=args.npu, completion_mode="stream_sync")), encoding="utf-8"
+        )
+        print(f"HOST_CPUS={args.host_cpus}; baseline=first core; parallel1=prefetch first, demand second", flush=True)
     print(f"RESULTS={root}; physical_npu={args.npu}; inherited NUMA policy; original completion API", flush=True)
     failure = ""
     if not args.analyze:

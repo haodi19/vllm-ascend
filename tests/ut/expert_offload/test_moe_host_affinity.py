@@ -64,6 +64,24 @@ class HostAffinityTests(unittest.TestCase):
             read_host_affinity(path, "native_pipeline", (1, 2))
         self.assertIsNone(read_host_affinity(path, "native_pipeline", None))
 
+    def test_parallel_requires_independent_verified_demand_mask(self):
+        path = self.root / "profile.log"
+        planner = "[MOE-NATIVE] HOST_AFFINITY " + json.dumps(dict(planner=dict(worker_cpu=1, worker_affinity=[1])))
+        marker = "[MOE-NATIVE] DEMAND_HOST_AFFINITY "
+        demand = json.dumps(dict(worker_cpu=2, worker_affinity=[2]))
+        path.write_text(planner + "\n" + marker + demand, encoding="utf-8")
+        self.assertEqual(
+            read_host_affinity(path, "native", (1, 2), parallel_demand=True)["demand"]["worker_affinity"], [2]
+        )
+        for payload in (
+            "",
+            marker + demand + "\n" + marker + demand,
+            marker + json.dumps(dict(worker_cpu=1, worker_affinity=[1])),
+        ):
+            path.write_text(planner + "\n" + payload, encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                read_host_affinity(path, "native", (1, 2), parallel_demand=True)
+
 
 if __name__ == "__main__":
     unittest.main()

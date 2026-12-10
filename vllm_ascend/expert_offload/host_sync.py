@@ -450,21 +450,26 @@ class MteHostDispatcher:
         for slot in range(self.SLOT_CAPACITY):
             self.session.register_task(slot, lambda slot=slot: self._run(slot))
         if demand_worker:
-            # The second worker inherits the process CPU set rather than sharing
-            # an explicitly pinned prefetch core. No per-request thread creation.
+            # Keep inherited affinity by default; an explicit second core avoids
+            # competing with the prefetch worker on its selected CPU.
             from types import SimpleNamespace
 
             worker_config = SimpleNamespace(
                 host_sync_scan_mode="allocated",
                 host_sync_idle_probe="atomic",
                 host_sync_idle_mode="yield",
-                host_sync_worker_cpu=-1,
+                host_sync_worker_cpu=getattr(manager.offload_config, "host_sync_demand_cpu", -1),
             )
         else:
             worker_config = manager.offload_config
         self.allocated_scan = configure_mte_worker(self.session, worker_config)
         self.session.start()
-        if (
+        if demand_worker and getattr(worker_config, "host_sync_worker_cpu", -1) >= 0:
+            print(
+                "[MOE-NATIVE] DEMAND_HOST_AFFINITY " + json.dumps(self.session.worker_info()),
+                flush=True,
+            )
+        if not demand_worker and (
             getattr(manager.offload_config, "host_sync_worker_cpu", -1) >= 0
             or getattr(manager.offload_config, "host_sync_dma_cpu", -1) >= 0
         ):
