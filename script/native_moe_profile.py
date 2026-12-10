@@ -17,6 +17,7 @@ from inspect_native_profile_nesting import audit_host_nesting
 from moe_host_memory import after_service_memory, check_host_memory, log_memory
 from moe_tpot import streaming_completion
 from native_moe_artifacts import case_directory
+from native_startup_watchdog import POST_WEIGHT_IDLE_SECONDS, StartupProgress
 from run_verified_cpp_tests import check_uninstrumented_window, request, wait_profile
 from verify_memcpy_gaps import inspect_offload_trace
 
@@ -277,6 +278,7 @@ def profile_cases(
             try:
                 deadline = time.monotonic() + args.startup_timeout
                 next_update = time.monotonic() + 30
+                startup_progress = StartupProgress(log_path) if live_service is None else None
                 while True:
                     if child.poll() is not None:
                         raise RuntimeError(f"{case} profile service exited: {child.returncode}; {log_path}")
@@ -291,6 +293,12 @@ def profile_cases(
                             check_timing_status(status, case, timing_status)
                         break
                     except (OSError, ValueError):
+                        if startup_progress is not None and startup_progress.stalled():
+                            report(
+                                f"STARTUP_STALLED {case}: weight loading finished; "
+                                f"no new service log for {POST_WEIGHT_IDLE_SECONDS}s"
+                            )
+                            raise TimeoutError(f"{case} startup timeout")
                         if time.monotonic() >= deadline:
                             raise TimeoutError(f"{case} profile startup timeout; {log_path}")
                         if time.monotonic() >= next_update:

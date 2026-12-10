@@ -18,6 +18,7 @@ setup(
                 "load_submit.h",
                 "native_update.h",
                 "native_completion.h",
+                "native_schedule_probe.h",
                 "native_task.h",
                 "native_profile.h",
                 "native_pipeline.h",

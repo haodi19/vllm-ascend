@@ -21,6 +21,28 @@ from diagnose_native_synchronize import (  # noqa: E402
 
 
 class SynchronizeTest(unittest.TestCase):
+    def test_scheduler_disabled_is_not_zero_and_overhead_is_separate(self):
+        meta = dict(
+            mode="stream_sync",
+            wall_ns="900000",
+            cpu_ns="100000",
+            queries="0",
+            voluntary_switches="1",
+            involuntary_switches="2",
+            runqueue_ns="-1",
+            schedule_probe_ns="15000",
+        )
+        result = completion_evidence({"completion_evidence": {"meta": meta}})
+        self.assertEqual(result["wall_us"], 900)
+        self.assertEqual(
+            result["schedule"], dict(voluntary_switches=1, involuntary_switches=2, runqueue_us=None, probe_us=15)
+        )
+        meta["runqueue_ns"] = "75000"
+        self.assertEqual(completion_evidence({"completion_evidence": {"meta": meta}})["schedule"]["runqueue_us"], 75)
+        meta["runqueue_ns"] = "-2"
+        with self.assertRaises(ValueError):
+            completion_evidence({"completion_evidence": {"meta": meta}})
+
     def test_completion_cpu_missing_is_not_zero(self):
         self.assertIsNone(completion_evidence({}))
         row = {"meta": dict(mode="stream_query", wall_ns="100000", cpu_ns="25000", queries="12")}

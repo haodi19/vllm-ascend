@@ -29,7 +29,19 @@ def completion_evidence(stages):
     wall, cpu, queries = (int(meta[key]) for key in ("wall_ns", "cpu_ns", "queries"))
     if mode not in ("stream_sync", "stream_query") or wall < 0 or cpu < -1 or queries < 0:
         raise ValueError("invalid completion CPU evidence")
-    return dict(mode=mode, wall_us=wall / 1000, cpu_us=cpu / 1000 if cpu >= 0 else None, queries=queries)
+    result = dict(mode=mode, wall_us=wall / 1000, cpu_us=cpu / 1000 if cpu >= 0 else None, queries=queries)
+    keys = ("voluntary_switches", "involuntary_switches", "runqueue_ns", "schedule_probe_ns")
+    if any(key in meta for key in keys):
+        values = {key: int(meta[key]) for key in keys}
+        if any(value < -1 for value in values.values()) or values["schedule_probe_ns"] < 0:
+            raise ValueError("invalid completion scheduler evidence")
+        result["schedule"] = {
+            "voluntary_switches": values["voluntary_switches"] if values["voluntary_switches"] >= 0 else None,
+            "involuntary_switches": values["involuntary_switches"] if values["involuntary_switches"] >= 0 else None,
+            "runqueue_us": values["runqueue_ns"] / 1000 if values["runqueue_ns"] >= 0 else None,
+            "probe_us": values["schedule_probe_ns"] / 1000,
+        }
+    return result
 
 
 class Activity:
@@ -311,6 +323,14 @@ def render(label, data):
                         )
                     )
                 )
+                scheduling = [r["schedule"] for r in completion if "schedule" in r]
+                if scheduling:
+                    summary = dict(kind=kind, loads=bucket, n=len(scheduling))
+                    for key in ("voluntary_switches", "involuntary_switches", "runqueue_us", "probe_us"):
+                        available = [r[key] for r in scheduling if r[key] is not None]
+                        summary[key + "_n"] = len(available)
+                        summary[key + "_mean"] = statistics.mean(available) if available else None
+                    lines.append("COMPLETION_SCHEDULING " + json.dumps(summary))
     order = data["submission_order"]
     lines.append(
         f"HOST_SUBMISSION_ORDER unmatched_calls={order['unmatched_calls']}; "
@@ -351,6 +371,11 @@ def render(label, data):
     lines.append(
         "COMPLETION_CPU: same Host call/thread clocks; wall-cpu includes blocking and descheduling, "
         "not a precise driver-wakeup time; absent on older captures, never filled with zero."
+    )
+    lines.append(
+        "COMPLETION_SCHEDULING: switches/runqueue bracket the API plus diagnostic reads; "
+        "probe_us reports added overhead outside synchronize. Voluntary switches alone do not prove a driver cause. "
+        "Disabled/unavailable kernel schedstats are null, not zero; no system settings changed."
     )
     return lines
 

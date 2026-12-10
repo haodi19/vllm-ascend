@@ -8,6 +8,7 @@
 #include <chrono>
 #include <thread>
 #include "native_completion.h"
+#include "native_schedule_probe.h"
 #include "native_task.h"
 #include "native_profile.h"
 #ifndef _WIN32
@@ -127,6 +128,14 @@ class NativeTransfers {
     enqueue_impl(loads, ranges, context);
     // Preserve the completion barrier even when this batch has no loads.
     int64_t wall_ns = 0, cpu_ns = -1;
+    moe_native::ThreadSchedule schedule_before, schedule_after;
+    int64_t schedule_probe_ns = 0;
+    if (ranges) {
+      const auto probe_start = std::chrono::steady_clock::now();
+      schedule_before = moe_native::ThreadSchedule::sample();
+      schedule_probe_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now() - probe_start).count();
+    }
     const auto before_queries = completion_queries;
     {
       NativeRange wait_range(ranges, "synchronize", context);
@@ -150,11 +159,22 @@ class NativeTransfers {
       }
     }
     if (ranges) {
+      const auto probe_start = std::chrono::steady_clock::now();
+      schedule_after = moe_native::ThreadSchedule::sample();
+      schedule_probe_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now() - probe_start).count();
       // Profile only, OUTSIDE synchronize. wall-cpu includes both blocking and
       // descheduling. No extra clocks or markers in formal timed requests.
       NativeRange evidence(ranges, "completion_evidence", context + "|mode=" + completion_mode +
           "|wall_ns=" + std::to_string(wall_ns) + "|cpu_ns=" + std::to_string(cpu_ns) +
-          "|queries=" + std::to_string(completion_queries - before_queries));
+          "|queries=" + std::to_string(completion_queries - before_queries) +
+          "|voluntary_switches=" + std::to_string(moe_native::counter_delta(
+              schedule_before.voluntary, schedule_after.voluntary)) +
+          "|involuntary_switches=" + std::to_string(moe_native::counter_delta(
+              schedule_before.involuntary, schedule_after.involuntary)) +
+          "|runqueue_ns=" + std::to_string(moe_native::counter_delta(
+              schedule_before.runqueue_ns, schedule_after.runqueue_ns)) +
+          "|schedule_probe_ns=" + std::to_string(schedule_probe_ns));
     }
     ++batches;
   }

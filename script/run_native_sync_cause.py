@@ -1,0 +1,172 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Real-model baseline/parallel1 completion diagnosis: warmup and one token128 capture."""
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from diagnose_native_synchronize import analyze, render
+from moe_host_memory import drop_page_cache, group_members
+from native_group_recovery import UnsafeRecovery, archive_attempt, verify_retryable
+from run_native_moe_compare import wait_port_free
+from run_native_overlap_suite import command as suite_command
+from run_native_serial_baseline import next_output
+
+ROOT = Path(__file__).resolve().parents[1]
+VARIANTS = ("baseline", "parallel1")
+MAX_ATTEMPTS = 3
+
+
+def command(args, variant, output):
+    if variant not in VARIANTS:
+        raise ValueError("Only baseline and parallel1 belong to this diagnosis")
+    result = suite_command(args, 128, variant, output)
+    result[result.index("--requests") + 1] = "1"
+    result.extend(("--profile-only", "--startup-timeout", "900"))
+    return result
+
+
+def finished(output):
+    try:
+        status = json.loads((output / "native/run_status.json").read_text(encoding="utf-8"))
+        report = json.loads((output / "native/profile_report.json").read_text(encoding="utf-8"))
+        return status["exit_code"] == 0 and report["scan"]["usable"] is True
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def clear_after_exit(output, args):
+    log = output / "run_details.log"
+    if not log.exists():
+        return
+    groups = re.findall(r"^HOST_SERVICE_GROUP_EXITED pgid=(\d+)\s*$", log.read_text(encoding="utf-8"), re.MULTILINE)
+    if not groups:
+        return  # e.g. build failed before a service started
+    if group_members(int(groups[-1])):
+        raise UnsafeRecovery("Old service still alive; do not clear caches or start another group")
+    wait_port_free(args.port, timeout=10)
+    wait_port_free(args.timing_port, timeout=10)
+    drop_page_cache()
+    print("DROP_CACHES_PASS: service exited; echo 1 > /proc/sys/vm/drop_caches", flush=True)
+
+
+def capture(args, root, variant):
+    output = root / "token128" / variant
+    if finished(output):
+        print(f"SKIP_COMPLETED {variant}", flush=True)
+        return
+    if output.exists():
+        raise RuntimeError(f"Incomplete existing group retained: {output}; use --analyze for saved captures")
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        path = root / f"{variant}_attempt_{attempt:02d}.log"
+        print(f"START {variant}: 5 warmups + 1 token128 profile; attempt={attempt}; log={path}", flush=True)
+        with path.open("w", encoding="utf-8") as log:
+            child = subprocess.Popen(command(args, variant, output), cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
+            started = time.monotonic()
+            try:
+                while child.poll() is None:
+                    try:
+                        child.wait(timeout=30)
+                    except subprocess.TimeoutExpired:
+                        print(f"WAIT {variant}: elapsed={time.monotonic() - started:.0f}s; log={path}", flush=True)
+            except KeyboardInterrupt:
+                # Ctrl-C also reaches the child, whose finally block owns service cleanup.
+                child.wait()
+                raise
+        clear_after_exit(output, args)
+        if child.returncode == 0 and finished(output):
+            print(f"DONE {variant}", flush=True)
+            return
+        if attempt == MAX_ATTEMPTS:
+            raise RuntimeError(f"{variant} incomplete; saved log={path}")
+        try:
+            verify_retryable(output, (args.port, args.timing_port))
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise RuntimeError(f"{variant} stopped; {exc}; saved log={path}") from exc
+        previous = archive_attempt(root, output, root / "retry_history" / variant, attempt)
+        print(f"RETRY_STARTUP_ONLY {variant}; previous={previous}", flush=True)
+        time.sleep(10)
+
+
+def summarize(root):
+    lines = [
+        "REAL_MODEL_SYNC_CAUSE: baseline vs parallel1; original stream synchronization; cap1; token128.",
+        "每组5次预热+1次真实模型采集；没有20次正式计时，不以此报告Decode/TPOT收益。",
+        "本次目标：解释已确认的同步尾部增长。新增API墙钟、线程CPU、上下文切换与可用的运行队列等待证据。",
+        "诊断读取仅在采集阶段启用，开销单列；未更改同步方式、CPU绑核或系统schedstats开关。",
+    ]
+    signatures = {}
+    complete = True
+    for variant in VARIANTS:
+        output = root / "token128" / variant
+        try:
+            traces = list((output / "profile").rglob("trace_view.json"))
+            if len(traces) != 1:
+                raise ValueError(f"expected one trace, found {len(traces)}")
+            result = analyze(traces[0])
+            (root / f"{variant}_sync_analysis.json").write_text(
+                json.dumps(result, ensure_ascii=False), encoding="utf-8"
+            )
+            lines.extend(render(variant, result))
+            loaded = [r for r in result["rows"] if r["loaded"] > 0]
+            evidence = [r for r in loaded if (r.get("completion") or {}).get("schedule") is not None]
+            lines.append(f"SCHEDULING_COVERAGE {variant}: {len(evidence)}/{len(loaded)} nonzero-load calls")
+            if not loaded or len(evidence) != len(loaded):
+                complete = False
+                lines.append("EVIDENCE_INCOMPLETE: missing scheduler markers; do not claim root cause")
+            samples = json.loads((output / "native/profile_samples.json").read_text(encoding="utf-8"))
+            if len(samples) != 1 or samples[0]["completion_tokens"] != 128:
+                raise ValueError("expected exactly one token128 capture")
+            signatures[variant] = (samples[0]["digest"], json.dumps(samples[0]["usage"], sort_keys=True))
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            complete = False
+            lines.append(f"UNAVAILABLE {variant}: {type(exc).__name__}: {exc}")
+    match = len(signatures) == 2 and len(set(signatures.values())) == 1
+    lines.append(f"PROFILE_OUTPUT_USAGE_MATCH={match if len(signatures) == 2 else 'NOT_CHECKED'}")
+    lines.append(
+        "EVIDENCE_COLLECTION_COMPLETE" if complete and match else "DIAGNOSIS_INCOMPLETE; existing data retained"
+    )
+    return "\n".join(lines) + "\n", complete and match
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--npu", type=int, default=3)
+    parser.add_argument("--port", type=int, default=8156)
+    parser.add_argument("--timing-port", type=int, default=18156)
+    parser.add_argument("--analyze", type=Path, help="Analyze an existing run without NPU/model/build")
+    args = parser.parse_args()
+    args.host_cpus = "none"
+    args.test_script = ROOT / "script/test_graph2.sh"
+    if not args.analyze and (sys.platform != "linux" or args.npu < 0):
+        parser.error("Run in the Linux NPU container; nonnegative physical NPU required")
+    root = args.analyze.resolve(strict=True) if args.analyze else next_output(ROOT, "native_sync_cause")
+    print(f"RESULTS={root}; physical_npu={args.npu}; inherited NUMA policy; original completion API", flush=True)
+    failure = ""
+    if not args.analyze:
+        try:
+            for variant in VARIANTS:
+                capture(args, root, variant)
+        except Exception as exc:
+            failure = f"CAPTURE_INCOMPLETE: {type(exc).__name__}: {exc}\n"
+    text, complete = summarize(root)
+    if failure:
+        text = failure + text
+        logs = sorted(root.glob("*_attempt_*.log"), key=lambda p: p.stat().st_mtime)
+        if logs:
+            text += (
+                "LAST_RUNNER_LOG:\n"
+                + "\n".join(logs[-1].read_text(encoding="utf-8", errors="replace").splitlines()[-20:])
+                + "\n"
+            )
+    (root / "summary.txt").write_text(text, encoding="utf-8")
+    print(text + f"SUMMARY_FILE={root / 'summary.txt'}", flush=True)
+    return 0 if complete and not failure else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
