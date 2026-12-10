@@ -19,6 +19,85 @@ from run_native_serial_baseline import next_output
 ROOT = Path(__file__).resolve().parents[1]
 VARIANTS = ("baseline", "parallel1")
 MAX_ATTEMPTS = 3
+HOST_ALLOC_FAILURE_MARKER = "[MOE_HOST_ALLOC_FAILURE] "
+
+
+def allocation_failure_summary(root):
+    """Expose exception-time evidence even if no profile could be collected."""
+    lines, seen = [], set()
+    kib_per_gib = 1024**2
+    for path in sorted(root.rglob("profile.log")):
+        with path.open(encoding="utf-8", errors="replace") as log:
+            for line in log:
+                if HOST_ALLOC_FAILURE_MARKER not in line:
+                    continue
+                try:
+                    data = json.loads(line.split(HOST_ALLOC_FAILURE_MARKER, 1)[1])
+                    failure = data["at_failure"]
+                    key = (data["pid"], failure.get("wall_time_ns"), data["successful_allocation_calls"])
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    lines.append(f"HOST_ALLOC_FAILURE log={path}; pid={data['pid']}; tid={data['tid']}")
+                    lines.append(
+                        "ALLOCATION "
+                        + json.dumps(
+                            {
+                                k: data[k]
+                                for k in (
+                                    "shape",
+                                    "dtype",
+                                    "requested_bytes",
+                                    "successful_allocation_calls",
+                                    "cumulative_requested_bytes",
+                                    "unknown_size_calls",
+                                )
+                            },
+                            ensure_ascii=False,
+                        )
+                    )
+                    for stage in ("before_first_allocation", "at_failure"):
+                        snapshot = data[stage]
+                        memory = {"host": snapshot.get("host_kib", {}), **snapshot.get("nodes_kib", {})}
+                        brief = {
+                            location: {
+                                k: round(v / kib_per_gib, 3)
+                                for k, v in fields.items()
+                                if k
+                                in (
+                                    "MemTotal",
+                                    "MemFree",
+                                    "MemAvailable",
+                                    "Cached",
+                                    "FilePages",
+                                    "AnonPages",
+                                    "Mlocked",
+                                    "Unevictable",
+                                    "SwapFree",
+                                )
+                            }
+                            for location, fields in memory.items()
+                        }
+                        lines.append(f"MEMORY_GIB {stage}: " + json.dumps(brief))
+                        for field in (
+                            "wall_time_ns",
+                            "process_status",
+                            "memlock_limit",
+                            "buddyinfo",
+                            "vmstat",
+                            "visible_mapping_policies",
+                            "visible_mapping_node_kib",
+                            "cgroup_memory",
+                            "read_errors",
+                            "snapshot_error",
+                        ):
+                            if field in snapshot:
+                                lines.append(f"ALLOC_{field.upper()} {stage}: " + json.dumps(snapshot[field]))
+                    lines.append("ALLOC_CALLERS " + json.dumps(data["callers"]))
+                    lines.append("ALLOC_SCOPE " + data["scope"])
+                except (ValueError, KeyError, TypeError) as exc:
+                    lines.append(f"ALLOC_EVIDENCE_INVALID {path}: {exc}")
+    return lines
 
 
 def command(args, variant, output):
@@ -99,6 +178,7 @@ def summarize(root):
         "本次目标：解释已确认的同步尾部增长。新增API墙钟、线程CPU、上下文切换与可用的运行队列等待证据。",
         "诊断读取仅在采集阶段启用，开销单列；未更改同步方式、CPU绑核或系统schedstats开关。",
     ]
+    lines.extend(allocation_failure_summary(root))
     signatures = {}
     complete = True
     for variant in VARIANTS:

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+import json
 import sys
 import tempfile
 import unittest
@@ -62,6 +63,34 @@ class SyncCauseTest(unittest.TestCase):
             self.assertIn("UNAVAILABLE baseline", text)
             self.assertIn("NOT_CHECKED", text)
             self.assertNotIn("EVIDENCE_COLLECTION_COMPLETE", text)
+
+    def test_oom_evidence_survives_missing_profile_and_duplicate_log_lines(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log = root / "token128/baseline/native/profile.log"
+            log.parent.mkdir(parents=True)
+            data = dict(
+                pid=10,
+                tid=10,
+                shape=[8],
+                dtype="uint8",
+                requested_bytes=8,
+                successful_allocation_calls=20,
+                cumulative_requested_bytes=500,
+                unknown_size_calls=0,
+                callers=[],
+                scope="cumulative only",
+                before_first_allocation={"host_kib": {"MemFree": 2097152}},
+                at_failure={"wall_time_ns": 1, "nodes_kib": {"node1": {"MemFree": 1048576}}},
+            )
+            record = "(EngineCore) " + runner.HOST_ALLOC_FAILURE_MARKER + json.dumps(data) + "\n"
+            log.write_text(record * 2, encoding="utf-8")
+            text, complete = runner.summarize(root)
+            self.assertFalse(complete)
+            self.assertEqual(text.count("HOST_ALLOC_FAILURE log="), 1)
+            self.assertIn('"node1": {"MemFree": 1.0}', text)
+            self.assertIn('"requested_bytes": 8', text)
+            self.assertIn("DIAGNOSIS_INCOMPLETE", text)
 
 
 if __name__ == "__main__":

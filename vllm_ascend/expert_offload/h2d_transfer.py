@@ -1,15 +1,139 @@
 """Host-to-device transfer abstractions for expert offload."""
 
 import atexit
+import json
+import math
+import os
+import re
 import threading
+import time
+import traceback
+from collections import Counter
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Protocol
 
 import torch
 
-
 ONE_GIB = 1 << 30
 UINT32_MAX = (1 << 32) - 1
+HOST_ALLOC_FAILURE_MARKER = "[MOE_HOST_ALLOC_FAILURE] "
+
+
+def _host_allocation_snapshot(proc_root=Path("/proc"),
+                              node_root=Path("/sys/devices/system/node")):
+    """Best-effort read-only snapshot; no Torch, driver calls or memory reclaim."""
+    errors = {}
+
+    def read(path):
+        try:
+            return path.read_text()
+        except OSError as exc:
+            errors[str(path)] = str(exc)
+            return ""
+
+    def memory(text):
+        return {key: int(value) for key, value in re.findall(
+            r"(?:^|\s)(\w+):\s+(\d+)\s+kB", text)}
+
+    result = {"wall_time_ns": time.time_ns(),
+              "monotonic_ns": time.monotonic_ns(),
+              "host_kib": memory(read(proc_root / "meminfo")),
+              "nodes_kib": {}}
+    for path in sorted(node_root.glob("node[0-9]*/meminfo")):
+        result["nodes_kib"][path.parent.name] = memory(read(path))
+    status = read(proc_root / "self/status")
+    result["process_status"] = {
+        key: value.strip() for key, value in re.findall(
+            r"^(Name|Pid|NSpid|VmRSS|VmSize|VmLck|VmPin|VmSwap|"
+            r"Cpus_allowed_list|Mems_allowed_list):\s*(.*)$", status, re.M)}
+    result["memlock_limit"] = [line for line in read(
+        proc_root / "self/limits").splitlines()
+        if line.startswith("Max locked memory")]
+    result["buddyinfo"] = read(proc_root / "buddyinfo").splitlines()
+    result["vmstat"] = {
+        key: int(value) for key, value in re.findall(
+            r"^(\w+)\s+(\d+)$", read(proc_root / "vmstat"), re.M)
+        if key.startswith(("compact_", "allocstall", "thp_fault_"))
+        or key == "oom_kill"}
+
+    policies, pages_kib = Counter(), Counter()
+    try:
+        base_page_kib = os.sysconf("SC_PAGE_SIZE") // 1024
+        # Stream mappings rather than retaining potentially large numa_maps.
+        with (proc_root / "self/numa_maps").open() as mappings:
+            for line in mappings:
+                fields = line.split()
+                if len(fields) < 2:
+                    continue
+                policies[fields[1]] += 1
+                match = re.search(r"\bkernelpagesize_kB=(\d+)", line)
+                page_kib = int(match.group(1)) if match else base_page_kib
+                for node, pages in re.findall(r"\bN(\d+)=(\d+)", line):
+                    pages_kib[node] += int(pages) * page_kib
+    except (OSError, ValueError, AttributeError) as exc:
+        errors["numa_maps"] = str(exc)
+    result["visible_mapping_policies"] = dict(policies)
+    result["visible_mapping_node_kib"] = dict(pages_kib)
+
+    # Resolve the current memory cgroup using its actual mount root, including
+    # visible ancestors. Do not assume the container uses /sys/fs/cgroup.
+    cgroups = [line.split(":", 2) for line in
+               read(proc_root / "self/cgroup").splitlines()]
+    result["cgroup_memory"] = {}
+    for line in read(proc_root / "self/mountinfo").splitlines():
+        parts = line.split()
+        if "-" not in parts:
+            continue
+        sep = parts.index("-")
+        fs = parts[sep + 1]
+        if fs not in ("cgroup", "cgroup2"):
+            continue
+        if fs == "cgroup" and "memory" not in parts[sep + 3].split(","):
+            continue
+        def unescape(value):
+            return re.sub(r"\\([0-7]{3})",
+                          lambda m: chr(int(m.group(1), 8)), value)
+        mount_root = Path(unescape(parts[3]))
+        mount_point = Path(unescape(parts[4]))
+        targets = {mount_point}
+        for entry in cgroups:
+            if len(entry) != 3:
+                continue
+            _, controllers, path = entry
+            if ((fs == "cgroup2" and controllers)
+                    or (fs == "cgroup" and "memory" not in controllers.split(","))):
+                continue
+            try:
+                relative = Path(path).relative_to(mount_root)
+            except ValueError:
+                continue
+            if ".." in relative.parts:
+                continue
+            current = mount_point / relative
+            while current != mount_point:
+                targets.add(current)
+                current = current.parent
+        for target in sorted(targets):
+            values = {}
+            for name in ("memory.current", "memory.max", "memory.high",
+                         "memory.events", "memory.events.local",
+                         "memory.usage_in_bytes", "memory.limit_in_bytes",
+                         "memory.failcnt", "memory.oom_control"):
+                if (target / name).is_file():
+                    values[name] = read(target / name).strip()
+            if values:
+                result["cgroup_memory"][str(target)] = values
+    result["read_errors"] = errors
+    return result
+
+
+def _safe_host_allocation_snapshot():
+    # Diagnostics must never replace the allocation result or its exception.
+    try:
+        return _host_allocation_snapshot()
+    except Exception as exc:
+        return {"snapshot_error": f"{type(exc).__name__}: {exc}"}
 
 
 @dataclass(frozen=True)
@@ -69,8 +193,59 @@ class TorchCopyH2DTransport:
 
     supports_remote_sources = False
 
+    def __init__(self):
+        self._allocation_count = 0
+        self._allocation_bytes = 0
+        self._unknown_size_count = 0
+        self._allocation_start_snapshot = None
+
     def allocate_host_tensor(self, shape, dtype) -> torch.Tensor:
-        return torch.empty(shape, dtype=dtype, device="cpu", pin_memory=True)
+        if self._allocation_start_snapshot is None:
+            self._allocation_start_snapshot = _safe_host_allocation_snapshot()
+        itemsize = getattr(dtype, "itemsize", None)
+        dimensions = (shape,) if isinstance(shape, int) else shape
+        try:
+            requested_bytes = (math.prod(dimensions) * itemsize
+                               if isinstance(itemsize, int) else None)
+        except (TypeError, ValueError):
+            requested_bytes = None
+        try:
+            tensor = torch.empty(shape, dtype=dtype, device="cpu", pin_memory=True)
+        except Exception as exc:
+            if isinstance(exc, MemoryError) or any(
+                    marker in str(exc) for marker in (
+                        "aclrtMallocHost", "allocate_host_memory", "out of memory")):
+                try:
+                    # Sample before unwinding startup and releasing buffers.
+                    failure_snapshot = _safe_host_allocation_snapshot()
+                    payload = {
+                        "pid": os.getpid(), "tid": threading.get_native_id(),
+                        "shape": list(dimensions), "dtype": str(dtype),
+                        "requested_bytes": requested_bytes,
+                        "successful_allocation_calls": self._allocation_count,
+                        "cumulative_requested_bytes": self._allocation_bytes,
+                        "unknown_size_calls": self._unknown_size_count,
+                        "before_first_allocation": self._allocation_start_snapshot,
+                        "at_failure": failure_snapshot,
+                        "callers": [{"file": f.filename, "line": f.lineno,
+                                     "function": f.name}
+                                    for f in traceback.extract_stack(limit=10)],
+                        "scope": "This transport only; cumulative requested bytes, "
+                                 "not live/driver-reserved bytes. Snapshots are sequential "
+                                 "reads after allocator failure, before caller unwind. "
+                                 "numa_maps may omit driver allocations; buddy order "
+                                 "does not establish the driver page requirement.",
+                    }
+                    print(HOST_ALLOC_FAILURE_MARKER + json.dumps(payload), flush=True)
+                except Exception:
+                    pass
+            raise
+        self._allocation_count += 1
+        if requested_bytes is None:
+            self._unknown_size_count += 1
+        else:
+            self._allocation_bytes += requested_bytes
+        return tensor
 
     def copy_batch(self, tasks: list[H2DCopyTask]) -> None:
         for task in tasks:
