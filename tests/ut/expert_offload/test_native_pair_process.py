@@ -31,6 +31,45 @@ def call(kind, call_id, start, duration, loaded, requested="1,2", extra="", laye
 
 
 class PairProcessTests(unittest.TestCase):
+    def test_span_components_handle_serial_overlap_and_containment(self):
+        cases = (
+            (call("prefetch", 1, 0, 10, "1") + call("reactive", 2, 30, 20, "2"), 20, 0),
+            (call("prefetch", 1, 0, 100, "1") + call("reactive", 2, 40, 80, "2"), 0, -60),
+            (call("prefetch", 1, 20, 50, "1") + call("reactive", 2, 0, 100, "2"), 0, -50),
+        )
+        for events, gap, overlap in cases:
+            pair = analysis.analyze(events)["pairs"][0]
+            parts = analysis.span_components(pair)
+            self.assertAlmostEqual(sum(parts.values()), pair["span_us"])
+            self.assertEqual((parts["gap"], parts["overlap"]), (gap, overlap))
+
+    def test_components_use_same_strata_and_weights_as_total(self):
+        pair = analysis.analyze(call("prefetch", 1, 0, 10, "1") + call("reactive", 2, 20, 10, "2"))["pairs"][0]
+        a = dict(pair, span_us=100, prefetch_host_us=20, demand_host_us=50, prefetch_sync_us=10, demand_sync_us=40)
+        b = dict(
+            pair,
+            span_us=60,
+            prefetch_host_us=30,
+            demand_host_us=40,
+            overlap_us=10,
+            prefetch_sync_us=20,
+            demand_sync_us=20,
+        )
+        before = [a] * 9 + [dict(a, layer=2)]
+        after = [b] + [dict(b, layer=3)] * 9
+        report = "\n".join(analysis.render_decomposition(before, after, "prefetch2→parallel2"))
+        self.assertIn("权重n=1", report)
+        self.assertIn("| 总过程 | 100.000 | 60.000 | -40.000 |", report)
+        self.assertIn("| 两段 Host 之间的正间隔 | 30.000 | 0.000 | -30.000 |", report)
+        self.assertIn("| Host 重叠（负值计入） | 0.000 | -10.000 | -10.000 |", report)
+        self.assertIn("| 按需 Host 非 synchronize | 10.000 | 20.000 | +10.000 |", report)
+
+    def test_invalid_saved_decomposition_is_not_accepted(self):
+        pair = analysis.analyze(call("prefetch", 1, 0, 10, "1") + call("reactive", 2, 20, 10, "2"))["pairs"][0]
+        for edits in ({"span_us": 0}, {"prefetch_sync_us": 100}, {"overlap_us": 20}, {"span_us": float("nan")}):
+            with self.assertRaisesRegex(ValueError, "invalid saved"):
+                analysis.span_components(dict(pair, **edits))
+
     def test_replacement_uses_new_pairs_without_overwriting_original(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

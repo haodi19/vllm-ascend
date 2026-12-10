@@ -4,6 +4,7 @@
 import argparse
 import collections
 import json
+import math
 import statistics
 from decimal import Decimal
 from pathlib import Path
@@ -15,6 +16,16 @@ FILENAME = "pair_process.json"
 MARKER = "\nNATIVE_PAIR_PROCESS\n"
 VARIANTS = ("baseline", "prefetch2", "parallel1", "parallel2", "query1", "query2", "parallel_query1", "parallel_query2")
 STAGES = ("host_callback", "expert_load_evidence", "synchronize", "parallel_execution")
+COMPONENTS = (
+    ("prefetch_sync", "预取 synchronize"),
+    ("prefetch_other", "预取 Host 非 synchronize"),
+    ("demand_sync", "按需 synchronize"),
+    ("demand_other", "按需 Host 非 synchronize"),
+    ("gap", "两段 Host 之间的正间隔"),
+    ("overlap", "Host 重叠（负值计入）"),
+)
+# Local arithmetic tolerance on saved microsecond durations, not a clock margin.
+DECOMPOSITION_TOLERANCE_US = 1e-6
 
 
 def analyze(items):
@@ -141,12 +152,12 @@ def work_key(pair):
     )
 
 
-def matched(before, after):
+def matched(before, after, metric=lambda pair: pair["span_us"]):
     groups = []
     for pairs in (before, after):
         buckets = collections.defaultdict(list)
         for pair in pairs:
-            buckets[work_key(pair)].append(pair["span_us"])
+            buckets[work_key(pair)].append(metric(pair))
         groups.append(buckets)
     weight = total_a = total_b = 0
     for key in groups[0].keys() & groups[1].keys():
@@ -156,6 +167,43 @@ def matched(before, after):
         total_a += w * statistics.mean(a)
         total_b += w * statistics.mean(b)
     return dict(weight=weight, before=total_a / weight if weight else None, after=total_b / weight if weight else None)
+
+
+def span_components(pair):
+    """Exact Host-envelope accounting; overlap is not a counterfactual saving."""
+    p, d = pair["prefetch_host_us"], pair["demand_host_us"]
+    ps, ds = pair["prefetch_sync_us"], pair["demand_sync_us"]
+    overlap, span = pair["overlap_us"], pair["span_us"]
+    gap = span - p - d + overlap
+    if (
+        not all(math.isfinite(v) for v in (p, d, ps, ds, overlap, span))
+        or min(p, d, ps, ds, overlap, span, gap, p - ps, d - ds) < -DECOMPOSITION_TOLERANCE_US
+        or overlap > min(p, d) + DECOMPOSITION_TOLERANCE_US
+        or (gap > DECOMPOSITION_TOLERANCE_US and overlap > DECOMPOSITION_TOLERANCE_US)
+    ):
+        raise ValueError("invalid saved Host span decomposition")
+    return dict(prefetch_sync=ps, prefetch_other=p - ps, demand_sync=ds, demand_other=d - ds, gap=gap, overlap=-overlap)
+
+
+def render_decomposition(before, after, label):
+    # Copy small saved rows only. No trace scan or change to the load strata.
+    enriched = [[dict(p, components=span_components(p)) for p in ps] for ps in (before, after)]
+    total = matched(*enriched)
+    if not total["weight"]:
+        return []
+    lines = [
+        f"MATCHED_HOST_DECOMPOSITION {label}: 同上述共同分层及权重n={total['weight']}；单位μs。",
+        "总过程=预取同步+预取其他+按需同步+按需其他+正间隔−重叠。",
+        "非同步包含规划、提交、锁/依赖等待和采集开销，不能全部归因于锁；",
+        "重叠是Host范围交集，不等于DMA重叠或可直接兑现的性能收益；正间隔包含计算推进等等待。",
+        "| 分项 | 串行 | 并行 | 并行−串行 |",
+        "| --- | --- | --- | --- |",
+    ]
+    for key, title in COMPONENTS:
+        row = matched(*enriched, metric=lambda p, key=key: p["components"][key])
+        lines.append(f"| {title} | {row['before']:.3f} | {row['after']:.3f} | {row['after'] - row['before']:+.3f} |")
+    lines.append(f"| 总过程 | {total['before']:.3f} | {total['after']:.3f} | {total['after'] - total['before']:+.3f} |")
+    return lines
 
 
 def render_suite(root, *, sources=None):
@@ -238,6 +286,12 @@ def render_suite(root, *, sources=None):
                 lines.append(f"| {a}→{b} | 0 | 0/0 | — | — | 无共同分层 |")
             routing = [[(p["layer"], p["requested"]) for p in pairs] for pairs in (pa, pb)]
             lines.append(f"SAME_DEMAND_SEQUENCE {a}/{b}: {routing[0] == routing[1]}")
+        for a, b in (("baseline", "parallel1"), ("prefetch2", "parallel2")):
+            if a in data and b in data:
+                try:
+                    lines.extend(render_decomposition(data[a]["pairs"], data[b]["pairs"], f"{a}→{b}"))
+                except (ValueError, KeyError) as exc:
+                    lines.append(f"HOST_DECOMPOSITION_UNAVAILABLE {a}/{b}: {exc}")
     return "\n".join(lines) + "\n"
 
 
