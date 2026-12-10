@@ -31,6 +31,29 @@ def call(kind, call_id, start, duration, loaded, requested="1,2", extra="", laye
 
 
 class PairProcessTests(unittest.TestCase):
+    def test_replacement_uses_new_pairs_without_overwriting_original(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            original = root / "token128/prefetch2"
+            parallel = root / "token128/parallel2"
+            replacement = root / "supplement/token128/prefetch2"
+            for folder, duration in ((original, 1000), (parallel, 40), (replacement, 80)):
+                trace = folder / "profile/native/ASCEND_PROFILER_OUTPUT/trace_view.json"
+                trace.parent.mkdir(parents=True)
+                trace.write_text(json.dumps(call("prefetch", 1, 0, 10, "1") + call("reactive", 2, 20, duration, "2")))
+                analysis.analyze_group(folder)
+            saved = original / "native" / analysis.FILENAME
+            previous = saved.read_bytes()
+            report = analysis.render_suite(root, sources={(128, "prefetch2"): replacement})
+            self.assertIn("PROFILE_REPLACEMENT token128/prefetch2", report)
+            self.assertIn(str(replacement.resolve()), report)
+            self.assertIn("-40.00%", report)
+            self.assertEqual(saved.read_bytes(), previous)
+            (replacement / "native" / analysis.FILENAME).unlink()
+            report = analysis.render_suite(root, sources={(128, "prefetch2"): replacement})
+            self.assertIn("PAIR_PROCESS_UNAVAILABLE token128/prefetch2", report)
+            self.assertNotIn("prefetch2→parallel2", report)
+
     def test_parallel_span_is_union_not_sum_and_inflight_is_not_old_hit(self):
         data = call("prefetch", 1, 0, 100, "1") + call("reactive", 2, 40, 80, "2", extra="|reused_inflight=1")
         pair = analysis.analyze(data)["pairs"][0]

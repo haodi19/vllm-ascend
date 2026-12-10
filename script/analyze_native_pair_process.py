@@ -158,7 +158,8 @@ def matched(before, after):
     return dict(weight=weight, before=total_a / weight if weight else None, after=total_b / weight if weight else None)
 
 
-def render_suite(root):
+def render_suite(root, *, sources=None):
+    sources = sources or {}
     lines = [
         MARKER,
         "同层总过程=较晚Host结束−较早Host开始（通常为预取开始）；同一Host时钟，含零加载，不做IQR。",
@@ -168,7 +169,13 @@ def render_suite(root):
     for tokens in (5, 128):
         data = {}
         for name in VARIANTS:
-            saved = root / f"token{tokens}" / name / "native" / FILENAME
+            folder = sources.get((tokens, name), root / f"token{tokens}" / name)
+            if (tokens, name) in sources:
+                lines.append(
+                    f"PROFILE_REPLACEMENT token{tokens}/{name}: {folder.resolve()}; "
+                    "仅使用补采profile进行逐对比较；正式计时和原始采集保持不变，属于不同次采集。"
+                )
+            saved = folder / "native" / FILENAME
             if saved.exists():
                 data[name] = json.loads(saved.read_text(encoding="utf-8"))
             elif saved.parent.parent.exists():
@@ -237,12 +244,25 @@ def render_suite(root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument("--prefetch2-source", type=Path, help="Use a replacement token128/prefetch2 capture directory")
     args = parser.parse_args()
+    sources = {}
+    if args.prefetch2_source:
+        source = args.prefetch2_source.resolve(strict=True)
+        profiles = json.loads((source / "native/profile_report.json").read_text(encoding="utf-8"))
+        samples = json.loads((source / "native/profile_samples.json").read_text(encoding="utf-8"))
+        if (
+            profiles.get("scan", {}).get("usable") is not True
+            or len(samples) != 1
+            or samples[0]["completion_tokens"] != 128
+        ):
+            parser.error("Replacement must have one accepted token128 profile")
+        sources[128, "prefetch2"] = source
     print("只读已有profile；不加载模型/NPU；写逐对分析JSON及summary附表。", flush=True)
     failed = False
     for tokens in (5, 128):
         for name in VARIANTS:
-            folder = args.root / f"token{tokens}" / name
+            folder = sources.get((tokens, name), args.root / f"token{tokens}" / name)
             if not folder.exists():
                 continue
             print(f"PAIR_PROCESS token{tokens}/{name} START", flush=True)
@@ -251,7 +271,7 @@ def main():
             except (OSError, ValueError, KeyError) as exc:
                 failed = True
                 print(f"UNAVAILABLE token{tokens}/{name}: {exc}", flush=True)
-    report = render_suite(args.root)
+    report = render_suite(args.root, sources=sources)
     path = args.root / "summary.txt"
     original = path.read_text(encoding="utf-8") if path.exists() else ""
     path.write_text(original.split(MARKER)[0] + report, encoding="utf-8")
