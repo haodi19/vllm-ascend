@@ -17,6 +17,43 @@ spec.loader.exec_module(suite)
 
 
 class HandoffOrder(unittest.TestCase):
+    def test_six_way_controls_keep_same_cap_allocator_and_timing(self):
+        args = SimpleNamespace(
+            npu=3,
+            port=8156,
+            timing_port=18156,
+            host_cpus="63,62",
+            test_script=Path("test.sh"),
+            expert_host_allocator="acl_legacy",
+        )
+        self.assertEqual(suite.DEFAULT_VARIANTS, ("baseline", "prefetch2", "input_overlap", "combined"))
+        for cap, (serial, parallel) in enumerate(suite.SERIAL_PARALLEL_COMPARISONS, 1):
+            self.assertIn(serial, suite.PAIR_VARIANTS)
+            self.assertIn(parallel, suite.PAIR_VARIANTS)
+            before = suite.command(args, 128, serial, Path("out"))
+            after = suite.command(args, 128, parallel, Path("out"))
+            self.assertEqual(before[before.index("--prefetch-experts") + 1], str(cap))
+            self.assertEqual(after, before + ["--parallel-demand", "--parallel-completed-fastpath"])
+            self.assertEqual(before[before.index("--expert-host-allocator") + 1], "acl_legacy")
+            self.assertEqual(before[before.index("--requests") + 1], "20")
+
+    def test_same_cap_timing_checks_each_pair_output_before_reporting_reduction(self):
+        results, signatures = {}, {}
+        for serial, parallel in suite.SERIAL_PARALLEL_COMPARISONS:
+            for name, scale in ((serial, 1), (parallel, 0.9)):
+                results[name] = {
+                    key: {"raw": {"mean": value * scale}} for key, value in (("decode_ms", 100), ("tpot_ms", 10))
+                }
+                signatures[name] = ("same", "usage")
+        report = suite.render_parallel_timing(results, signatures)
+        self.assertEqual(report.count("+10.00%"), 6)
+        signatures["parallel2_fast"] = ("different", "usage")
+        report = suite.render_parallel_timing(results, signatures)
+        self.assertEqual(report.count("NOT_COMPARABLE"), 2)
+        self.assertEqual(report.count("+10.00%"), 4)
+        del results["parallel3_fast"]
+        self.assertNotIn("| prefetch3 |", suite.render_parallel_timing(results, signatures))
+
     def test_suite_uses_native_and_independent_controls(self):
         args = SimpleNamespace(npu=6, port=8156, timing_port=18156, host_cpus="none", test_script=Path("test.sh"))
         for variant, (cap, enabled) in suite.VARIANTS.items():

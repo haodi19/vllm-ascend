@@ -17,7 +17,9 @@ MARKER = "\nNATIVE_PAIR_PROCESS\n"
 VARIANTS = (
     "baseline",
     "prefetch2",
+    "prefetch3",
     "parallel1",
+    "parallel1_fast",
     "parallel2",
     "parallel2_fast",
     "parallel3",
@@ -26,6 +28,11 @@ VARIANTS = (
     "query2",
     "parallel_query1",
     "parallel_query2",
+)
+SERIAL_PARALLEL_COMPARISONS = (
+    ("baseline", "parallel1_fast"),
+    ("prefetch2", "parallel2_fast"),
+    ("prefetch3", "parallel3_fast"),
 )
 STAGES = (
     "host_callback",
@@ -482,6 +489,15 @@ def render_suite(root, *, sources=None):
             )
             fastpath = [p.get("completed_fastpath") for p in ps if p.get("completed_fastpath") in ("0", "1")]
             lines.append(f"COMPLETED_FASTPATH {name}: markers={len(fastpath)}/{len(ps)}; used={fastpath.count('1')}")
+            overlaps = sum(p["overlap_us"] > 0 for p in ps)
+            requested = sum(len(p["requested"]) for p in ps)
+            hits = sum(p["old_hits"] + p["supplied"] for p in ps)
+            hit_pct = f"{100 * hits / requested:.3f}%" if requested else "N/A"
+            lines.append(
+                f"PARALLEL_EFFECT {name}: host_overlap_pairs={overlaps}/{len(ps)} "
+                f"({100 * overlaps / len(ps):.3f}%); demand_hits={hits}/{requested} ({hit_pct}); "
+                "hits include this prefetch, including in-flight reuse; Host overlap is not DMA overlap."
+            )
         lines += [
             "同工作量分层比较：同层、相同需求数/旧命中数/预取提供数/两阶段加载数及字节数；",
             "共同分层按两组较小样本数加权。不是逐请求配对，未控制专家ID、完整缓存状态及服务器状态。",
@@ -491,10 +507,12 @@ def render_suite(root, *, sources=None):
         for a, b in (
             ("baseline", "prefetch2"),
             ("baseline", "parallel1"),
+            ("baseline", "parallel1_fast"),
             ("prefetch2", "parallel2"),
             ("parallel2", "parallel2_fast"),
             ("parallel3", "parallel3_fast"),
             ("prefetch2", "parallel2_fast"),
+            ("prefetch3", "parallel3_fast"),
             ("baseline", "parallel2"),
             ("baseline", "query1"),
             ("parallel1", "parallel_query1"),
@@ -522,6 +540,7 @@ def render_suite(root, *, sources=None):
             ("prefetch2", "parallel2"),
             ("parallel2", "parallel2_fast"),
             ("parallel3", "parallel3_fast"),
+            *SERIAL_PARALLEL_COMPARISONS,
         ):
             if a in data and b in data:
                 try:
@@ -530,7 +549,7 @@ def render_suite(root, *, sources=None):
                 except (ValueError, KeyError) as exc:
                     lines.append(f"HOST_DECOMPOSITION_UNAVAILABLE {a}/{b}: {exc}")
                 try:
-                    if b not in ("parallel2_fast", "parallel3_fast"):
+                    if (a, b) in SERIAL_PARALLEL_COMPARISONS or b not in ("parallel2_fast", "parallel3_fast"):
                         lines.extend(render_activity(data[a]["pairs"], data[b]["pairs"], f"{a}→{b}"))
                 except (ValueError, KeyError) as exc:
                     lines.append(f"SUBMISSION_ACTIVITY_UNAVAILABLE {a}/{b}: {exc}")

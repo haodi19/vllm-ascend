@@ -252,6 +252,29 @@ class PairProcessTests(unittest.TestCase):
         row = analysis.matched(before, after)
         self.assertEqual(row, dict(weight=1, before=100, after=50))
 
+    def test_six_way_report_covers_each_cap_with_overlap_and_hit_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for serial, parallel in analysis.SERIAL_PARALLEL_COMPARISONS:
+                for name, demand_start in ((serial, 120), (parallel, 80)):
+                    folder = root / "token128" / name
+                    trace = folder / "profile/native/ASCEND_PROFILER_OUTPUT/trace_view.json"
+                    trace.parent.mkdir(parents=True)
+                    records = detailed_call("prefetch", 1, 0, 100, "1", parallel=name == parallel)
+                    records += detailed_call("reactive", 2, demand_start, 180, "2", parallel=name == parallel)
+                    trace.write_text(json.dumps(dict(traceEvents=records)), encoding="utf-8")
+                    analysis.analyze_group(folder)
+            report = analysis.render_suite(root)
+            for serial, parallel in analysis.SERIAL_PARALLEL_COMPARISONS:
+                label = f"{serial}→{parallel}"
+                self.assertIn(f"MATCHED_HOST_DECOMPOSITION {label}", report)
+                self.assertIn(f"MATCHED_HOST_NON_SYNC {label}", report)
+                self.assertIn(f"MATCHED_SUBMISSION_ACTIVITY {label}", report)
+                self.assertIn(f"PARALLEL_EFFECT {serial}: host_overlap_pairs=0/1 (0.000%)", report)
+                self.assertIn(f"PARALLEL_EFFECT {parallel}: host_overlap_pairs=1/1 (100.000%)", report)
+            self.assertNotIn("UNAVAILABLE", report)
+            self.assertEqual(report.count("demand_hits=1/2 (50.000%)"), 6)
+
     def test_cap3_fast_suite_contains_pair_and_host_decomposition(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -7,7 +7,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-from analyze_native_pair_process import analyze_group, render_suite
+from analyze_native_pair_process import SERIAL_PARALLEL_COMPARISONS, analyze_group, render_suite
+from analyze_native_pair_process import VARIANTS as PAIR_VARIANTS
 from native_group_recovery import MAX_GROUP_ATTEMPTS, UnsafeRecovery, run_group
 from summarize_native_moe_results import rebuild
 
@@ -17,7 +18,7 @@ DEFAULT_VARIANTS = tuple(VARIANTS)
 VARIANTS.update({f"prefetch{cap}": (cap, False) for cap in (3, 4, 6, 8)})
 VARIANTS.update({f"parallel{cap}": (cap, False) for cap in (1, 2, 3, 4, 6, 8)})
 VARIANTS.update({name: (cap, False) for cap in (1, 2) for name in (f"query{cap}", f"parallel_query{cap}")})
-VARIANTS.update({f"parallel{cap}_fast": (cap, False) for cap in (2, 3)})
+VARIANTS.update({f"parallel{cap}_fast": (cap, False) for cap in (1, 2, 3)})
 
 
 def command(args, tokens, variant, output):
@@ -59,11 +60,31 @@ def command(args, tokens, variant, output):
     cmd.extend(("--expert-host-allocator", getattr(args, "expert_host_allocator", "torch")))
     if variant.startswith("parallel"):
         cmd.append("--parallel-demand")
-    if variant in ("parallel2_fast", "parallel3_fast"):
+    if variant in ("parallel1_fast", "parallel2_fast", "parallel3_fast"):
         cmd.append("--parallel-completed-fastpath")
     if "query" in variant:
         cmd.extend(("--completion-mode", "stream_query"))
     return cmd
+
+
+def render_parallel_timing(results, signatures):
+    lines = [
+        "SAME_CAP_SERIAL_PARALLEL: positive reduction means faster; raw means, 20 timed requests per group.",
+        "| Serial | Parallel | Output match | Decode serial/parallel ms | Decode reduction | "
+        "TPOT serial/parallel ms/token | TPOT reduction |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for serial, parallel in SERIAL_PARALLEL_COMPARISONS:
+        if serial not in results or parallel not in results:
+            continue
+        match = signatures[serial] == signatures[parallel]
+        values = []
+        for key in ("decode_ms", "tpot_ms"):
+            before, after = (results[name][key]["raw"]["mean"] for name in (serial, parallel))
+            reduction = f"{100 * (1 - after / before):+.2f}%" if match and before > 0 else "NOT_COMPARABLE"
+            values.extend((f"{before:.3f}/{after:.3f}", reduction))
+        lines.append(f"| {serial} | {parallel} | {match} | " + " | ".join(values) + " |")
+    return "\n".join(lines) + "\n"
 
 
 def summarize(root):
@@ -78,7 +99,7 @@ def summarize(root):
         "independent native worker/load stream.\n"
         "query1/2 and parallel_query1/2: replace only graph weight stream completion with aclrtStreamQuery; "
         "same streams/copies/cache and strict completion; original variants retain stream synchronization.\n"
-        "parallel2_fast/parallel3_fast: same-cap parallel variant plus completed-prefetch planning fast path.\n"
+        "parallel1_fast/parallel2_fast/parallel3_fast: same-cap parallel plus completed-prefetch planning fast path.\n"
     ]
     attempt_log = root / "status.txt"
     if attempt_log.exists():
@@ -92,6 +113,7 @@ def summarize(root):
         if not token_root.exists():
             continue
         signatures = {}
+        timings = {}
         rows = []
         details = []
         for variant in VARIANTS:
@@ -109,6 +131,7 @@ def summarize(root):
                     raise ValueError("timed outputs differ")
                 signatures[variant] = signature.pop()
                 timing = result["timing"]
+                timings[variant] = timing
                 rows.append(
                     f"| {variant} | {timing['decode_ms']['raw']['mean']:.3f} | {timing['tpot_ms']['raw']['mean']:.3f} |"
                 )
@@ -132,6 +155,7 @@ def summarize(root):
             + "| Group | Decode mean ms | TPOT mean ms/token |\n| --- | --- | --- |\n"
             + "\n".join(rows)
             + "\n"
+            + render_parallel_timing(timings, signatures)
             + "".join(details)
         )
     sections.append(render_suite(root))
@@ -205,11 +229,7 @@ def main():
                 failed = True
                 break
             failed |= code != 0
-            if code == 0 and (
-                variant
-                in ("baseline", "prefetch2", "parallel1", "parallel2", "parallel2_fast", "parallel3", "parallel3_fast")
-                or "query" in variant
-            ):
+            if code == 0 and variant in PAIR_VARIANTS:
                 print(f"PAIR_PROCESS token{tokens}/{variant} START", flush=True)
                 try:
                     analyze_group(output)

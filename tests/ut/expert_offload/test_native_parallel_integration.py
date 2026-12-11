@@ -246,6 +246,7 @@ class ParallelIntegration(unittest.TestCase):
             "baseline",
             "prefetch2",
             "parallel1",
+            "parallel1_fast",
             "parallel2",
             "parallel2_fast",
             "parallel3",
@@ -253,7 +254,10 @@ class ParallelIntegration(unittest.TestCase):
         ):
             cmd = command(args, 5, variant, Path("out"))
             self.assertEqual("--parallel-demand" in cmd, variant.startswith("parallel"))
-            self.assertEqual("--parallel-completed-fastpath" in cmd, variant in ("parallel2_fast", "parallel3_fast"))
+            self.assertEqual(
+                "--parallel-completed-fastpath" in cmd,
+                variant in ("parallel1_fast", "parallel2_fast", "parallel3_fast"),
+            )
             self.assertNotIn("--overlap-input-quant", cmd)
             if variant.startswith("parallel3"):
                 self.assertEqual(cmd[cmd.index("--prefetch-experts") + 1], "3")
