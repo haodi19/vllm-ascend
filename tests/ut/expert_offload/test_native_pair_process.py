@@ -49,6 +49,53 @@ def detailed_call(kind, call_id, start, duration, loaded, parallel=False):
 
 
 class PairProcessTests(unittest.TestCase):
+    def test_activity_categories_use_relative_host_ranges(self):
+        def pair(start):
+            return analysis.analyze(
+                detailed_call("prefetch", 1, 0, 100, "1", parallel=True)
+                + detailed_call("reactive", 2, start, 200, "2", parallel=True)
+            )["pairs"][0]
+
+        for start, label in ((150, 0), (5, 1), (30, 2), (95, 4)):
+            self.assertEqual(analysis.pair_activity(pair(start)), analysis.ACTIVITY_LABELS[label])
+        p = pair(5)
+        p["prefetch_cost"].update(before_sync=15)
+        p["prefetch_sync_us"] = 60
+        p["demand_cost"].update(before_submit=15, submit=5, before_sync=10)
+        p["demand_sync_us"] = 160
+        self.assertEqual(analysis.pair_activity(p), analysis.ACTIVITY_LABELS[3])
+
+    def test_activity_keeps_original_weights_and_reconciles_total(self):
+        serial = analysis.analyze(
+            detailed_call("prefetch", 1, 0, 100, "1") + detailed_call("reactive", 2, 150, 200, "2")
+        )["pairs"][0]
+        overlap = analysis.analyze(
+            detailed_call("prefetch", 1, 0, 100, "1", parallel=True)
+            + detailed_call("reactive", 2, 30, 200, "2", parallel=True)
+        )["pairs"][0]
+        before = [serial] * 2 + [dict(serial, layer=9)]
+        after = [serial] * 3 + [overlap, dict(overlap, layer=8)]
+        rows = analysis.activity_costs(before, after)
+        total = analysis.matched(before, after)
+        self.assertEqual(sum(r["weight"] for r in rows.values()), total["weight"])
+        self.assertEqual(rows[analysis.ACTIVITY_LABELS[0]]["weight"], 1.5)
+        self.assertEqual(rows[analysis.ACTIVITY_LABELS[2]]["weight"], 0.5)
+        delta = sum(r["after"]["span"] - r["before"]["span"] for r in rows.values()) / total["weight"]
+        self.assertAlmostEqual(delta, total["after"] - total["before"])
+        for row in rows.values():
+            for side in ("before", "after"):
+                self.assertAlmostEqual(
+                    sum(row[side][k] for k in ("transfer", "outside", "gap", "overlap")), row[side]["span"]
+                )
+
+    def test_inconsistent_cached_costs_fail_activity_classification(self):
+        p = analysis.analyze(detailed_call("prefetch", 1, 0, 100, "1") + detailed_call("reactive", 2, 150, 200, "2"))[
+            "pairs"
+        ][0]
+        p["demand_cost"]["submit"] += 10
+        with self.assertRaisesRegex(ValueError, "do not sum"):
+            analysis.pair_activity(p)
+
     def test_host_cost_partition_is_exact_and_nested_hints_are_not_added(self):
         origin = Decimal("1795507048074376.043")
         pair = analysis.analyze(

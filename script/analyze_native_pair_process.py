@@ -37,6 +37,13 @@ HOST_COST_HINTS = (
     ("dependency_range", "完成依赖标记范围（含commit）"),
     ("schedule_probe", "同步前后调度诊断采样"),
 )
+ACTIVITY_LABELS = (
+    "同层Host未重叠",
+    "两线程提交范围重叠",
+    "提交与另一线程同步重叠",
+    "仅两线程同步范围重叠",
+    "仅其他Host阶段重叠",
+)
 COMPONENTS = (
     ("prefetch_sync", "预取 synchronize"),
     ("prefetch_other", "预取 Host 非 synchronize"),
@@ -309,6 +316,109 @@ def render_host_cost(before, after, label):
     return lines
 
 
+def transfer_parts(pair):
+    costs = [pair[k + "_cost"] for k in ("prefetch", "demand")]
+    # Continuous Host submit-to-sync-return envelopes, NOT device DMA durations.
+    transfer = sum(
+        cost["submit"] + cost["before_sync"] + pair[k + "_sync_us"] for k, cost in zip(("prefetch", "demand"), costs)
+    )
+    outside = sum(cost["before_submit"] + cost["after_sync"] for cost in costs)
+    components = span_components(pair)
+    if (
+        abs(transfer + outside + components["gap"] + components["overlap"] - pair["span_us"])
+        > DECOMPOSITION_TOLERANCE_US
+    ):
+        raise ValueError("saved Host costs do not sum to pair span")
+    return dict(
+        span=pair["span_us"],
+        transfer=transfer,
+        outside=outside,
+        submit=sum(c["submit"] for c in costs),
+        gap=components["gap"],
+        overlap=components["overlap"],
+    )
+
+
+def pair_activity(pair):
+    """Reconstruct relative Host ranges only; no absolute/cross-device clocks."""
+    transfer_parts(pair)
+    if pair["overlap_us"] <= DECOMPOSITION_TOLERANCE_US:
+        return ACTIVITY_LABELS[0]
+    submit, sync = [], []
+    for kind, start in (("prefetch", 0.0), ("demand", pair["prefetch_host_us"] + pair["signed_gap_us"])):
+        cost = pair[kind + "_cost"]
+        first = start + cost["before_submit"]
+        last = first + cost["submit"]
+        submit.append((first, last))
+        first = last + cost["before_sync"]
+        sync.append((first, first + pair[kind + "_sync_us"]))
+    overlaps = lambda a, b: min(a[1], b[1]) - max(a[0], b[0]) > DECOMPOSITION_TOLERANCE_US
+    if overlaps(*submit):
+        return ACTIVITY_LABELS[1]
+    if overlaps(submit[0], sync[1]) or overlaps(submit[1], sync[0]):
+        return ACTIVITY_LABELS[2]
+    if overlaps(*sync):
+        return ACTIVITY_LABELS[3]
+    return ACTIVITY_LABELS[4]
+
+
+def activity_costs(before, after):
+    groups = []
+    for rows in (before, after):
+        buckets = collections.defaultdict(list)
+        for p in rows:
+            buckets[work_key(p)].append(p)
+        groups.append(buckets)
+    result = {}
+    for key in groups[0].keys() & groups[1].keys():
+        a, b = groups[0][key], groups[1][key]
+        pa = [transfer_parts(p) for p in a]
+        means = {k: statistics.mean(p[k] for p in pa) for k in pa[0]}
+        # Preserve the ORIGINAL common-stratum weight, including across categories.
+        # Re-matching each category would change weights and invalidate attribution.
+        weight = min(len(a), len(b)) / len(b)
+        for p in b:
+            mode, parts = pair_activity(p), transfer_parts(p)
+            row = result.setdefault(
+                mode, dict(n=0, weight=0.0, before=collections.Counter(), after=collections.Counter())
+            )
+            row["n"] += 1
+            row["weight"] += weight
+            for field, value in parts.items():
+                row["before"][field] += weight * means[field]
+                row["after"][field] += weight * value
+    return result
+
+
+def render_activity(before, after, label):
+    rows = activity_costs(before, after)
+    weight = sum(row["weight"] for row in rows.values())
+    if not weight:
+        return []
+    lines = [
+        f"MATCHED_SUBMISSION_ACTIVITY {label}: 原分层权重总和={weight:.3f}；仅用已有逐对JSON。",
+        "按并行组同层Host阶段重叠分类（从上到下优先互斥）；串行参照仍是原分层均值，不重新匹配。",
+        "各类贡献之和=原总体差值；分类依赖测得时长，不能单凭相关性证明运行库争锁。",
+        "搬运过程=提交开始至同步返回（两线程相加，含中间采样），不是设备DMA忙碌时间；其他=两Host其余部分。",
+        "不检查其他层/其他进程；Host提交范围重叠也不证明两个ACL调用同时执行。",
+        "以下均为并行−串行，单位μs；负值表示缩短。",
+        "| 并行组类别 | 共同分层内样本n | 权重占比 | 提交变化 | 搬运过程变化 | 其他Host变化 | "
+        "正间隔变化 | 重叠项变化 | 总过程变化 | 对总体差值贡献 |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for name in ACTIVITY_LABELS:
+        if name not in rows:
+            continue
+        row = rows[name]
+        delta = {k: (row["after"][k] - row["before"][k]) / row["weight"] for k in row["before"]}
+        values = [delta[k] for k in ("submit", "transfer", "outside", "gap", "overlap", "span")]
+        values.append(delta["span"] * row["weight"] / weight)
+        lines.append(
+            f"| {name} | {row['n']} | {row['weight'] / weight:.2%} | " + " | ".join(f"{v:+.3f}" for v in values) + " |"
+        )
+    return lines
+
+
 def render_suite(root, *, sources=None):
     sources = sources or {}
     lines = [
@@ -396,6 +506,10 @@ def render_suite(root, *, sources=None):
                     lines.extend(render_host_cost(data[a]["pairs"], data[b]["pairs"], f"{a}→{b}"))
                 except (ValueError, KeyError) as exc:
                     lines.append(f"HOST_DECOMPOSITION_UNAVAILABLE {a}/{b}: {exc}")
+                try:
+                    lines.extend(render_activity(data[a]["pairs"], data[b]["pairs"], f"{a}→{b}"))
+                except (ValueError, KeyError) as exc:
+                    lines.append(f"SUBMISSION_ACTIVITY_UNAVAILABLE {a}/{b}: {exc}")
     return "\n".join(lines) + "\n"
 
 
