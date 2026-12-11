@@ -19,6 +19,19 @@ LAYERS = 43
 COMPONENT_BYTES = (8 * MIB, 4 * MIB, MIB // 2, MIB // 4)
 HOST_RESERVE = 32 * GIB
 NODE_RESERVE = 16 * GIB
+GUARD_BATCH_EXPERTS = 32
+
+
+class ProtectedStop(RuntimeError):
+    def __init__(self, available, node_free, pending):
+        self.details = {
+            "host_available_gib": available / GIB,
+            "node_free_gib": node_free / GIB,
+            "next_batch_gib": pending / GIB,
+            "host_required_gib": (pending + HOST_RESERVE) / GIB,
+            "node_required_gib": (pending + NODE_RESERVE) / GIB,
+        }
+        super().__init__("PROTECTED_STOP: " + json.dumps(self.details))
 
 
 def allocation_plan(layers=LAYERS):
@@ -37,15 +50,15 @@ def read_kib(path, name):
 
 def check_memory(available, node_free, pending):
     if available < pending + HOST_RESERVE or node_free < pending + NODE_RESERVE:
-        raise RuntimeError("PROTECTED_STOP: insufficient headroom; this is not an allocator failure")
+        raise ProtectedStop(available, node_free, pending)
 
 
-def memory_guard(node, pending):
-    check_memory(
-        read_kib(Path("/proc/meminfo"), "MemAvailable"),
-        read_kib(Path(f"/sys/devices/system/node/node{node}/meminfo"), "MemFree"),
-        pending,
-    )
+def memory_guard(node, pending, report=False):
+    available = read_kib(Path("/proc/meminfo"), "MemAvailable")
+    node_free = read_kib(Path(f"/sys/devices/system/node/node{node}/meminfo"), "MemFree")
+    if report:
+        emit("MEMORY_CHECK", node=node, **ProtectedStop(available, node_free, pending).details)
+    check_memory(available, node_free, pending)
 
 
 def check(code, api):
@@ -103,19 +116,25 @@ def worker(node):
     pool = LegacyPool(lib)
     target = sum(COMPONENT_BYTES) * EXPERTS * LAYERS
     representatives = []
+    outcome = 0
     try:
-        # Strict free-space check avoids relying on reclaiming another task's pages.
-        memory_guard(node, target)
         emit(
             "BEGIN",
             allocator="aclrtMallocHost",
             target_gib=target / GIB,
             physical_npu=os.environ.get("ASCEND_RT_VISIBLE_DEVICES"),
             node=node,
+            guard="incremental_v2",
+            host_reserve_gib=HOST_RESERVE / GIB,
+            node_reserve_gib=NODE_RESERVE / GIB,
         )
         for layer, component, expert, size in allocation_plan():
-            if expert == 0:
-                memory_guard(node, size * EXPERTS)
+            # Check the next bounded batch rather than demanding all 137 GiB
+            # upfront. Keep both reserves; partial completion is never PASS.
+            if expert % GUARD_BATCH_EXPERTS == 0:
+                memory_guard(
+                    node, size * min(GUARD_BATCH_EXPERTS, EXPERTS - expert), report=component == 0 and expert == 0
+                )
             pointer = pool.allocate(size)
             value = (layer + component) % 251 + 1
             ctypes.memset(pointer, value, size)
@@ -137,6 +156,9 @@ def worker(node):
         emit(
             "POOL_AND_H2D_PASS", gib=pool.total / GIB, allocations=len(pool.blocks), checked_copies=len(representatives)
         )
+    except ProtectedStop as exc:
+        emit("PROTECTED_STOP", allocated_gib=pool.total / GIB, **exc.details)
+        outcome = 2
     except Exception as exc:
         emit("PROBE_FAILED", allocated_gib=pool.total / GIB, error=str(exc))
         raise
@@ -145,6 +167,30 @@ def worker(node):
         stream.synchronize()
         pool.close()
     emit("RELEASE_PASS")
+    return outcome
+
+
+def summary_lines(lines, code):
+    prefixes = (
+        "BEGIN ",
+        "MEMORY_CHECK ",
+        "ALLOCATED ",
+        "POOL_AND_H2D_PASS ",
+        "RELEASE_PASS",
+        "PROBE_FAILED ",
+        "PROTECTED_STOP ",
+    )
+    selected = [line for line in lines if line.startswith(prefixes)]
+    if code not in (0, 2):
+        selected += [line for line in lines[-15:] if not line.startswith(prefixes)]
+    if code == 0 and not (
+        any(line.startswith("POOL_AND_H2D_PASS ") for line in selected)
+        and any(line.startswith("RELEASE_PASS") for line in selected)
+    ):
+        code = 1
+        selected.append("INCOMPLETE: missing pool/H2D/release acceptance markers")
+    selected += [f"EXIT={code}", "仅验证标准ACL锁页池和原生异步H2D；保护停止/部分分配不算通过；未修改模型分配器。"]
+    return selected, code
 
 
 def main():
@@ -155,8 +201,7 @@ def main():
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.worker:
-        worker(args.numa)
-        return 0
+        return worker(args.numa)
     if os.name != "posix" or args.npu < 0 or args.numa < 0:
         parser.error("requires Linux and nonnegative NPU/NUMA IDs")
     args.output_dir.mkdir(parents=True, exist_ok=False)
@@ -200,15 +245,7 @@ def main():
                 os.killpg(child.pid, signal.SIGKILL)
                 child.wait()
     lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
-    selected = [
-        line
-        for line in lines
-        if line.startswith(("BEGIN ", "ALLOCATED ", "POOL_AND_H2D_PASS ", "RELEASE_PASS", "PROBE_FAILED "))
-    ]
-    if code or not any(line.startswith("RELEASE_PASS") for line in selected):
-        selected += lines[-15:]
-        code = code or 1
-    selected += [f"EXIT={code}", "仅验证标准ACL锁页池和原生异步H2D；未修改模型分配器，不代表模型已跑通。"]
+    selected, code = summary_lines(lines, code)
     summary.write_text("\n".join(selected) + "\n", encoding="utf-8")
     print(summary.read_text(encoding="utf-8"), end="")
     return code

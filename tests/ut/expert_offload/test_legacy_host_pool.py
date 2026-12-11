@@ -57,6 +57,26 @@ class PoolTests(unittest.TestCase):
         pool.close()
         self.assertEqual(released, [1234])
 
+    def test_incremental_guard_keeps_reserves_and_reports_values(self):
+        probe.check_memory(40 * probe.GIB, 20 * probe.GIB, probe.GUARD_BATCH_EXPERTS * 8 * probe.MIB)
+        with self.assertRaises(probe.ProtectedStop) as caught:
+            probe.check_memory(32 * probe.GIB, 20 * probe.GIB, 256 * probe.MIB)
+        self.assertEqual(caught.exception.details["host_required_gib"], 32.25)
+        self.assertEqual(caught.exception.details["host_available_gib"], 32)
+        self.assertEqual(caught.exception.details["node_required_gib"], 16.25)
+
+    def test_summary_never_accepts_partial_and_does_not_duplicate_error(self):
+        lines, code = probe.summary_lines(["PROTECTED_STOP {}", "RELEASE_PASS {}"], 2)
+        self.assertEqual(code, 2)
+        self.assertEqual(lines.count("PROTECTED_STOP {}"), 1)
+        _, code = probe.summary_lines(["RELEASE_PASS {}"], 0)
+        self.assertEqual(code, 1)
+        lines, code = probe.summary_lines(["PROBE_FAILED {}", "traceback"], 1)
+        self.assertEqual(lines.count("PROBE_FAILED {}"), 1)
+        self.assertIn("traceback", lines)
+        _, code = probe.summary_lines(["POOL_AND_H2D_PASS {}", "RELEASE_PASS {}"], 0)
+        self.assertEqual(code, 0)
+
     def test_import_does_not_load_npu(self):
         self.assertNotIn("torch_npu", sys.modules)
 
