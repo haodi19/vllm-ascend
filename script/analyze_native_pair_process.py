@@ -20,6 +20,8 @@ VARIANTS = (
     "parallel1",
     "parallel2",
     "parallel2_fast",
+    "parallel3",
+    "parallel3_fast",
     "query1",
     "query2",
     "parallel_query1",
@@ -491,6 +493,7 @@ def render_suite(root, *, sources=None):
             ("baseline", "parallel1"),
             ("prefetch2", "parallel2"),
             ("parallel2", "parallel2_fast"),
+            ("parallel3", "parallel3_fast"),
             ("prefetch2", "parallel2_fast"),
             ("baseline", "parallel2"),
             ("baseline", "query1"),
@@ -514,7 +517,12 @@ def render_suite(root, *, sources=None):
                 lines.append(f"| {a}→{b} | 0 | 0/0 | — | — | 无共同分层 |")
             routing = [[(p["layer"], p["requested"]) for p in pairs] for pairs in (pa, pb)]
             lines.append(f"SAME_DEMAND_SEQUENCE {a}/{b}: {routing[0] == routing[1]}")
-        for a, b in (("baseline", "parallel1"), ("prefetch2", "parallel2"), ("parallel2", "parallel2_fast")):
+        for a, b in (
+            ("baseline", "parallel1"),
+            ("prefetch2", "parallel2"),
+            ("parallel2", "parallel2_fast"),
+            ("parallel3", "parallel3_fast"),
+        ):
             if a in data and b in data:
                 try:
                     lines.extend(render_decomposition(data[a]["pairs"], data[b]["pairs"], f"{a}→{b}"))
@@ -522,7 +530,7 @@ def render_suite(root, *, sources=None):
                 except (ValueError, KeyError) as exc:
                     lines.append(f"HOST_DECOMPOSITION_UNAVAILABLE {a}/{b}: {exc}")
                 try:
-                    if b != "parallel2_fast":
+                    if b not in ("parallel2_fast", "parallel3_fast"):
                         lines.extend(render_activity(data[a]["pairs"], data[b]["pairs"], f"{a}→{b}"))
                 except (ValueError, KeyError) as exc:
                     lines.append(f"SUBMISSION_ACTIVITY_UNAVAILABLE {a}/{b}: {exc}")

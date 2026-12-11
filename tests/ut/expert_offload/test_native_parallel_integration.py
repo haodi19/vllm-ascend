@@ -242,11 +242,21 @@ class ParallelIntegration(unittest.TestCase):
 
     def test_suite_only_parallel_variant_adds_switch(self):
         args = SimpleNamespace(npu=6, port=8156, timing_port=18156, host_cpus="none", test_script=Path("test.sh"))
-        for variant in ("baseline", "prefetch2", "parallel1", "parallel2", "parallel2_fast"):
+        for variant in (
+            "baseline",
+            "prefetch2",
+            "parallel1",
+            "parallel2",
+            "parallel2_fast",
+            "parallel3",
+            "parallel3_fast",
+        ):
             cmd = command(args, 5, variant, Path("out"))
             self.assertEqual("--parallel-demand" in cmd, variant.startswith("parallel"))
-            self.assertEqual("--parallel-completed-fastpath" in cmd, variant == "parallel2_fast")
+            self.assertEqual("--parallel-completed-fastpath" in cmd, variant in ("parallel2_fast", "parallel3_fast"))
             self.assertNotIn("--overlap-input-quant", cmd)
+            if variant.startswith("parallel3"):
+                self.assertEqual(cmd[cmd.index("--prefetch-experts") + 1], "3")
 
 
 if __name__ == "__main__":

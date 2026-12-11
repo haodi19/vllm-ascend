@@ -17,7 +17,7 @@ DEFAULT_VARIANTS = tuple(VARIANTS)
 VARIANTS.update({f"prefetch{cap}": (cap, False) for cap in (3, 4, 6, 8)})
 VARIANTS.update({f"parallel{cap}": (cap, False) for cap in (1, 2, 3, 4, 6, 8)})
 VARIANTS.update({name: (cap, False) for cap in (1, 2) for name in (f"query{cap}", f"parallel_query{cap}")})
-VARIANTS["parallel2_fast"] = (2, False)
+VARIANTS.update({f"parallel{cap}_fast": (cap, False) for cap in (2, 3)})
 
 
 def command(args, tokens, variant, output):
@@ -59,7 +59,7 @@ def command(args, tokens, variant, output):
     cmd.extend(("--expert-host-allocator", getattr(args, "expert_host_allocator", "torch")))
     if variant.startswith("parallel"):
         cmd.append("--parallel-demand")
-    if variant == "parallel2_fast":
+    if variant in ("parallel2_fast", "parallel3_fast"):
         cmd.append("--parallel-completed-fastpath")
     if "query" in variant:
         cmd.extend(("--completion-mode", "stream_query"))
@@ -78,7 +78,7 @@ def summarize(root):
         "independent native worker/load stream.\n"
         "query1/2 and parallel_query1/2: replace only graph weight stream completion with aclrtStreamQuery; "
         "same streams/copies/cache and strict completion; original variants retain stream synchronization.\n"
-        "parallel2_fast: parallel2 plus completed-prefetch planning fast path; original parallel2 unchanged.\n"
+        "parallel2_fast/parallel3_fast: same-cap parallel variant plus completed-prefetch planning fast path.\n"
     ]
     attempt_log = root / "status.txt"
     if attempt_log.exists():
@@ -206,7 +206,9 @@ def main():
                 break
             failed |= code != 0
             if code == 0 and (
-                variant in ("baseline", "prefetch2", "parallel1", "parallel2", "parallel2_fast") or "query" in variant
+                variant
+                in ("baseline", "prefetch2", "parallel1", "parallel2", "parallel2_fast", "parallel3", "parallel3_fast")
+                or "query" in variant
             ):
                 print(f"PAIR_PROCESS token{tokens}/{variant} START", flush=True)
                 try:

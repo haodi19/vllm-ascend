@@ -252,6 +252,24 @@ class PairProcessTests(unittest.TestCase):
         row = analysis.matched(before, after)
         self.assertEqual(row, dict(weight=1, before=100, after=50))
 
+    def test_cap3_fast_suite_contains_pair_and_host_decomposition(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, duration in (("parallel3", 180), ("parallel3_fast", 140)):
+                folder = root / "token128" / name
+                trace = folder / "profile/native/ASCEND_PROFILER_OUTPUT/trace_view.json"
+                trace.parent.mkdir(parents=True)
+                records = detailed_call("prefetch", 1, 0, 100, "1", parallel=True)
+                records += detailed_call("reactive", 2, 120, duration, "2", parallel=True)
+                trace.write_text(json.dumps(dict(traceEvents=records)), encoding="utf-8")
+                analysis.analyze_group(folder)
+            report = analysis.render_suite(root)
+            self.assertIn("-13.33%", report)
+            self.assertIn("SAME_DEMAND_SEQUENCE parallel3/parallel3_fast: True", report)
+            self.assertIn("MATCHED_HOST_DECOMPOSITION parallel3→parallel3_fast", report)
+            self.assertIn("MATCHED_HOST_NON_SYNC parallel3→parallel3_fast", report)
+            self.assertNotIn("HOST_DECOMPOSITION_UNAVAILABLE", report)
+
     def test_trace_analysis_is_cached_and_suite_report_contains_comparison(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
