@@ -7,7 +7,9 @@ from vllm.v1.kv_cache_interface import KVCacheGroupSpec, MambaSpec, UniformTypeK
 from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.block_table import _compute_slot_mapping_kernel
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.distributed.utils import get_decode_context_model_parallel_world_size
+from vllm_ascend.worker.legacy_cpu_gpu_buffer import LegacyCpuGpuBuffer
 
 
 class BlockTable:
@@ -314,6 +316,16 @@ class BlockTable:
         return self.block_table.np
 
     def _make_buffer(self, *size: int | torch.SymInt, dtype: torch.dtype) -> CpuGpuBuffer:
+        if self.pin_memory and self.device.type == "npu":
+            try:
+                config = get_ascend_config().expert_offload_config
+            except RuntimeError:
+                config = None  # Standalone block tables may have no model config.
+            if (
+                getattr(config, "expert_offload", False)
+                and getattr(config, "expert_host_allocator", "torch") == "acl_legacy"
+            ):
+                return LegacyCpuGpuBuffer(*size, dtype=dtype, device=self.device, pin_memory=True)
         return CpuGpuBuffer(*size, dtype=dtype, device=self.device, pin_memory=self.pin_memory)
 
 

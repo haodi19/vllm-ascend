@@ -1078,7 +1078,7 @@ class ExpertOffloadConfig:
         # Expert weight H2D backend. MemFabric selects LOCAL for single-card
         # and SHARED DRAM for multi-card expert offload.
         "h2d_backend": "torch",  # Options: "torch", "memfabric"
-        "expert_host_allocator": "torch",  # torch / acl_legacy (expert weight+scale storage only)
+        "expert_host_allocator": "torch",  # torch / acl_legacy (expert weight/scale and KV block-table Host storage)
         "memfabric_pool_size_gib": 0,
         "memfabric_log_level": 3,
         # which prefetch METHOD drives the NON-HASH targets.

@@ -14,6 +14,56 @@ def load(name, filename):
     return module
 
 
+def check_block_buffers(torch, root):
+    module = load("legacy_block_buffer", root.parent / "worker/legacy_cpu_gpu_buffer.py")
+    buffer_type = module.LegacyCpuGpuBuffer
+    from vllm.v1.utils import CpuGpuBuffer
+
+    assert buffer_type.copy_to_gpu is CpuGpuBuffer.copy_to_gpu
+    assert buffer_type.copy_to_cpu is CpuGpuBuffer.copy_to_cpu
+    stream = torch.npu.Stream()
+    for shape in ((1, 1172), (8194,)):
+        with torch.inference_mode():
+            buffer = buffer_type(*shape, dtype=torch.int32, device=torch.device("npu:0"))
+        assert not torch.is_inference(buffer.cpu) and not torch.is_inference(buffer.gpu)
+        assert bool(torch.all(buffer.cpu == 0)), "block table not zero initialized"
+        for value in (11, 23, 37):
+            buffer.np.fill(value)
+            with torch.npu.stream(stream):
+                buffer.copy_to_gpu()
+            stream.synchronize()
+            assert bool(torch.all(buffer.gpu.cpu() == value)), "block table H2D failed"
+        buffer.np.fill(71)
+        with torch.npu.stream(stream):
+            buffer.copy_to_gpu(1)
+        stream.synchronize()
+        assert bool(torch.all(buffer.gpu[:1].cpu() == 71)), "partial block H2D failed"
+        if shape[0] > 1:
+            assert bool(torch.all(buffer.gpu[1:].cpu() == 37)), "partial copy overwrote tail"
+        with torch.npu.stream(stream):
+            buffer.gpu.fill_(83)
+            buffer.copy_to_cpu(1)
+        stream.synchronize()
+        assert bool(torch.all(buffer.cpu[:1] == 83)), "partial block D2H failed"
+        if shape[0] > 1:
+            assert bool(torch.all(buffer.cpu[1:] == 71)), "partial D2H overwrote tail"
+        with torch.npu.stream(stream):
+            buffer.copy_to_cpu()
+        stream.synchronize()
+        assert bool(torch.all(buffer.cpu == 83)), "block D2H failed"
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph, stream=stream):
+            buffer.copy_to_gpu()
+        torch.npu.synchronize()
+        for value in (97, 101):
+            buffer.np.fill(value)
+            graph.replay()
+            torch.npu.synchronize()
+            assert bool(torch.all(buffer.gpu.cpu() == value)), "block graph replay stale/incorrect"
+        del graph, buffer
+    print("LEGACY_BLOCK_BUFFER_PASS: mutable zeros/NumPy/full+partial H2D+D2H/graph replay", flush=True)
+
+
 def main():
     import torch
     import torch_npu  # noqa: F401
@@ -65,6 +115,7 @@ def main():
     del view, packed, scale
     gc.collect()
     print("LEGACY_TENSOR_LIFETIME_PASS", flush=True)
+    check_block_buffers(torch, root)
 
 
 if __name__ == "__main__":
