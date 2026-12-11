@@ -31,6 +31,9 @@ def validate_native_update_config(config):
     if type(overlap) is not bool or (overlap and mode != "native"):
         raise ValueError("native_overlap_input_quant must be boolean and requires native")
     parallel = config.get("native_parallel_demand", False)
+    completed_fastpath = config.get("native_parallel_completed_fastpath", False)
+    if type(completed_fastpath) is not bool or (completed_fastpath and (not parallel or mode != "native")):
+        raise ValueError("native_parallel_completed_fastpath requires parallel native demand")
     if demand_cpu >= 0 and (not parallel or mode != "native"):
         raise ValueError("host_sync_demand_cpu requires parallel native demand")
     if demand_cpu >= 0 and demand_cpu == worker_cpu:
@@ -207,6 +210,11 @@ class NativeUpdateRuntime:
         self.full_submit = manager.offload_config.host_update_backend in ("native_full", "native_pipeline")
         self.pipeline = None
         self.parallel_demand = getattr(manager.offload_config, "native_parallel_demand", False)
+        self.completed_fastpath = getattr(manager.offload_config, "native_parallel_completed_fastpath", False)
+        if self.completed_fastpath and not hasattr(
+            getattr(self.native, "NativeParallelState", None), "completed_fastpath"
+        ):
+            raise RuntimeError("rebuild lrc_policy for completed-prefetch fast path")
         self.reference_serial = getattr(manager.offload_config, "native_reference_serial", False)
         self.completion_mode = getattr(manager.offload_config, "native_completion_mode", "stream_sync")
         if self.completion_mode != "stream_sync" and not hasattr(self.native.NativeTransfers, "completion_mode"):
@@ -265,6 +273,7 @@ class NativeUpdateRuntime:
             print(
                 "[MOE-NATIVE] PARALLEL_DEMAND ready; independent workers/streams; reserved in-flight slots", flush=True
             )
+            print(f"[MOE-NATIVE] COMPLETED_PREFETCH_FASTPATH={self.completed_fastpath}", flush=True)
         if self.full_submit:
             for layer_idx in range(len(self.tables)):
                 self.prefill_tables.append(self._prepare_prefill_layer(layer_idx))

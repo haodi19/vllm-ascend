@@ -15,6 +15,8 @@ except ImportError:
 
 @unittest.skipUnless(lrc is not None, "build lrc_policy extension")
 class ParallelDemand(unittest.TestCase):
+    completed_fastpath = False
+
     def fixture(self, demand=(4, 5), prefetch=(4,), cap=1, hold=True):
         self.policy = lrc.Policy(1, 8, 32, 0.9, 1.0, 0.5, 0.3, 0.01, True)
         self.source = np.arange(8 * 16, dtype=np.uint8).reshape(8, 16)
@@ -45,7 +47,7 @@ class ParallelDemand(unittest.TestCase):
                     (self.source, self.destination),
                 )
             )
-        self.state = lrc.link_native_parallel_tasks(*self.tasks, hold)
+        self.state = lrc.link_native_parallel_tasks(*self.tasks, hold, self.completed_fastpath)
         self.errors = []
         self.threads = []
         self.addCleanup(self.cleanup)
@@ -90,6 +92,7 @@ class ParallelDemand(unittest.TestCase):
         self.until(lambda: self.state.status()["demand_copied"])
         self.assertTrue(demand.is_alive())
         self.assertFalse(self.state.status()["done"])
+        self.assertEqual(self.state.status()["completed_fastpath_calls"], 0)
         self.assertEqual(self.state.status()["consumed"], 0)
         # Expert 5 is copied independently; expert 4 is still in flight, never
         # duplicated/overwritten by demand. Its destination retains old bytes.
@@ -123,6 +126,7 @@ class ParallelDemand(unittest.TestCase):
             self.mapping[:] = self.demand_mapping  # next replay's mapping D2H
             self.assertEqual(self.state.status()["consumed"], step + 1)
         self.assertEqual(self.policy.step(0), 20)
+        self.assertEqual(self.state.status()["completed_fastpath_calls"], 20 if self.completed_fastpath else 0)
 
     def test_prefetch_failure_wakes_demand_without_success(self):
         self.fixture()
@@ -142,6 +146,40 @@ class ParallelDemand(unittest.TestCase):
         lrc.run_native_update_for_test(self.tasks[1])
         self.assert_weights()
         self.assertEqual(self.state.status()["consumed"], 1)
+
+
+class CompletedFastPath(ParallelDemand):
+    completed_fastpath = True
+
+    def test_done_fastpath_matches_original_across_changing_cache(self):
+        rng = np.random.default_rng(721)
+        sequence = [(rng.choice(8, 2, replace=False), rng.choice(8, 4, replace=False)) for _ in range(100)]
+        snapshots = []
+        for enabled in (False, True):
+            self.completed_fastpath = enabled
+            self.fixture(prefetch=(4, 5), demand=(0, 1, 6, 7), cap=2, hold=False)
+            current = []
+            for pf, demand in sequence:
+                self.ids[0][:] = pf
+                self.ids[1][:] = demand
+                lrc.run_native_update_for_test(self.tasks[0])
+                lrc.run_native_update_for_test(self.tasks[1])
+                self.assert_weights()
+                current.append((self.demand_mapping.copy(), self.destination.copy()))
+                self.mapping[:] = self.demand_mapping
+            self.assertEqual(self.state.status()["completed_fastpath_calls"], 100 if enabled else 0)
+            snapshots.append(current)
+        for left, right in zip(*snapshots):
+            for a, b in zip(left, right):
+                np.testing.assert_array_equal(a, b)
+
+    def test_done_fastpath_retains_capacity_failure(self):
+        self.fixture(prefetch=(4,), demand=(0, 1, 2, 3, 4), hold=False)
+        lrc.run_native_update_for_test(self.tasks[0])
+        with self.assertRaises(RuntimeError):
+            lrc.run_native_update_for_test(self.tasks[1])
+        self.assertTrue(self.state.status()["failed"])
+        self.assertEqual(self.state.status()["consumed"], 0)
 
 
 if __name__ == "__main__":

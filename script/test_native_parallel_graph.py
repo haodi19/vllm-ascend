@@ -10,7 +10,7 @@ import traceback
 from pathlib import Path
 
 
-def run(path, completion_mode="stream_sync"):
+def run(path, completion_mode="stream_sync", completed_fastpath=False):
     import _vllm_ascend_lrc as native
     import torch
     import torch_npu  # noqa: F401
@@ -63,7 +63,7 @@ def run(path, completion_mode="stream_sync"):
         )
         for i in range(2)
     ]
-    pair = native.link_native_parallel_tasks(*tasks)
+    pair = native.link_native_parallel_tasks(*tasks, *([False, True] if completed_fastpath else []))
     sessions, aliases, dones, errors = [], [], [], []
 
     def forbidden():
@@ -95,6 +95,10 @@ def run(path, completion_mode="stream_sync"):
             prefetch.wait_event(gate)
             wait(int(prefetch.npu_stream), aliases[0] + 512, states[0].data_ptr())
             done = prefetch.record_event()
+        if completed_fastpath:
+            # Force the completed branch in this small parity test. Real model
+            # execution keeps its original publication/dependency placement.
+            compute.wait_event(done)
         ids[1].copy_(device_ids[1], non_blocking=True)
         maps[1].copy_(device_map, non_blocking=True)
         publish(int(compute.npu_stream), aliases[1], states[1].data_ptr())
@@ -143,6 +147,8 @@ def run(path, completion_mode="stream_sync"):
             torch.testing.assert_close(destination[slot].cpu(), source[expert], rtol=0, atol=0)
             torch.testing.assert_close(target_scales[slot].cpu(), scales[expert], rtol=0, atol=0)
     graph.reset()
+    if completed_fastpath and pair.status()["completed_fastpath_calls"] != 13:
+        raise RuntimeError("completed-prefetch fast path was not exercised on every test replay")
     for session in sessions:
         session.end_device_access(stream_synchronized=True)
         session.stop()
@@ -157,9 +163,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--library", type=Path, required=True)
     parser.add_argument("--completion-mode", choices=("stream_sync", "stream_query"), default="stream_sync")
+    parser.add_argument("--completed-fastpath", action="store_true")
     args = parser.parse_args()
     try:
-        run(args.library, args.completion_mode)
+        run(args.library, args.completion_mode, args.completed_fastpath)
     except BaseException:
         traceback.print_exc()
         sys.stdout.flush()

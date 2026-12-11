@@ -355,6 +355,22 @@ tail -f ./bench_results/native_pipeline_retry_01/run.log
 
 输出目录必须是尚未使用的新目录，已有时换 `_02` 等编号。结果布局保持 `token5/native_pipeline/`、`token128/native_pipeline/` 和各 token 的 `profile/native_pipeline/`；最终返回根目录 `summary.txt`。实时进度在 `run.log`，最近一次失败的简短日志在 `last_failure.log`。手动停止使用启动时打印的 `kill -TERM PID`；停止后保留现场，不继续重试。
 
+### 预取已完成时的并行规划快路径
+
+`parallel2_fast` 在原 `parallel2` 上启用 `native_parallel_completed_fastpath=true`（默认关闭，仅支持并行 native）。按需取得本次预取的计划后，在原状态锁内检查完成状态：预取已完成时，直接执行原 `plan()`，跳过额外的在途专家保护集合和可用槽位扫描；预取仍在途时沿用原路径。映射刷新、拷贝提交、严格完成同步及最终缓存提交均保留。
+
+两组在同一批次比较，token128、5 次预热、20 次正式计时及同服务单独采集 profile：
+
+```bash
+numactl --membind=1 python -u -B script/run_native_overlap_suite.py \
+  --npu 1 --tokens 128 --variant parallel2 parallel2_fast \
+  --host-cpus 63,62 --output-root bench_results/native_parallel_fast_01
+```
+
+NPU 与 CPU 编号按服务器实际配置选择。结果保存在 `token128/parallel2/` 与 `token128/parallel2_fast/`，各组 profile 位于其 `profile/native/`；根目录 `summary.txt` 包含正式性能、Host/加载流数据、逐对专家加载及同工作量耗时分解。`COMPLETED_FASTPATH` 报告快路径实际命中数，缺少标记不当作零命中。原 native、prefetch2、parallel2 默认不启用此优化。
+
+CPU 回归覆盖两种路径的在途依赖、槽位不足、失败传播，以及 100 步变化的专家需求下权重和映射一致性。测试入口先做小张量 NPU 完成分支图回放校验，再运行模型；目标机器性能尚需实测，不能由 CPU 测试推断。
+
 <a id="验证状态"></a>
 
 本地 CPU 测试覆盖加载分片顺序、原缓冲地址复用、prefill/eager 非零槽位、布局不匹配拒绝、替换后旧缓冲释放和原生任务执行。NPU 检查已集成到原测试入口；需要在目标服务器上运行后才能确认新版本的模型输出与性能。既有实验数据仍对应当时版本，不回填为本次改动的效果。

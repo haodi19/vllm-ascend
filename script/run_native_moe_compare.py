@@ -385,6 +385,7 @@ def service_command(
     parallel_demand=False,
     reference_serial=False,
     completion_mode="stream_sync",
+    completed_fastpath=False,
 ):
     match = re.search(r"(?m)^vllm\s+serve\s+", source)
     if match is None:
@@ -398,6 +399,7 @@ def service_command(
     offload.update(
         native_reference_serial=reference_serial and case == "native",
         native_parallel_demand=parallel_demand,
+        native_parallel_completed_fastpath=completed_fastpath,
         native_completion_mode=completion_mode,
         host_update_backend=case,
         host_sync_backend="mte",
@@ -430,6 +432,8 @@ def service_command(
     if parallel_demand:
         if case != "native" or overlap_input or not offload.get("expert_prefetch_enabled"):
             raise ValueError("parallel demand requires native prefetch without input quantization overlap")
+    if completed_fastpath and (not parallel_demand or case != "native" or reference_serial):
+        raise ValueError("completed-prefetch fast path requires non-reference parallel native")
     if completion_mode not in ("stream_sync", "stream_query") or (
         completion_mode != "stream_sync" and (case != "native" or reference_serial)
     ):
@@ -454,6 +458,7 @@ def main():
     parser.add_argument("--prefetch-experts", type=int, choices=(1, 2, 3, 4, 6, 8), default=None)
     parser.add_argument("--overlap-input-quant", action="store_true")
     parser.add_argument("--parallel-demand", action="store_true")
+    parser.add_argument("--parallel-completed-fastpath", action="store_true")
     parser.add_argument("--diagnose-scheduler", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--completion-mode", choices=("stream_sync", "stream_query"), default="stream_sync")
     parser.add_argument(
@@ -509,6 +514,10 @@ def main():
         help="Persistent parent for fresh numbered handshake builds, independent of results",
     )
     args = parser.parse_args()
+    if args.parallel_completed_fastpath and (
+        not args.parallel_demand or args.case != "native" or args.profile_only_from or args.reference_serial_pair
+    ):
+        parser.error("--parallel-completed-fastpath requires a fresh --case native --parallel-demand run")
     if args.completion_mode != "stream_sync" and (
         args.case != "native" or args.reference_serial_pair or args.profile_only_from
     ):
@@ -629,6 +638,7 @@ def main():
                 args.parallel_demand,
                 args.reference_serial_pair,
                 args.completion_mode,
+                args.parallel_completed_fastpath,
             )
             for case in cases
         }
@@ -654,6 +664,7 @@ def main():
                     str(library),
                     "--completion-mode",
                     args.completion_mode,
+                    *(["--completed-fastpath"] if args.parallel_completed_fastpath else []),
                 ],
             )
         elif args.completion_mode != "stream_sync":
@@ -684,6 +695,7 @@ def main():
                 args.parallel_demand,
                 args.reference_serial_pair,
                 args.completion_mode,
+                args.parallel_completed_fastpath,
             )
             for case in cases
         }

@@ -1022,6 +1022,7 @@ class ExpertOffloadConfig:
         "native_reference_serial": False,
         "native_completion_mode": "stream_sync",  # Native graph: stream_sync (original) or strict stream_query.
         "native_parallel_demand": False,  # Native graph: publish demand before prefetch joins; reserve in-flight slots.
+        "native_parallel_completed_fastpath": False,  # Parallel native: skip in-flight slot checks if prefetch is done.
         "host_update_backend": "python",  # python / native / native_full / native_pipeline
         # MTE load submission; ordinary is the validated late-wait experiment baseline.
         # ordinary selects torch_npu.npu.Stream; completion waits remain mandatory.

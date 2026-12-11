@@ -14,7 +14,17 @@ from analyze_callback_gaps import MAX_INTERVALS, events, fields
 SCHEMA = 2
 FILENAME = "pair_process.json"
 MARKER = "\nNATIVE_PAIR_PROCESS\n"
-VARIANTS = ("baseline", "prefetch2", "parallel1", "parallel2", "query1", "query2", "parallel_query1", "parallel_query2")
+VARIANTS = (
+    "baseline",
+    "prefetch2",
+    "parallel1",
+    "parallel2",
+    "parallel2_fast",
+    "query1",
+    "query2",
+    "parallel_query1",
+    "parallel_query2",
+)
 STAGES = (
     "host_callback",
     "expert_load_evidence",
@@ -132,6 +142,7 @@ def analyze(items):
                     old_hits=len(need - useful - dl),
                     supplied=len(useful),
                     inflight_reused=inflight,
+                    completed_fastpath=row.get("parallel_execution", {}).get("meta", {}).get("completed_fastpath"),
                     prefetch_bytes=int(pe["bytes"]),
                     demand_bytes=int(de["bytes"]),
                     span_us=float(max(p["end"], d["end"]) - min(p["start"], d["start"])),
@@ -261,7 +272,7 @@ def render_decomposition(before, after, label):
         "总过程=预取同步+预取其他+按需同步+按需其他+正间隔−重叠。",
         "非同步包含规划、提交、锁/依赖等待和采集开销，不能全部归因于锁；",
         "重叠是Host范围交集，不等于DMA重叠或可直接兑现的性能收益；正间隔包含计算推进等等待。",
-        "| 分项 | 串行 | 并行 | 并行−串行 |",
+        "| 分项 | 对照组 | 比较组 | 比较组−对照组 |",
         "| --- | --- | --- | --- |",
     ]
     for key, title in COMPONENTS:
@@ -283,7 +294,7 @@ def render_host_cost(before, after, label):
         "before/after区间含调度与采集开销；不能直接等同CPU计算或纯锁等待。",
         "prefetch_plan_wait包含映射复制/槽位检查/plan；prefetch_dependency_wait包含commit；均不是纯等待。",
         "schedule_probe仅profile开启，正式计时不执行；其墙钟耗时也可能包含被调度出去的时间。",
-        "| Host | 分项 | 串行 | 并行 | 并行−串行 |",
+        "| Host | 分项 | 对照组 | 比较组 | 比较组−对照组 |",
         "| --- | --- | --- | --- | --- |",
     ]
     for kind, title in (("prefetch", "预取"), ("demand", "按需")):
@@ -467,6 +478,8 @@ def render_suite(root, *, sources=None):
                 f"PAIR_EXCLUDED {name}: {result['excluded']}; inflight_reused_total="
                 f"{sum(p['inflight_reused'] for p in ps)}"
             )
+            fastpath = [p.get("completed_fastpath") for p in ps if p.get("completed_fastpath") in ("0", "1")]
+            lines.append(f"COMPLETED_FASTPATH {name}: markers={len(fastpath)}/{len(ps)}; used={fastpath.count('1')}")
         lines += [
             "同工作量分层比较：同层、相同需求数/旧命中数/预取提供数/两阶段加载数及字节数；",
             "共同分层按两组较小样本数加权。不是逐请求配对，未控制专家ID、完整缓存状态及服务器状态。",
@@ -477,6 +490,8 @@ def render_suite(root, *, sources=None):
             ("baseline", "prefetch2"),
             ("baseline", "parallel1"),
             ("prefetch2", "parallel2"),
+            ("parallel2", "parallel2_fast"),
+            ("prefetch2", "parallel2_fast"),
             ("baseline", "parallel2"),
             ("baseline", "query1"),
             ("parallel1", "parallel_query1"),
@@ -499,7 +514,7 @@ def render_suite(root, *, sources=None):
                 lines.append(f"| {a}→{b} | 0 | 0/0 | — | — | 无共同分层 |")
             routing = [[(p["layer"], p["requested"]) for p in pairs] for pairs in (pa, pb)]
             lines.append(f"SAME_DEMAND_SEQUENCE {a}/{b}: {routing[0] == routing[1]}")
-        for a, b in (("baseline", "parallel1"), ("prefetch2", "parallel2")):
+        for a, b in (("baseline", "parallel1"), ("prefetch2", "parallel2"), ("parallel2", "parallel2_fast")):
             if a in data and b in data:
                 try:
                     lines.extend(render_decomposition(data[a]["pairs"], data[b]["pairs"], f"{a}→{b}"))
@@ -507,7 +522,8 @@ def render_suite(root, *, sources=None):
                 except (ValueError, KeyError) as exc:
                     lines.append(f"HOST_DECOMPOSITION_UNAVAILABLE {a}/{b}: {exc}")
                 try:
-                    lines.extend(render_activity(data[a]["pairs"], data[b]["pairs"], f"{a}→{b}"))
+                    if b != "parallel2_fast":
+                        lines.extend(render_activity(data[a]["pairs"], data[b]["pairs"], f"{a}→{b}"))
                 except (ValueError, KeyError) as exc:
                     lines.append(f"SUBMISSION_ACTIVITY_UNAVAILABLE {a}/{b}: {exc}")
     return "\n".join(lines) + "\n"

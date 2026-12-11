@@ -26,6 +26,28 @@ spec.loader.exec_module(runtime)
 
 
 class ParallelIntegration(unittest.TestCase):
+    def test_completed_fastpath_is_opt_in_and_rejects_serial(self):
+        from run_native_moe_compare import service_command
+
+        source = (ROOT / "script/test_graph2.sh").read_text(encoding="utf-8")
+        configs = []
+        for enabled in (False, True):
+            cmd = service_command(
+                source, "native", Path("test.so"), 8156, parallel_demand=True, completed_fastpath=enabled
+            )
+            cfg = json.loads(cmd[cmd.index("--additional-config") + 1])["expert_offload_config"]
+            runtime.validate_native_update_config(cfg)
+            self.assertEqual(cfg.pop("native_parallel_completed_fastpath"), enabled)
+            configs.append(cfg)
+        self.assertEqual(*configs)
+        for change in (dict(native_parallel_demand=False), dict(native_parallel_completed_fastpath=1)):
+            with self.assertRaises(ValueError):
+                runtime.validate_native_update_config(
+                    dict(configs[0], native_parallel_completed_fastpath=True) | change
+                )
+        with self.assertRaises(ValueError):
+            service_command(source, "native", Path("test.so"), 8156, completed_fastpath=True)
+
     def test_parallel_affinity_is_opt_in_and_reaches_second_worker(self):
         tree = ast.parse((ROOT / "vllm_ascend/expert_offload/host_sync.py").read_text(encoding="utf-8"))
         cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "MteHostDispatcher")
@@ -220,9 +242,10 @@ class ParallelIntegration(unittest.TestCase):
 
     def test_suite_only_parallel_variant_adds_switch(self):
         args = SimpleNamespace(npu=6, port=8156, timing_port=18156, host_cpus="none", test_script=Path("test.sh"))
-        for variant in ("baseline", "prefetch2", "parallel1", "parallel2"):
+        for variant in ("baseline", "prefetch2", "parallel1", "parallel2", "parallel2_fast"):
             cmd = command(args, 5, variant, Path("out"))
             self.assertEqual("--parallel-demand" in cmd, variant.startswith("parallel"))
+            self.assertEqual("--parallel-completed-fastpath" in cmd, variant == "parallel2_fast")
             self.assertNotIn("--overlap-input-quant", cmd)
 
 

@@ -243,6 +243,8 @@ struct NativeParallelState {
   uint64_t produced = 0, consumed = 0;
   bool ready = false, done = false, failed = false;
   bool hold_for_cpu_test = false, demand_copied = false;
+  bool completed_fastpath = false;
+  uint64_t completed_fastpath_calls = 0;
   std::vector<Id> mapping, reserved;
   template <typename Predicate>
   void wait(std::unique_lock<std::mutex>& lock, Predicate predicate) {
@@ -413,6 +415,7 @@ class NativeUpdate {
     try {
       Plan work;
       bool planned_inflight = false, slot_fallback = false, copied_inflight = false;
+      bool completed_fastpath_used = false;
       size_t reused_inflight = 0;
       {
         std::unique_lock<std::mutex> lock(state.mutex);
@@ -435,28 +438,38 @@ class NativeUpdate {
           NativeRange dependency(ranges, "prefetch_plan_wait", context);
           state.wait(lock, [&] { return state.ready && state.produced == state.consumed + 1; });
           for (Id e = 0; e < mapping.shape[0]; ++e) mapping.write(e, state.mapping[e]);
-          // In-flight destinations cannot be evicted. If they occupy too much
-          // of the cache, safely wait and then reclaim unused prefetched slots.
-          std::unordered_set<Id> needed, protected_ids;
-          for (Id r = 0; r < ids.shape[0]; ++r) for (Id c = 0; c < ids.shape[1]; ++c) {
-            auto e = ids.id(r, c);
-            if (e >= 0 && e < mapping.shape[0]) needed.insert(e);
+          // Checked under state.mutex after the current generation's ready
+          // predicate. With no in-flight writes, normal plan() already checks
+          // capacity and chooses victims; no additional protected-slot scan
+          // is needed. Keep mapping refresh, transfer completion and commit.
+          if (state.completed_fastpath && state.done) {
+            work = plan();
+            completed_fastpath_used = true;
+            ++state.completed_fastpath_calls;
+          } else {
+            // In-flight destinations cannot be evicted. If they occupy too much
+            // of the cache, safely wait and then reclaim unused prefetched slots.
+            std::unordered_set<Id> needed, protected_ids;
+            for (Id r = 0; r < ids.shape[0]; ++r) for (Id c = 0; c < ids.shape[1]; ++c) {
+              auto e = ids.id(r, c);
+              if (e >= 0 && e < mapping.shape[0]) needed.insert(e);
+            }
+            protected_ids = needed;
+            if (!state.done) protected_ids.insert(state.reserved.begin(), state.reserved.end());
+            size_t missing = 0, available = 0;
+            for (auto e : needed) if (mapping.mapping(e) < 0) ++missing;
+            for (Id e = 0; e < mapping.shape[0]; ++e)
+              if (mapping.mapping(e) >= 0 && !protected_ids.count(e)) ++available;
+            if (missing > available) {
+              slot_fallback = true;
+              NativeRange fallback(ranges, "prefetch_slot_wait", context);
+              state.wait(lock, [&] { return state.done; });
+            }
+            planned_inflight = !state.done;
+            if (planned_inflight)
+              for (auto e : state.reserved) reused_inflight += needed.count(e);
+            work = plan(state.done ? std::vector<Id>{} : state.reserved);
           }
-          protected_ids = needed;
-          if (!state.done) protected_ids.insert(state.reserved.begin(), state.reserved.end());
-          size_t missing = 0, available = 0;
-          for (auto e : needed) if (mapping.mapping(e) < 0) ++missing;
-          for (Id e = 0; e < mapping.shape[0]; ++e)
-            if (mapping.mapping(e) >= 0 && !protected_ids.count(e)) ++available;
-          if (missing > available) {
-            slot_fallback = true;
-            NativeRange fallback(ranges, "prefetch_slot_wait", context);
-            state.wait(lock, [&] { return state.done; });
-          }
-          planned_inflight = !state.done;
-          if (planned_inflight)
-            for (auto e : state.reserved) reused_inflight += needed.count(e);
-          work = plan(state.done ? std::vector<Id>{} : state.reserved);
         }
       }
       // Separate streams and transfer descriptors; no cache-policy mutex is
@@ -483,6 +496,7 @@ class NativeUpdate {
             "|copied_inflight=" + std::to_string(copied_inflight) +
             "|slot_fallback=" + std::to_string(slot_fallback) +
             "|reused_inflight=" + std::to_string(reused_inflight) +
+            "|completed_fastpath=" + std::to_string(completed_fastpath_used) +
             "|demand_loads=" + std::to_string(work.loads.size()));
       }
       return work;
@@ -590,12 +604,14 @@ inline void bind_native_update(py::module_& m) {
         return copy;
       });
   py::class_<NativeParallelState, std::shared_ptr<NativeParallelState>>(m, "NativeParallelState")
+      .def_readonly("completed_fastpath", &NativeParallelState::completed_fastpath)
       .def("status", [](NativeParallelState& s) {
         std::lock_guard<std::mutex> lock(s.mutex);
         py::dict d;
         d["produced"] = s.produced; d["consumed"] = s.consumed;
         d["ready"] = s.ready; d["done"] = s.done;
         d["demand_copied"] = s.demand_copied; d["failed"] = s.failed;
+        d["completed_fastpath_calls"] = s.completed_fastpath_calls;
         return d;
       })
       .def("release_cpu_test", [](NativeParallelState& s) {
@@ -603,7 +619,7 @@ inline void bind_native_update(py::module_& m) {
         s.hold_for_cpu_test = false;
         s.changed.notify_all();
       });
-  m.def("link_native_parallel_tasks", [](py::capsule pf, py::capsule demand, bool hold_cpu_test) {
+  m.def("link_native_parallel_tasks", [](py::capsule pf, py::capsule demand, bool hold_cpu_test, bool completed_fastpath) {
     auto get = [](py::capsule c) {
       if (!c.name() || std::string(c.name()) != MoeNativeTask::capsule_name)
         throw std::invalid_argument("invalid native capsule");
@@ -623,9 +639,10 @@ inline void bind_native_update(py::module_& m) {
       throw std::invalid_argument("invalid parallel prefetch/demand pair");
     auto state = std::make_shared<NativeParallelState>();
     state->hold_for_cpu_test = hold_cpu_test;
+    state->completed_fastpath = completed_fastpath;
     p->parallel = d->parallel = state;
     return state;
-  }, py::arg("prefetch"), py::arg("demand"), py::arg("hold_cpu_test") = false);
+  }, py::arg("prefetch"), py::arg("demand"), py::arg("hold_cpu_test") = false, py::arg("completed_fastpath") = false);
   m.def("native_update_task", [](std::shared_ptr<Policy> policy, std::shared_ptr<NativeTransfers> table,
                                  Id layer, py::array ids, py::object scores, py::array mapping,
                                  bool prefetch, Id cap, py::object owners) {

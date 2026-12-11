@@ -749,7 +749,10 @@ class MteHostDispatcher:
         if native is not None:
             task = native.task(args)
             if getattr(native, "parallel_demand", False) and not args[5] and self.parallel_prefetch_task is not None:
-                self.parallel_pairs.append(native.native.link_native_parallel_tasks(self.parallel_prefetch_task, task))
+                extra = (False, True) if getattr(native, "completed_fastpath", False) else ()
+                self.parallel_pairs.append(
+                    native.native.link_native_parallel_tasks(self.parallel_prefetch_task, task, *extra)
+                )
                 self.parallel_prefetch_task = None
             self.native_tasks[slot] = task
             if self.pipeline is not None:
