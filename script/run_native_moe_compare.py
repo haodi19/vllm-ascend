@@ -386,6 +386,7 @@ def service_command(
     reference_serial=False,
     completion_mode="stream_sync",
     completed_fastpath=False,
+    expert_host_allocator="torch",
 ):
     match = re.search(r"(?m)^vllm\s+serve\s+", source)
     if match is None:
@@ -397,6 +398,7 @@ def service_command(
     config = json.loads(words[index])
     offload = config["expert_offload_config"]
     offload.update(
+        expert_host_allocator=expert_host_allocator,
         native_reference_serial=reference_serial and case == "native",
         native_parallel_demand=parallel_demand,
         native_parallel_completed_fastpath=completed_fastpath,
@@ -459,6 +461,7 @@ def main():
     parser.add_argument("--overlap-input-quant", action="store_true")
     parser.add_argument("--parallel-demand", action="store_true")
     parser.add_argument("--parallel-completed-fastpath", action="store_true")
+    parser.add_argument("--expert-host-allocator", choices=("torch", "acl_legacy"), default="torch")
     parser.add_argument("--diagnose-scheduler", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--completion-mode", choices=("stream_sync", "stream_query"), default="stream_sync")
     parser.add_argument(
@@ -596,6 +599,7 @@ def main():
     exit_code, error = 1, "任务未正常结束"
     try:
         report(f"RUNTIME_DEVICE: physical_npu={args.npu}; logical_npu=0")
+        report(f"EXPERT_HOST_ALLOCATOR={args.expert_host_allocator}; same setting required across comparison groups")
         report(
             "HOST_MEMORY_POLICY: after successful Python service exit, run echo 1 > /proc/sys/vm/drop_caches "
             "once; no RAM threshold; outside all measurement windows"
@@ -639,6 +643,7 @@ def main():
                 args.reference_serial_pair,
                 args.completion_mode,
                 args.parallel_completed_fastpath,
+                args.expert_host_allocator,
             )
             for case in cases
         }
@@ -649,6 +654,11 @@ def main():
             wait_port_free(args.timing_port)
         report(f"PASS initial port check: {args.port}")
         library = prepare_native_components(args, env, step, report)
+        if args.expert_host_allocator == "acl_legacy":
+            step(
+                "legacy expert tensor lifetime/scale reuse/H2D parity",
+                [sys.executable, "-B", "script/test_legacy_expert_allocator.py"],
+            )
         if args.parallel_demand:
             step(
                 "native parallel CPU regression",
@@ -696,6 +706,7 @@ def main():
                 args.reference_serial_pair,
                 args.completion_mode,
                 args.parallel_completed_fastpath,
+                args.expert_host_allocator,
             )
             for case in cases
         }
@@ -820,6 +831,7 @@ def main():
                         case=case,
                         physical_npu=args.npu,
                         host_affinity=host_affinity,
+                        expert_host_allocator=args.expert_host_allocator,
                         requests=len(samples),
                         mean_ms=means[case],
                         stream_samples=samples,

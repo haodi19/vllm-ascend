@@ -371,6 +371,32 @@ NPU 与 CPU 编号按服务器实际配置选择。结果保存在 `token128/par
 
 CPU 回归覆盖两种路径的在途依赖、槽位不足、失败传播，以及 100 步变化的专家需求下权重和映射一致性。测试入口先做小张量 NPU 完成分支图回放校验，再运行模型；目标机器性能尚需实测，不能由 CPU 测试推断。
 
+### 可选标准 ACL 专家锁页分配
+
+当默认 Torch 锁页分配出现 `aclrtMallocHostWithCfg 207001` 时，可先执行
+`script/probe_legacy_host_pool.py` 验证标准 `aclrtMallocHost` 的完整专家池分配及异步 H2D。
+它仍申请锁页内存，不会自动退回普通 pageable 内存。不同驱动和内存状态下能否成功需要实测。
+
+在对照入口增加 `--expert-host-allocator acl_legacy`，会将
+`expert_offload_config.expert_host_allocator` 设置为 `acl_legacy`；默认 `torch` 保持原路径。
+只替换专家权重和 scale 的 CPU 分配，不替换 MTE 握手、专家 ID、分数等请求缓冲。
+native 的原生拷贝提交、完成等待和缓存策略保持原逻辑。
+外部分配的 Tensor 可能不被 Torch 的 `is_pinned` 识别，因此按分配器持有的实际地址范围验证
+scale 的锁页来源并复用原布局，不为解决识别问题另建 scale 副本。
+Tensor/storage 引用保持内存所有权，关闭分配器前等待设备完成，仍存活的视图不会悬空。
+
+入口自动先验证小规模 Tensor 生命周期、Torch storage 拷贝、原生 H2D 和 scale 复用，
+通过后才加载模型。两组必须采用相同分配配置并使用新结果目录；分配方式写入结果和 summary。
+Torch eager/prefill 对外部内存的处理与默认分配器可能不同，不能直接与旧分配方式的历史性能混算。
+完整池验证通过不等于模型验证通过，也不保证当时内存状态能长期保持。
+
+```bash
+numactl --membind=1 python -u -B script/run_native_overlap_suite.py \
+  --npu 3 --tokens 128 --variant parallel2 parallel2_fast \
+  --host-cpus 63,62 --expert-host-allocator acl_legacy \
+  --output-root bench_results/native_parallel_legacy_01
+```
+
 <a id="验证状态"></a>
 
 本地 CPU 测试覆盖加载分片顺序、原缓冲地址复用、prefill/eager 非零槽位、布局不匹配拒绝、替换后旧缓冲释放和原生任务执行。NPU 检查已集成到原测试入口；需要在目标服务器上运行后才能确认新版本的模型输出与性能。既有实验数据仍对应当时版本，不回填为本次改动的效果。

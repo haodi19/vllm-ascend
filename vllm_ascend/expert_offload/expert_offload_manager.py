@@ -376,6 +376,7 @@ class ExpertOffloadManager:
             enable_multi_card=enable_shared,
             world_size=self.ep_size if enable_shared else 1,
             rank_id=self.ep_rank if enable_shared else 0,
+            host_allocator=getattr(self.offload_config, "expert_host_allocator", "torch"),
         )
 
     # ------------------------------------------------------------------ #

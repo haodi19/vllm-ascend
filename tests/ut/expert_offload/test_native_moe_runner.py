@@ -21,6 +21,17 @@ spec.loader.exec_module(runner)
 
 
 class NativeRunnerTests(unittest.TestCase):
+    def test_legacy_allocator_changes_only_requested_config(self):
+        source = (ROOT / "script/test_graph2.sh").read_text(encoding="utf-8")
+        original = runner.service_command(source, "native", Path("test.so"), 8156)
+        legacy = runner.service_command(source, "native", Path("test.so"), 8156, expert_host_allocator="acl_legacy")
+        index = original.index("--additional-config") + 1
+        self.assertEqual(original[:index] + original[index + 1 :], legacy[:index] + legacy[index + 1 :])
+        config = json.loads(legacy[index])
+        self.assertEqual(config["expert_offload_config"]["expert_host_allocator"], "acl_legacy")
+        config["expert_offload_config"]["expert_host_allocator"] = "torch"
+        self.assertEqual(config, json.loads(original[index]))
+
     def test_reference_pair_uses_current_sources_and_only_native_reference_task(self):
         source = (ROOT / "script/test_graph2.sh").read_text(encoding="utf-8")
         for case in ("python", "native"):

@@ -56,6 +56,7 @@ def command(args, tokens, variant, output):
     ]
     if overlap:
         cmd.append("--overlap-input-quant")
+    cmd.extend(("--expert-host-allocator", getattr(args, "expert_host_allocator", "torch")))
     if variant.startswith("parallel"):
         cmd.append("--parallel-demand")
     if variant == "parallel2_fast":
@@ -163,6 +164,7 @@ def main():
     parser.add_argument("--port", type=int, default=8156)
     parser.add_argument("--timing-port", type=int, default=18156)
     parser.add_argument("--host-cpus", default="none")
+    parser.add_argument("--expert-host-allocator", choices=("torch", "acl_legacy"), default="torch")
     parser.add_argument("--test-script", type=Path, default=ROOT / "script/test_graph2.sh")
     args = parser.parse_args()
     root = args.output_root.resolve()
@@ -183,6 +185,11 @@ def main():
             flush=True,
         )
         for tokens, variant, output in jobs:
+            saved_timing = output / "native/timing_result.json"
+            if saved_timing.exists():
+                saved = json.loads(saved_timing.read_text(encoding="utf-8"))
+                if saved.get("expert_host_allocator", "torch") != args.expert_host_allocator:
+                    raise ValueError(f"allocator differs from saved group {output}; use a new output root")
             try:
                 code = run_group(
                     args,

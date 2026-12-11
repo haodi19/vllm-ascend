@@ -1078,6 +1078,7 @@ class ExpertOffloadConfig:
         # Expert weight H2D backend. MemFabric selects LOCAL for single-card
         # and SHARED DRAM for multi-card expert offload.
         "h2d_backend": "torch",  # Options: "torch", "memfabric"
+        "expert_host_allocator": "torch",  # torch / acl_legacy (expert weight+scale storage only)
         "memfabric_pool_size_gib": 0,
         "memfabric_log_level": 3,
         # which prefetch METHOD drives the NON-HASH targets.
@@ -1282,6 +1283,10 @@ class ExpertOffloadConfig:
         if self.config["h2d_backend"] not in ("torch", "memfabric"):
             raise ValueError(
                 "h2d_backend must be either 'torch' or 'memfabric'")
+        if self.config["expert_host_allocator"] not in ("torch", "acl_legacy"):
+            raise ValueError("expert_host_allocator must be torch or acl_legacy")
+        if self.config["expert_host_allocator"] == "acl_legacy" and self.config["h2d_backend"] != "torch":
+            raise ValueError("acl_legacy expert allocation requires torch H2D backend")
         pool_size_gib = self.config["memfabric_pool_size_gib"]
         if isinstance(pool_size_gib, bool) or not isinstance(
                 pool_size_gib, int):

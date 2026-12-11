@@ -167,13 +167,14 @@ def pack_scale(torch, source, destination):
     return packed
 
 
-def prepare_scale(torch, source, destination, *, require_reuse=False):
+def prepare_scale(torch, source, destination, *, require_reuse=False, pinned_source_check=None):
     """Reuse pinned physical bytes when safe; otherwise pack once at startup."""
     elements = dense_span(destination.shape, destination.stride())
     if source.device.type != "cpu" or source.numel() != elements:
         raise ValueError("native scale source must be an equal-sized CPU tensor")
     compatible = same_scale_layout(source, destination) or (source.is_contiguous() and destination.is_contiguous())
-    if source.dtype == destination.dtype and source.is_pinned() and compatible:
+    pinned = source.is_pinned() or (pinned_source_check is not None and pinned_source_check(source))
+    if source.dtype == destination.dtype and pinned and compatible:
         # data_ptr includes storage_offset. A source may be a view of a slab.
         nbytes = elements * source.element_size()
         offset = source.storage_offset() * source.element_size()
@@ -474,8 +475,12 @@ class NativeUpdateRuntime:
             row.append(dst.data_ptr())
         sizes.append(size)
         self.owners.append(target)
+        transport = getattr(getattr(self, "manager", None), "h2d_transport", None)
+        pinned_source_check = getattr(transport, "owns_pinned_source", None)
         for eid, src in enumerate(cpu_sources):
-            packed, reused = prepare_scale(self.torch, src, template, require_reuse=require_reuse)
+            packed, reused = prepare_scale(
+                self.torch, src, template, require_reuse=require_reuse, pinned_source_check=pinned_source_check
+            )
             cpu_sources[eid] = packed
             self.owners.append(packed)
             if derived:

@@ -15,6 +15,8 @@ from typing import Any, Protocol
 
 import torch
 
+from .legacy_host_allocator import LegacyHostAllocator
+
 ONE_GIB = 1 << 30
 UINT32_MAX = (1 << 32) - 1
 HOST_ALLOC_FAILURE_MARKER = "[MOE_HOST_ALLOC_FAILURE] "
@@ -193,7 +195,12 @@ class TorchCopyH2DTransport:
 
     supports_remote_sources = False
 
-    def __init__(self):
+    def __init__(self, host_allocator="torch"):
+        if host_allocator not in ("torch", "acl_legacy"):
+            raise ValueError(f"unsupported expert Host allocator: {host_allocator}")
+        self._legacy_allocator = LegacyHostAllocator(torch) if host_allocator == "acl_legacy" else None
+        if self._legacy_allocator is not None:
+            print("[MOE_HOST_ALLOCATOR] acl_legacy: expert weights/scales only; standard ACL pinned memory", flush=True)
         self._allocation_count = 0
         self._allocation_bytes = 0
         self._unknown_size_count = 0
@@ -210,7 +217,10 @@ class TorchCopyH2DTransport:
         except (TypeError, ValueError):
             requested_bytes = None
         try:
-            tensor = torch.empty(shape, dtype=dtype, device="cpu", pin_memory=True)
+            if self._legacy_allocator is not None:
+                tensor = self._legacy_allocator.allocate(shape, dtype)
+            else:
+                tensor = torch.empty(shape, dtype=dtype, device="cpu", pin_memory=True)
         except Exception as exc:
             if isinstance(exc, MemoryError) or any(
                     marker in str(exc) for marker in (
@@ -256,9 +266,14 @@ class TorchCopyH2DTransport:
     def synchronize(stream) -> None:
         stream.synchronize()
 
-    @staticmethod
-    def close() -> None:
-        return
+    def owns_pinned_source(self, tensor):
+        return self._legacy_allocator is not None and self._legacy_allocator.owns(tensor)
+
+    def close(self) -> None:
+        if self._legacy_allocator is not None:
+            # Include parallel demand's stream before releasing retained sources.
+            torch.npu.synchronize()
+            self._legacy_allocator.close()
 
 
 class MemFabricLocalH2DTransport:
@@ -460,9 +475,12 @@ def create_h2d_transport(
     enable_multi_card: bool = False,
     world_size: int = 1,
     rank_id: int = 0,
+    host_allocator: str = "torch",
 ) -> ExpertH2DTransport:
+    if host_allocator != "torch" and backend != "torch":
+        raise ValueError("legacy expert allocation requires torch H2D backend")
     if backend == "torch":
-        return TorchCopyH2DTransport()
+        return TorchCopyH2DTransport(host_allocator=host_allocator)
     if backend == "memfabric":
         if enable_multi_card:
             return MemFabricSharedH2DTransport(

@@ -245,6 +245,8 @@ def render(root, data, cases=CASES):
         samples = row["stream_samples"]
         if row.get("host_affinity"):
             lines.append(f"HOST_AFFINITY {case}: {json.dumps(row['host_affinity'], ensure_ascii=False)}")
+        if row.get("expert_host_allocator"):
+            lines.append(f"EXPERT_HOST_ALLOCATOR {case}: {row['expert_host_allocator']}")
         stats = summarize_streams(samples)
         if stats["one_content_chunk"]:
             lines.append(f"{case}：{stats['one_content_chunk']} 个请求仅一个内容块，TPOT不能反映内部逐token节奏。")
