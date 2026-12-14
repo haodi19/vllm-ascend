@@ -48,7 +48,7 @@ from summarize_native_moe_results import SUMMARY_HEADER, rebuild, write_summary
 ROOT = Path(__file__).resolve().parents[1]
 PORT_RELEASE_TIMEOUT = 10
 PORT_POLL_INTERVAL = 0.2
-PARALLEL_TRIAL_MODES = ("lean", "multi", "both")
+PARALLEL_TRIAL_MODES = ("lean", "multi", "both", "serial_multi")
 # One input token plus up to two MTP candidates in the test_graph2 decode graph.
 PREDICTION_ROWS = 3
 
@@ -381,6 +381,8 @@ def verify_parallel_trial(trial, service_log):
     reuse = trial in ("lean", "both")
     rows = PREDICTION_ROWS if trial in ("multi", "both") else 1
     expected = f"[MOE-NATIVE] PARALLEL_REUSE_PLAN={reuse} PREDICTION_ROWS={rows}"
+    if trial == "serial_multi":
+        expected = f"[MOE-NATIVE] SERIAL_PREDICTION_ROWS={PREDICTION_ROWS}"
     if not any(line.rstrip().endswith(expected) for line in service_log.splitlines()):
         raise RuntimeError(f"parallel trial not confirmed in service log: {expected}")
 
@@ -448,7 +450,18 @@ def service_command(
             raise ValueError("parallel demand requires native prefetch without input quantization overlap")
     if completed_fastpath and (not parallel_demand or case != "native" or reference_serial):
         raise ValueError("completed-prefetch fast path requires non-reference parallel native")
-    if parallel_trial is not None:
+    if parallel_trial == "serial_multi":
+        if (
+            case != "native"
+            or parallel_demand
+            or overlap_input
+            or reference_serial
+            or completion_mode != "stream_sync"
+            or not offload.get("expert_prefetch_enabled")
+        ):
+            raise ValueError("multi-row serial control requires regular native serial prefetch")
+        offload["expert_prefetch_tokens"] = PREDICTION_ROWS
+    elif parallel_trial is not None:
         if parallel_trial not in PARALLEL_TRIAL_MODES or not completed_fastpath:
             raise ValueError("parallel trial requires the completed-prefetch fast path")
         if parallel_trial in ("lean", "both"):
@@ -541,7 +554,10 @@ def main():
         not args.parallel_demand or args.case != "native" or args.profile_only_from or args.reference_serial_pair
     ):
         parser.error("--parallel-completed-fastpath requires a fresh --case native --parallel-demand run")
-    if args.parallel_trial and not args.parallel_completed_fastpath:
+    if args.parallel_trial == "serial_multi":
+        if args.case != "native" or args.parallel_demand or args.profile_only_from or args.reference_serial_pair:
+            parser.error("serial_multi requires a fresh --case native serial run")
+    elif args.parallel_trial and not args.parallel_completed_fastpath:
         parser.error("--parallel-trial requires --parallel-completed-fastpath")
     if args.completion_mode != "stream_sync" and (
         args.case != "native" or args.reference_serial_pair or args.profile_only_from

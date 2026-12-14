@@ -134,6 +134,18 @@ class TestParallelGain(unittest.TestCase):
         )
         self.assertEqual(gain.contrasts({"baseline", "prefetch3"}), [[], [("baseline", "prefetch3")]])
 
+    def test_serial_multi_is_compared_at_fixed_cap_and_prediction_rows(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            save_case(root / "token128/prefetch2", pair())
+            save_case(root / "token128/prefetch2_multi", pair(prefetch_rows=3))
+            save_case(root / "token128/parallel2_multi", pair(8, prefetch_rows=3, completed_fastpath="0"))
+            report = gain.render_suite(root)
+            self.assertNotIn("UNAVAILABLE", report)
+            self.assertNotIn("ROWS_CHECK", report)
+            self.assertEqual(report.count("prefetch2_multi→parallel2_multi"), 2)
+            self.assertEqual(report.count("prefetch2→prefetch2_multi"), 1)
+
     def test_replacement_timing_and_read_only(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

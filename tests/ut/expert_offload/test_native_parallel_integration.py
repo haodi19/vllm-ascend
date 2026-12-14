@@ -340,6 +340,33 @@ class ParallelIntegration(unittest.TestCase):
             if variant.startswith("parallel3"):
                 self.assertEqual(cmd[cmd.index("--prefetch-experts") + 1], "3")
 
+    def test_serial_multi_control_only_changes_prediction_rows(self):
+        from run_native_moe_compare import service_command, verify_parallel_trial
+
+        source = (ROOT / "script/test_graph2.sh").read_text(encoding="utf-8")
+        args = SimpleNamespace(npu=3, port=8156, timing_port=18156, host_cpus="63,62", test_script=Path("test.sh"))
+        for cap in (1, 2, 3):
+            cmd = command(args, 128, f"prefetch{cap}_multi", Path("out"))
+            self.assertNotIn("--parallel-demand", cmd)
+            self.assertNotIn("--parallel-completed-fastpath", cmd)
+            trial = cmd[cmd.index("--parallel-trial") + 1]
+            self.assertEqual(trial, "serial_multi")
+            self.assertEqual(cmd[cmd.index("--prefetch-experts") + 1], str(cap))
+            configs = []
+            for mode in (None, trial):
+                service = service_command(
+                    source, "native", Path("test.so"), args.port, prefetch_experts=cap, parallel_trial=mode
+                )
+                cfg = json.loads(service[service.index("--additional-config") + 1])["expert_offload_config"]
+                runtime.validate_native_update_config(cfg)
+                configs.append(cfg)
+            self.assertEqual(configs[1], dict(configs[0], expert_prefetch_tokens=3))
+        verify_parallel_trial(trial, "[MOE-NATIVE] SERIAL_PREDICTION_ROWS=3")
+        with self.assertRaises(RuntimeError):
+            verify_parallel_trial(trial, "[MOE-NATIVE] PARALLEL_REUSE_PLAN=False PREDICTION_ROWS=3")
+        with self.assertRaises(ValueError):
+            service_command(source, "native", Path("test.so"), args.port, parallel_demand=True, parallel_trial=trial)
+
     def test_parallel_trials_independently_control_plan_reuse_and_prediction_rows(self):
         from run_native_moe_compare import service_command, verify_parallel_trial
 

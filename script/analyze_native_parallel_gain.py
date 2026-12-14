@@ -13,7 +13,7 @@ from analyze_callback_gaps import events
 from analyze_native_pair_process import DECOMPOSITION_TOLERANCE_US, FILENAME, SCHEMA, analyze, work_key
 
 CAPS = (1, 2, 3)
-MODES = ("serial", "fast", "lean", "multi", "both")
+MODES = ("serial", "serial_multi", "fast", "lean", "multi", "both")
 MULTI_ROWS = 3
 MIB = 1024**2
 MARKER = "NATIVE_PARALLEL_GAIN"
@@ -23,6 +23,8 @@ PARTS = ("relative", "origin", "before_submit", "submit", "before_sync", "sync",
 def case_name(cap, mode):
     if mode == "serial":
         return "baseline" if cap == 1 else f"prefetch{cap}"
+    if mode == "serial_multi":
+        return f"prefetch{cap}_multi"
     return f"parallel{cap}_{mode}"
 
 
@@ -63,7 +65,7 @@ def load_case(folder, timing_folder, tokens, mode, *, cache_only):
         result = read(saved)
         if result.get("output_match") is False or result.get("requests") not in (None, len(result["stream_samples"])):
             raise ValueError("正式计时不完整或输出不一致")
-        if mode in ("lean", "multi", "both") and result.get("parallel_trial") != mode:
+        if mode in ("lean", "multi", "both", "serial_multi") and result.get("parallel_trial") != mode:
             raise ValueError("正式计时未确认本组优化配置")
         timed = result["stream_samples"]
         if not timed or any((s["digest"], s["usage"]) != output for s in timed):
@@ -81,7 +83,8 @@ def load_case(folder, timing_folder, tokens, mode, *, cache_only):
         raise ValueError(f"Host 记录不完整 {count}/{counters['count']} {excluded}")
     if len({p["pid"] for p in pairs}) != 1:
         raise ValueError("多进程 profile 无法按单卡访问顺序比较")
-    if any((p.get("completed_fastpath") in ("0", "1")) != (mode != "serial") for p in pairs):
+    parallel = mode not in ("serial", "serial_multi")
+    if any((p.get("completed_fastpath") in ("0", "1")) != parallel for p in pairs):
         raise ValueError("并行执行标记与组名不符或不完整")
     return dict(pairs=pairs, output=output, timing=timing, excluded=excluded)
 
@@ -226,11 +229,12 @@ def group_row(name, case):
 def contrasts(available):
     work, routes = [], []
     for cap in CAPS:
-        serial, fast, lean, multi, both = (case_name(cap, m) for m in MODES)
-        work.extend([(serial, fast), (fast, lean), (multi, both)])
+        serial, serial_multi, fast, lean, multi, both = (case_name(cap, m) for m in MODES)
+        work.extend([(serial, fast), (serial_multi, multi), (fast, lean), (multi, both)])
         if fast not in available:
             work.append((serial, lean))
         routes.extend([(serial, fast), (fast, multi), (lean, both), (fast, both), (serial, both)])
+        routes.extend([(serial, serial_multi), (serial_multi, multi)])
     for mode in MODES:
         names = [name for cap in CAPS if (name := case_name(cap, mode)) in available]
         routes.extend(zip(names, names[1:]))
@@ -280,7 +284,7 @@ def render_suite(root, *, tokens=128, baseline_source=None, cache_only=True):
                 pairs = case["pairs"]
                 if any(len(p["prefetch_loaded"]) > cap for p in pairs):
                     raise ValueError("实测预取加载超过组名上限")
-                limit = MULTI_ROWS if mode in ("multi", "both") else 1
+                limit = MULTI_ROWS if mode in ("multi", "both", "serial_multi") else 1
                 if any(
                     not p.get("demand_rows") or p.get("prefetch_rows") != min(limit, p["demand_rows"]) for p in pairs
                 ):

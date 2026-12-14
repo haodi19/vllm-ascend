@@ -68,7 +68,7 @@ def command(args, tokens, variant, output):
     cmd.extend(("--expert-host-allocator", getattr(args, "expert_host_allocator", "torch")))
     if variant.startswith("parallel"):
         cmd.append("--parallel-demand")
-    if variant in ("parallel1_fast", "parallel2_fast", "parallel3_fast") or variant in PARALLEL_TRIALS:
+    if variant.startswith("parallel") and (variant.endswith("_fast") or variant in PARALLEL_TRIALS):
         cmd.append("--parallel-completed-fastpath")
     if variant in PARALLEL_TRIALS:
         cmd.extend(("--parallel-trial", PARALLEL_TRIALS[variant][1]))
@@ -174,7 +174,7 @@ def summarize(root):
     sections.append(render_suite(root))
     for tokens in (5, 128):
         if any((root / f"token{tokens}" / name).is_dir() for name in PARALLEL_TRIALS):
-            sections.append("\n_lean 复用预取映射和规划，_multi 最多用三行预测，_both 同时开启。专家数上限不变。\n")
+            sections.append("\n_lean 复用规划，_multi 最多用三行预测，_both 同时开启。prefetch 开头为串行。\n")
             sections.append(render_gain(root, tokens=tokens) + "\n")
     (root / "summary.txt").write_text("\n".join(sections), encoding="utf-8")
     return comparable

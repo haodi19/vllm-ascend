@@ -286,6 +286,8 @@ class NativeUpdateRuntime:
                     f"[MOE-NATIVE] PARALLEL_REUSE_PLAN={self.reuse_plan} PREDICTION_ROWS={manager.prefetch_tokens}",
                     flush=True,
                 )
+        elif getattr(manager, "prefetch_tokens", 1) > 1:
+            print(f"[MOE-NATIVE] SERIAL_PREDICTION_ROWS={manager.prefetch_tokens}", flush=True)
         if self.full_submit:
             for layer_idx in range(len(self.tables)):
                 self.prefill_tables.append(self._prepare_prefill_layer(layer_idx))

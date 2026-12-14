@@ -14,7 +14,10 @@ from analyze_callback_gaps import MAX_INTERVALS, events, fields
 SCHEMA = 4
 FILENAME = "pair_process.json"
 MARKER = "\nNATIVE_PAIR_PROCESS\n"
-PARALLEL_TRIALS = {f"parallel{cap}_{mode}": (cap, mode) for cap in (1, 2, 3) for mode in ("lean", "multi", "both")}
+PARALLEL_TRIALS = {
+    **{f"parallel{cap}_{mode}": (cap, mode) for cap in (1, 2, 3) for mode in ("lean", "multi", "both")},
+    **{f"prefetch{cap}_multi": (cap, "serial_multi") for cap in (1, 2, 3)},
+}
 VARIANTS = (
     "baseline",
     "prefetch2",
@@ -46,6 +49,8 @@ TRIAL_COMPARISONS = tuple(
         (f"parallel{cap}_lean", f"parallel{cap}_both"),
         (f"parallel{cap}_multi", f"parallel{cap}_both"),
         ("baseline" if cap == 1 else f"prefetch{cap}", f"parallel{cap}_both"),
+        ("baseline" if cap == 1 else f"prefetch{cap}", f"prefetch{cap}_multi"),
+        (f"prefetch{cap}_multi", f"parallel{cap}_multi"),
     )
 )
 STAGES = (
