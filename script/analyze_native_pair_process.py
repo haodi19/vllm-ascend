@@ -11,7 +11,7 @@ from pathlib import Path
 
 from analyze_callback_gaps import MAX_INTERVALS, events, fields
 
-SCHEMA = 2
+SCHEMA = 3
 FILENAME = "pair_process.json"
 MARKER = "\nNATIVE_PAIR_PROCESS\n"
 VARIANTS = (
@@ -75,6 +75,47 @@ COMPONENTS = (
 DECOMPOSITION_TOLERANCE_US = 1e-6
 
 
+def callback_identity(pid, tid, meta):
+    return str(pid), int(meta["call"]), int(meta["layer"]), meta["kind"], str(tid), meta.get("parallel") == "1"
+
+
+def verified_trailing_prefetch(hosts, executions):
+    """Recognize only a lone final prefetch after a complete parallel prefix.
+
+    The two workers can enter in either order. A subsequent layer cannot
+    start until both tasks of the previous layer have joined.
+    """
+    ordered = sorted(hosts, key=lambda row: row[1])
+    if not ordered or len({row[0] for row in ordered}) != 1:
+        return None
+    if any(row[1] != i for i, row in enumerate(ordered, 1)):
+        return None
+    tail = ordered[-1]
+    if tail[3] != "prefetch" or not tail[5] or not executions:
+        return None
+    demands = [r for r in ordered if r[3] == "reactive" and r[5]]
+    if collections.Counter(demands) != collections.Counter(executions):
+        return None
+    index = 0
+    next_layer = 0
+    while index < len(ordered) - 1:
+        current = ordered[index]
+        if current[2] == 0:
+            if current[3] != "reactive" or current[5]:
+                return None
+            next_layer = 1
+            index += 1
+            continue
+        other = ordered[index + 1]
+        if current[2] != next_layer or other[2] != next_layer or not (current[5] and other[5]):
+            return None
+        if {current[3], other[3]} != {"prefetch", "reactive"}:
+            return None
+        next_layer += 1
+        index += 2
+    return tail if index == len(ordered) - 1 and tail[2] == next_layer else None
+
+
 def analyze(items):
     records = {}
     for event in items:
@@ -95,12 +136,24 @@ def analyze(items):
         record[stage] = dict(start=start, end=start + duration, meta=meta, tid=str(event.get("tid")))
         if len(records) > MAX_INTERVALS:
             raise ValueError("too many Host calls")
+
+    def identities(stage):
+        return [
+            callback_identity(key[0], row[stage]["tid"], row[stage]["meta"])
+            for key, row in records.items()
+            if stage in row
+        ]
+
+    tail = verified_trailing_prefetch(identities("host_callback"), identities("parallel_execution"))
     groups = collections.defaultdict(list)
+    pairs, excluded = [], collections.Counter()
     for key, row in records.items():
+        if tail and key == tail[:2]:
+            excluded["trailing_prefetch"] += 1
+            continue
         if "host_callback" in row:
             meta = row["host_callback"]["meta"]
             groups[key[0], int(meta["layer"])].append((key, row))
-    pairs, excluded = [], collections.Counter()
     for (pid, layer), visits in groups.items():
         by_kind = {
             kind: sorted(

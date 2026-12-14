@@ -236,6 +236,38 @@ class ParallelIntegration(unittest.TestCase):
             trace = Path(directory) / "trace.json"
             trace.write_text(json.dumps({"traceEvents": events}), encoding="utf-8")
             scan, details = analyze_parallel(trace, {"host_gaps": ["old"]}, Mock())
+            events[-1]["name"] += "|parallel=1|call=3"
+            hosts = [e for e in events if e["name"].startswith("moe_offload/host_callback|")]
+            for i, event in enumerate(hosts, 2):
+                event["name"] = event["name"].partition("|call=")[0] + f"|call={i}|parallel=1"
+            events.extend(
+                [
+                    dict(hosts[1], name="moe_offload/host_callback|kind=reactive|layer=0|call=1", ts=-10, dur=5),
+                    dict(
+                        hosts[0],
+                        name="moe_offload/host_callback|kind=prefetch|layer=2|call=4|parallel=1",
+                        ts=130,
+                        dur=20,
+                    ),
+                ]
+            )
+            for event in events:
+                if "ts" in event:
+                    event["ts"] += 10
+            trace.write_text(json.dumps({"traceEvents": events}), encoding="utf-8")
+            recovered, _ = analyze_parallel(trace, {}, Mock())
+            result = recovered["parallel_demand"]
+            self.assertEqual(result["execution"]["excluded_tail_call"], 4)
+            self.assertEqual(result["pairs"]["prefetch->reactive"]["unmatched"], 1)
+            self.assertEqual(result["pairs"]["prefetch->reactive"]["overlapping_pairs"], 1)
+            self.assertEqual(result["pairs"]["reactive->prefetch"]["signed_gap"]["count"], 2)
+            events[-1]["name"] = events[-1]["name"].replace("call=4", "call=6")
+            trace.write_text(json.dumps(events), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "no verified trailing"):
+                analyze_parallel(trace, {}, Mock())
+            trace.write_text(json.dumps([e for e in events if "parallel_execution" not in e["name"]]), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "parallel demand identities"):
+                analyze_parallel(trace, {}, Mock())
         rows = [json.loads(line.split(" ", 1)[1]) for line in details.splitlines()]
         self.assertEqual([row["kept"]["mean"] for row in rows], [40, 30, 20])
         self.assertEqual(scan["host_gaps"], [])

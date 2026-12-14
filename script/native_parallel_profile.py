@@ -6,12 +6,13 @@ import json
 from decimal import Decimal
 
 from analyze_callback_gaps import MAX_INTERVALS, events, fields
+from analyze_native_pair_process import callback_identity, verified_trailing_prefetch
 from inspect_moe_profile import _stats
 from offload_bubble_stats import activity_window_gaps
 from verify_memcpy_gaps import read_offload_header, select_loading_track
 
 
-def host_pairs(callbacks):
+def host_pairs(callbacks, *, trailing=None):
     grouped = collections.defaultdict(list)
     for row in callbacks:
         grouped[row["kind"], row["layer"]].append(row)
@@ -24,6 +25,9 @@ def host_pairs(callbacks):
         for (kind, layer), left in grouped.items():
             if kind != left_kind:
                 continue
+            if trailing and left_kind == "prefetch" and layer == trailing[2]:
+                left = [row for row in left if row.get("call") != trailing[1]]
+                unmatched += 1
             right = grouped.get((right_kind, layer + shift), [])
             if len(left) != len(right):
                 unmatched += len(left)
@@ -52,6 +56,7 @@ def analyze_parallel(trace, scan, report):
     tasks = {role: [] for role in keys}
     host, stages = [], collections.defaultdict(list)
     execution = collections.Counter()
+    host_ids, execution_ids = [], []
     # Work relative to one origin, preserving sub-microsecond JSON precision.
     origin = None
     retained = 0
@@ -82,15 +87,30 @@ def analyze_parallel(trace, scan, report):
             stage = name.split("|", 1)[0].split("/", 1)[1]
             stages[kind, stage].append(float(duration))
             if stage == "parallel_execution":
+                if metadata.get("parallel") == "1":
+                    execution_ids.append(callback_identity(*track, metadata))
                 execution["pairs"] += 1
                 for key in ("planned_inflight", "copied_inflight", "slot_fallback", "reused_inflight", "demand_loads"):
                     execution[key] += int(metadata[key])
             if stage == "host_callback":
-                host.append(dict(kind=kind, layer=int(metadata["layer"]), start=start, end=end))
-    pairs = host_pairs(host)
+                identity = callback_identity(*track, metadata)
+                host_ids.append(identity)
+                host.append(dict(kind=kind, layer=identity[2], call=identity[1], start=start, end=end))
     expected_pairs = sum(row["kind"] == "prefetch" for row in host)
-    if not expected_pairs or execution["pairs"] != expected_pairs:
-        raise ValueError("parallel execution evidence count differs from prefetch callbacks")
+    demands = [row for row in host_ids if row[3] == "reactive" and row[5]]
+    if any(row[5] for row in host_ids) or execution_ids:
+        if collections.Counter(demands) != collections.Counter(execution_ids) or len(demands) != execution["pairs"]:
+            raise ValueError("parallel execution markers differ from parallel demand identities")
+    trailing = verified_trailing_prefetch(host_ids, execution_ids)
+    if not execution["pairs"] or execution["pairs"] + int(trailing is not None) != expected_pairs:
+        raise ValueError(
+            f"parallel execution evidence count differs from prefetch callbacks: "
+            f"execution={execution['pairs']} prefetch={expected_pairs} no verified trailing call"
+        )
+    if trailing:
+        execution["excluded_tail_call"] = trailing[1]
+        execution["excluded_tail_layer"] = trailing[2]
+    pairs = host_pairs(host, trailing=trailing)
     timings = {f"{kind}/{stage}": _stats(values) for (kind, stage), values in stages.items()}
     # Old sequential gap/restat logic excludes negative gaps and is not a valid
     # measure of a concurrent pair. Keep signed gaps AND actual overlap instead.
@@ -120,6 +140,8 @@ def render_parallel(data):
             f"{row['overlapping_pairs']} | {row['overlap']['mean_us']} | {row['unmatched']} |"
         )
     lines.append("PARALLEL_EXECUTION " + json.dumps(data.get("execution", {})))
+    if "excluded_tail_call" in data.get("execution", {}):
+        lines.append("末次预取未采到同层按需，仅从同层配对中排除。单项耗时和全窗口空泡保留。")
     lines.append(
         "planned_inflight=预取尚在途时完成按需规划；copied_inflight=预取尚在途时按需独立搬运已完成；"
         "slot_fallback=槽位不足退回等待；reused_inflight=复用在途预取的专家总数。"
