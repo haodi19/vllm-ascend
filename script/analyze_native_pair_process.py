@@ -11,9 +11,10 @@ from pathlib import Path
 
 from analyze_callback_gaps import MAX_INTERVALS, events, fields
 
-SCHEMA = 3
+SCHEMA = 4
 FILENAME = "pair_process.json"
 MARKER = "\nNATIVE_PAIR_PROCESS\n"
+PARALLEL_TRIALS = {f"parallel{cap}_{mode}": (cap, mode) for cap in (1, 2, 3) for mode in ("lean", "multi", "both")}
 VARIANTS = (
     "baseline",
     "prefetch2",
@@ -28,11 +29,24 @@ VARIANTS = (
     "query2",
     "parallel_query1",
     "parallel_query2",
+    *PARALLEL_TRIALS,
 )
 SERIAL_PARALLEL_COMPARISONS = (
     ("baseline", "parallel1_fast"),
     ("prefetch2", "parallel2_fast"),
     ("prefetch3", "parallel3_fast"),
+)
+TRIAL_COMPARISONS = tuple(
+    (base, trial)
+    for cap in (1, 2, 3)
+    for base, trial in (
+        (f"parallel{cap}_fast", f"parallel{cap}_lean"),
+        (f"parallel{cap}_fast", f"parallel{cap}_multi"),
+        (f"parallel{cap}_fast", f"parallel{cap}_both"),
+        (f"parallel{cap}_lean", f"parallel{cap}_both"),
+        (f"parallel{cap}_multi", f"parallel{cap}_both"),
+        ("baseline" if cap == 1 else f"prefetch{cap}", f"parallel{cap}_both"),
+    )
 )
 STAGES = (
     "host_callback",
@@ -201,6 +215,9 @@ def analyze(items):
                     requested=sorted(need),
                     prefetch_loaded=sorted(pl),
                     demand_loaded=sorted(dl),
+                    prefetch_evicted=sorted(ids(pe["evicted"])) if "evicted" in pe else None,
+                    prefetch_rows=int(p["meta"]["rows"]) if "rows" in p["meta"] else None,
+                    demand_rows=int(d["meta"]["rows"]) if "rows" in d["meta"] else None,
                     old_hits=len(need - useful - dl),
                     supplied=len(useful),
                     inflight_reused=inflight,
@@ -573,6 +590,7 @@ def render_suite(root, *, sources=None):
             ("prefetch2", "query2"),
             ("parallel2", "parallel_query2"),
             ("query2", "parallel_query2"),
+            *TRIAL_COMPARISONS,
         ):
             if a not in data or b not in data:
                 continue

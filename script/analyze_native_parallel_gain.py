@@ -1,0 +1,357 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Read existing native profiles and separate earlier demand from changes in expert loading."""
+
+import argparse
+import json
+import math
+from collections import Counter, defaultdict
+from decimal import Decimal
+from pathlib import Path
+from statistics import fmean
+
+from analyze_callback_gaps import events
+from analyze_native_pair_process import DECOMPOSITION_TOLERANCE_US, FILENAME, SCHEMA, analyze, work_key
+
+CAPS = (1, 2, 3)
+MODES = ("serial", "fast", "lean", "multi", "both")
+MULTI_ROWS = 3
+MIB = 1024**2
+MARKER = "NATIVE_PARALLEL_GAIN"
+PARTS = ("relative", "origin", "before_submit", "submit", "before_sync", "sync", "after_sync", "tail")
+
+
+def case_name(cap, mode):
+    if mode == "serial":
+        return "baseline" if cap == 1 else f"prefetch{cap}"
+    return f"parallel{cap}_{mode}"
+
+
+def read(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def read_pairs(folder, *, cache_only):
+    traces = list((folder / "profile").rglob("trace_view.json"))
+    if len(traces) != 1:
+        raise ValueError(f"expected one trace, found {len(traces)}")
+    trace = traces[0]
+    stat = trace.stat()
+    stamp = dict(path=str(trace.resolve()), size=stat.st_size, mtime_ns=stat.st_mtime_ns)
+    cache = folder / "native" / FILENAME
+    if cache.is_file():
+        saved = read(cache)
+        if saved.get("schema") == SCHEMA and saved.get("source") == stamp:
+            return saved
+    if cache_only:
+        raise ValueError("缺少有效的逐对缓存")
+    print(f"READ {trace}", flush=True)
+    return analyze(events(trace, parse_float=Decimal))
+
+
+def load_case(folder, timing_folder, tokens, mode, *, cache_only):
+    native = folder / "native"
+    counters = read(native / "profile_counters.json")
+    if any(counters[k] for k in ("errors", "dropped", "mstx_errors")):
+        raise ValueError("Host 采集报错或丢失")
+    samples = read(native / "profile_samples.json")
+    if len(samples) != 1 or samples[0]["usage"]["completion_tokens"] != tokens:
+        raise ValueError("需要单次、指定输出长度的 profile")
+    output = (samples[0]["digest"], samples[0]["usage"])
+    timing = "—"
+    saved = timing_folder / "native/timing_result.json"
+    if saved.is_file():
+        result = read(saved)
+        if result.get("output_match") is False or result.get("requests") not in (None, len(result["stream_samples"])):
+            raise ValueError("正式计时不完整或输出不一致")
+        if mode in ("lean", "multi", "both") and result.get("parallel_trial") != mode:
+            raise ValueError("正式计时未确认本组优化配置")
+        timed = result["stream_samples"]
+        if not timed or any((s["digest"], s["usage"]) != output for s in timed):
+            raise ValueError("正式请求与采集输出不一致")
+        stats = result["timing"]
+        timing = f"{len(timed)} / {stats['decode_ms']['raw']['mean']:.3f} / {stats['tpot_ms']['raw']['mean']:.3f}"
+    data = read_pairs(folder, cache_only=cache_only)
+    pairs, excluded = data["pairs"], data["excluded"]
+    count = 2 * len(pairs) + sum(excluded.values())
+    if (
+        not pairs
+        or count != counters["count"]
+        or set(excluded) - {"trailing_prefetch", "unpaired_demand", "unpaired_prefetch"}
+    ):
+        raise ValueError(f"Host 记录不完整 {count}/{counters['count']} {excluded}")
+    if len({p["pid"] for p in pairs}) != 1:
+        raise ValueError("多进程 profile 无法按单卡访问顺序比较")
+    if any((p.get("completed_fastpath") in ("0", "1")) != (mode != "serial") for p in pairs):
+        raise ValueError("并行执行标记与组名不符或不完整")
+    return dict(pairs=pairs, output=output, timing=timing, excluded=excluded)
+
+
+def timeline(p):
+    """Anchor to the earlier Host entry, including demand-first and nested cases."""
+    demand = p["demand_cost"]
+    if "error" in demand:
+        raise ValueError(demand["error"])
+    relative = p["prefetch_host_us"] + p["signed_gap_us"]
+    origin = max(0.0, -relative)
+    tail = max(0.0, p["prefetch_host_us"] - relative - p["demand_host_us"])
+    parts = {k: demand[k] for k in ("before_submit", "submit", "before_sync", "after_sync")}
+    parts.update(relative=relative, origin=origin, sync=p["demand_sync_us"], tail=tail)
+    if not math.isclose(sum(parts.values()), p["span_us"], rel_tol=0, abs_tol=DECOMPOSITION_TOLERANCE_US):
+        raise ValueError("Host 总过程与分项之和不符")
+    parts["start"] = origin + relative
+    parts["submission"] = parts["start"] + parts["before_submit"]
+    parts["transfer"] = parts["submit"] + parts["before_sync"] + parts["sync"]
+    parts["span"] = p["span_us"]
+    return parts
+
+
+def work_comparison(before, after):
+    """Use the same weights as matched() for every timestamp and duration."""
+    groups = []
+    for pairs in (before, after):
+        slots = defaultdict(list)
+        for p in pairs:
+            slots[work_key(p)].append(p)
+        groups.append(slots)
+    left, right = groups
+    weights = {k: min(len(left[k]), len(right[k])) for k in left.keys() & right.keys()}
+    n = sum(weights.values())
+    if not n:
+        raise ValueError("无相同工作量分层")
+    means = []
+    for slots in groups:
+        totals = defaultdict(float)
+        for key, weight in weights.items():
+            for p in slots[key]:
+                for metric, value in timeline(p).items():
+                    totals[metric] += value * weight / len(slots[key])
+        means.append({k: total / n for k, total in totals.items()})
+    a, b = means
+    return n, a, b, {k: b[k] - a[k] for k in a}
+
+
+def by_visit(pairs):
+    # Assign layer-local ordinals before testing demand identity. Never re-pair after a mismatch.
+    visits = Counter()
+    index = {}
+    for p in pairs:
+        layer = p["layer"]
+        visits[layer] += 1
+        key = (layer, visits[layer], p.get("demand_rows"), tuple(sorted(p["requested"])))
+        index[key] = p
+    return index
+
+
+def expert_metrics(pairs):
+    demand = sum(len(p["requested"]) for p in pairs)
+    hits = sum(p["old_hits"] + p["supplied"] for p in pairs)
+    reloaded = None
+    if all(p.get("prefetch_evicted") is not None for p in pairs):
+        reloaded = fmean(len(set(p["prefetch_evicted"]).intersection(p["demand_loaded"])) for p in pairs)
+    return dict(
+        hit_pct=100 * hits / demand if demand else None,
+        old=fmean(p["old_hits"] for p in pairs),
+        supplied=fmean(p["supplied"] for p in pairs),
+        loaded=fmean(len(p["prefetch_loaded"]) for p in pairs),
+        unused=fmean(len(p["prefetch_loaded"]) - p["supplied"] for p in pairs),
+        reloaded=reloaded,
+        demand=fmean(len(p["demand_loaded"]) for p in pairs),
+        mib=fmean((p["prefetch_bytes"] + p["demand_bytes"]) / MIB for p in pairs),
+        pf=fmean(p["prefetch_host_us"] for p in pairs),
+        reactive=fmean(p["demand_host_us"] for p in pairs),
+        gap=fmean(
+            max(0, p["signed_gap_us"], -p["signed_gap_us"] - p["prefetch_host_us"] - p["demand_host_us"]) for p in pairs
+        ),
+        overlap=fmean(p["overlap_us"] for p in pairs),
+        span=fmean(p["span_us"] for p in pairs),
+    )
+
+
+def route_comparison(before, after):
+    a, b = by_visit(before), by_visit(after)
+    keys = a.keys() & b.keys()
+    if not keys:
+        raise ValueError("无同层同序同需求样本")
+    old, new = [expert_metrics([index[key] for key in keys]) for index in (a, b)]
+    delta = {k: new[k] - old[k] if None not in (new[k], old[k]) else None for k in old}
+    return len(keys), old, new, delta
+
+
+def early_submission(p):
+    """Host entered load_submit before prefetch synchronization returned, with work on both sides."""
+    if not p["prefetch_loaded"] or not p["demand_loaded"]:
+        return False
+    pf, demand = p["prefetch_cost"], p["demand_cost"]
+    if "error" in pf or "error" in demand:
+        return None
+    return p["signed_gap_us"] + demand["before_submit"] + pf["after_sync"] < -DECOMPOSITION_TOLERANCE_US
+
+
+def transfer_overlap(p):
+    """Overlap of the two Host intervals from submission through sync return."""
+    if not p["prefetch_loaded"] or not p["demand_loaded"]:
+        return 0.0
+    pf, demand = p["prefetch_cost"], p["demand_cost"]
+    if "error" in pf or "error" in demand:
+        return None
+    demand_start = p["prefetch_host_us"] + p["signed_gap_us"]
+    start = max(pf["before_submit"], demand_start + demand["before_submit"])
+    end = min(p["prefetch_host_us"] - pf["after_sync"], demand_start + p["demand_host_us"] - demand["after_sync"])
+    return max(0.0, end - start)
+
+
+def row_counts(pairs, key):
+    counts = Counter(p.get(key) for p in pairs)
+    return ",".join(f"{n if n is not None else '?'}×{counts[n]}" for n in sorted(counts, key=lambda x: x or 0))
+
+
+def group_row(name, case):
+    pairs = case["pairs"]
+    early = [early_submission(p) for p in pairs]
+    ratio = "—" if None in early else f"{100 * early.count(True) / len(pairs):.2f}%"
+    windows = [transfer_overlap(p) for p in pairs]
+    window = "—" if None in windows else f"{fmean(windows):.3f}"
+    overlap = 100 * sum(p["overlap_us"] > 0 for p in pairs) / len(pairs)
+    totals = expert_metrics(pairs)
+    hits = totals["hit_pct"]
+    hit_rate = f"{hits:.2f}%" if hits is not None else "—"
+    rows = f"{row_counts(pairs, 'prefetch_rows')} / {row_counts(pairs, 'demand_rows')}"
+    return (
+        f"| {name} | {case['timing']} | {len(pairs)} | {rows} | {overlap:.2f}% | {ratio} | {window} | "
+        f"{sum(p['inflight_reused'] for p in pairs)} | {hit_rate} | {totals['loaded']:.3f} / {totals['demand']:.3f} | "
+        f"{totals['mib']:.3f} | {totals['pf']:.3f} / {totals['reactive']:.3f} | {totals['span']:.3f} |"
+    )
+
+
+def contrasts(available):
+    work, routes = [], []
+    for cap in CAPS:
+        serial, fast, lean, multi, both = (case_name(cap, m) for m in MODES)
+        work.extend([(serial, fast), (fast, lean), (multi, both)])
+        if fast not in available:
+            work.append((serial, lean))
+        routes.extend([(serial, fast), (fast, multi), (lean, both), (fast, both), (serial, both)])
+    for mode in MODES:
+        names = [name for cap in CAPS if (name := case_name(cap, mode)) in available]
+        routes.extend(zip(names, names[1:]))
+    return [[(a, b) for a, b in comparisons if a in available and b in available] for comparisons in (work, routes)]
+
+
+def comparison_row(label, comparison, before, after):
+    n, a, b, delta = comparison(before, after)
+    coverage = f"{n} ({100 * n / len(before):.1f}%/{100 * n / len(after):.1f}%)"
+    span = f"{a['span']:.3f}→{b['span']:.3f} ({delta['span']:+.3f})"
+    if comparison is work_comparison:
+        keys = (*PARTS, "start", "submission", "transfer")
+    else:
+        keys = (
+            "hit_pct",
+            "old",
+            "supplied",
+            "loaded",
+            "unused",
+            "reloaded",
+            "demand",
+            "mib",
+            "pf",
+            "reactive",
+            "gap",
+            "overlap",
+        )
+    cells = " | ".join(f"{delta[k]:+.3f}" if delta[k] is not None else "—" for k in keys)
+    return f"| {label} | {coverage} | {cells} | {span} |"
+
+
+def render_suite(root, *, tokens=128, baseline_source=None, cache_only=True):
+    """Return a compact report. Embedded callers never scan a trace unless explicitly requested."""
+    directory = Path(root) / f"token{tokens}"
+    cases, notes = {}, []
+    for cap in CAPS:
+        for mode in MODES:
+            name = case_name(cap, mode)
+            original = folder = directory / name
+            if name == "baseline" and baseline_source:
+                folder = Path(baseline_source)
+                notes.append(f"baseline 补采 {folder}，正式计时仍用原目录。")
+            elif not folder.is_dir():
+                continue
+            try:
+                case = load_case(folder, original, tokens, mode, cache_only=cache_only)
+                pairs = case["pairs"]
+                if any(len(p["prefetch_loaded"]) > cap for p in pairs):
+                    raise ValueError("实测预取加载超过组名上限")
+                limit = MULTI_ROWS if mode in ("multi", "both") else 1
+                if any(
+                    not p.get("demand_rows") or p.get("prefetch_rows") != min(limit, p["demand_rows"]) for p in pairs
+                ):
+                    notes.append(f"ROWS_CHECK {name} 预取行数与预期不符或缺失，请核对。")
+                if case["excluded"].get("unpaired_prefetch"):
+                    notes.append(f"PARTIAL {name} 剔除了数量不一致的层 {case['excluded']}")
+                cases[name] = case
+            except (OSError, ValueError, KeyError, ArithmeticError, TypeError) as exc:
+                notes.append(f"UNAVAILABLE {name} {exc}")
+    lines = [MARKER, f"token{tokens} 全部可配对 Host，含零加载。正式计时与 profile 分开统计。", *notes]
+    if not cases:
+        return "\n".join([*lines, "没有可用的逐对结果。"])
+    lines.extend(
+        [
+            "提前提交指双方有加载且按需进入提交时预取同步尚未返回。占比以全部配对为分母，仅反映 Host 时序。",
+            "搬运段重叠取两侧从提交开始到同步返回的交集，按全部配对取均值，未加载计 0。设备 DMA 并发需另看设备流。",
+            "| 组 | 正式n / Decode ms / TPOT ms | 配对n | 预取 / 按需行数×次数 | Host重叠 | 提前提交 | 搬运段重叠μs | "
+            "在途复用次数 | 命中 | 预取 / 按需加载数 | H2D MiB | 预取 / 按需 Host μs | 总过程μs |",
+            "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+            *(group_row(name, case) for name, case in cases.items()),
+            "下表为后组减前组，时间单位 μs。覆盖率按前组/后组列出。总过程从较早 Host 开始至较晚 Host 结束。",
+        ]
+    )
+    work, routes = contrasts(cases)
+    for targets, comparison, headers in (
+        (
+            work,
+            work_comparison,
+            [
+                "同层同工作量分层，按组内较小样本数加权。前八项相加为总变化，另列三项辅助观察。",
+                "相对起点为按需开始减预取开始，起点修正处理按需先启动，尾部为按需结束后剩余的预取时间。",
+                "| 对照 | 权重与覆盖 | 相对起点 | 起点修正 | 按需提交前 | 提交 | 同步前 | 同步 | 同步后 | 尾部 | "
+                "按需开始 | 提交开始 | 提交至同步返回 | 总过程 |",
+                "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+            ],
+        ),
+        (
+            routes,
+            route_comparison,
+            [
+                "按同层同访问序号、按需行数和专家 ID 集合匹配，保留命中及加载差异。命中变化用百分点。",
+                "未用仅指本次按需未用。重载为本次预取淘汰后被本次按需重新加载的专家。总变化=预取+按需+正间隔−重叠。",
+                "| 对照 | 配对与覆盖 | 命中 | 旧命中 | 预取提供 | 预取加载 | 未用 | 重载 | 按需加载 | "
+                "H2D MiB | 预取 | 按需 | 正间隔 | 重叠 | 总过程 |",
+                "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+            ],
+        ),
+    ):
+        if not targets:
+            continue
+        lines.extend(headers)
+        for first, second in targets:
+            label = f"{first}→{second}"
+            a, b = cases[first], cases[second]
+            try:
+                if a["output"] != b["output"]:
+                    raise ValueError("输出内容或 token 数不一致")
+                lines.append(comparison_row(label, comparison, a["pairs"], b["pairs"]))
+            except (ValueError, KeyError, TypeError, ArithmeticError) as exc:
+                lines.append(f"UNAVAILABLE {label} {exc}")
+    return "\n".join(lines)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("root", type=Path)
+    parser.add_argument("--tokens", type=int, choices=(5, 128), default=128)
+    parser.add_argument("--baseline-source", type=Path)
+    args = parser.parse_args()
+    print(render_suite(args.root, tokens=args.tokens, baseline_source=args.baseline_source, cache_only=False))
+
+
+if __name__ == "__main__":
+    main()

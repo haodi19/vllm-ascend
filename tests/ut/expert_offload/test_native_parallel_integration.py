@@ -65,6 +65,40 @@ class ParallelIntegration(unittest.TestCase):
             if demand:
                 self.assertEqual(values["worker_config"].host_sync_idle_mode, "yield")
 
+    def test_parallel_link_preserves_legacy_arguments_and_consumes_pair_once(self):
+        tree = ast.parse((ROOT / "vllm_ascend/expert_offload/host_sync.py").read_text(encoding="utf-8"))
+        cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "MteHostDispatcher")
+        method = next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == "_publish_task")
+        namespace = {}
+        exec(compile(ast.Module(body=[method], type_ignores=[]), "publish_task", "exec"), namespace)
+        for fast, reuse, extra in ((False, False, ()), (True, False, (False, True)), (True, True, (False, True, True))):
+            with self.subTest(fast=fast, reuse=reuse):
+                native = Mock(parallel_demand=True, completed_fastpath=fast, reuse_plan=reuse)
+                native.task.return_value = "demand"
+                dispatcher = Mock(
+                    manager=SimpleNamespace(_native_update=native),
+                    parallel_prefetch_task="prefetch",
+                    parallel_pairs=[],
+                    closed=False,
+                    join_capture_failed=False,
+                    next_slot=0,
+                    SLOT_CAPACITY=2,
+                    pipeline=None,
+                    entries={},
+                    native_tasks={},
+                    allocated_scan=False,
+                    entry_streams={},
+                    alias=100,
+                    stride=8,
+                    state_base=200,
+                    STATE_BYTES=8,
+                )
+                for _ in range(2):
+                    namespace["_publish_task"](dispatcher, SimpleNamespace(npu_stream=1), None, (None,) * 5 + (False,))
+                native.native.link_native_parallel_tasks.assert_called_once_with("prefetch", "demand", *extra)
+                self.assertIsNone(dispatcher.parallel_prefetch_task)
+                self.assertEqual(len(dispatcher.parallel_pairs), 1)
+
     def test_parallel_binding_launch_and_validation(self):
         from run_native_moe_compare import service_command
 
@@ -116,6 +150,9 @@ class ParallelIntegration(unittest.TestCase):
             native_parallel_demand=True,
         )
         runtime.validate_native_update_config(good)
+        runtime.validate_native_update_config(
+            dict(good, native_parallel_completed_fastpath=True, native_parallel_reuse_plan=True)
+        )
         for delta in (
             dict(host_update_backend="python"),
             dict(host_update_backend="native_pipeline"),
@@ -123,6 +160,8 @@ class ParallelIntegration(unittest.TestCase):
             dict(expert_prefetch_enabled=False),
             dict(expert_predictor="mode2_har"),
             dict(native_parallel_demand=1),
+            dict(native_parallel_reuse_plan=True),
+            dict(native_parallel_completed_fastpath=True, native_parallel_reuse_plan=1),
         ):
             with self.assertRaises(ValueError):
                 runtime.validate_native_update_config(dict(good, **delta))
@@ -152,7 +191,9 @@ class ParallelIntegration(unittest.TestCase):
             deferred_prefetch={1: ("token",)},
             deferred_waits={"token": (None, 7)},
             native_tasks={7: "prefetch_task"},
-            finish_prefetch_at_join=lambda *a, **kw: log.append("gate_and_prefetch_wait") or "done",
+            finish_prefetch_at_join=lambda stream, index, **kw: (
+                log.append("gate_and_prefetch_wait") or "done" if index == 1 else None
+            ),
         )
         demand = SimpleNamespace(launch=lambda *a: log.append("demand_publish_and_wait"))
         instance.manager = SimpleNamespace(
@@ -164,23 +205,27 @@ class ParallelIntegration(unittest.TestCase):
             topk_weights_h=Buffer("demand_scores"),
             log2phy_h=Buffer("old_map_d2h"),
             log2phy_np=object(),
-            moe_layers=[None, object()],
+            moe_layers=[object(), object()],
             offload_config=SimpleNamespace(cache_router_weight=1),
         )
-        instance.update_parallel(1, Buffer("ids"), Buffer("scores"), Buffer("final_map_h2d"))
-        self.assertEqual(
-            log,
-            [
-                "gate_and_prefetch_wait",
-                "demand_ids",
-                "demand_scores",
-                "old_map_d2h",
-                "demand_publish_and_wait",
-                "main_join",
-                "final_map_h2d",
-            ],
-        )
-        self.assertEqual(demand.parallel_prefetch_task, "prefetch_task")
+        for reuse_plan in (False, True):
+            instance.reuse_plan = reuse_plan
+            # The same worker also handles layer zero without a preceding
+            # prefetch. Ensure it cannot reuse the previous pair's mapping.
+            for index in (1, 0):
+                with self.subTest(reuse_plan=reuse_plan, layer=index):
+                    log.clear()
+                    instance.update_parallel(index, Buffer("ids"), Buffer("scores"), Buffer("final_map_h2d"))
+                    expected = ["gate_and_prefetch_wait"] if index else []
+                    expected.extend(["demand_ids", "demand_scores"])
+                    if not (index and reuse_plan):
+                        expected.append("old_map_d2h")
+                    expected.append("demand_publish_and_wait")
+                    if index:
+                        expected.append("main_join")
+                    expected.append("final_map_h2d")
+                    self.assertEqual(log, expected)
+                    self.assertEqual(demand.parallel_prefetch_task, "prefetch_task" if index else None)
 
     def test_pairing_retains_negative_gaps(self):
         rows = [
@@ -291,8 +336,53 @@ class ParallelIntegration(unittest.TestCase):
                 variant in ("parallel1_fast", "parallel2_fast", "parallel3_fast"),
             )
             self.assertNotIn("--overlap-input-quant", cmd)
+            self.assertNotIn("--parallel-trial", cmd)
             if variant.startswith("parallel3"):
                 self.assertEqual(cmd[cmd.index("--prefetch-experts") + 1], "3")
+
+    def test_parallel_trials_independently_control_plan_reuse_and_prediction_rows(self):
+        from run_native_moe_compare import service_command, verify_parallel_trial
+
+        source = (ROOT / "script/test_graph2.sh").read_text(encoding="utf-8")
+        args = SimpleNamespace(npu=6, port=8156, timing_port=18156, host_cpus="none", test_script=Path("test.sh"))
+        for cap in (1, 2, 3):
+            reference = None
+            for trial, reuse, rows in (("fast", False, 1), ("lean", True, 1), ("multi", False, 3), ("both", True, 3)):
+                variant = f"parallel{cap}_{trial}"
+                with self.subTest(variant=variant):
+                    cmd = command(args, 128, variant, Path("out"))
+                    self.assertIn("--parallel-demand", cmd)
+                    self.assertIn("--parallel-completed-fastpath", cmd)
+                    self.assertNotIn("--overlap-input-quant", cmd)
+                    self.assertEqual(cmd[cmd.index("--prefetch-experts") + 1], str(cap))
+                    options = {}
+                    if trial != "fast":
+                        options["parallel_trial"] = cmd[cmd.index("--parallel-trial") + 1]
+                        self.assertEqual(options["parallel_trial"], trial)
+                    service = service_command(
+                        source,
+                        "native",
+                        Path("test.so"),
+                        args.port,
+                        prefetch_experts=cap,
+                        parallel_demand=True,
+                        completed_fastpath=True,
+                        **options,
+                    )
+                    cfg = json.loads(service[service.index("--additional-config") + 1])["expert_offload_config"]
+                    runtime.validate_native_update_config(cfg)
+                    self.assertEqual(cfg["expert_prefetch_num"], cap)
+                    self.assertIs(cfg["native_parallel_completed_fastpath"], True)
+                    self.assertIs(cfg.pop("native_parallel_reuse_plan", False), reuse)
+                    self.assertEqual(cfg.pop("expert_prefetch_tokens", 1), rows)
+                    if trial == "fast":
+                        reference = cfg
+                    else:
+                        self.assertEqual(cfg, reference)
+                        marker = f"[MOE-NATIVE] PARALLEL_REUSE_PLAN={reuse} PREDICTION_ROWS={rows}"
+                        verify_parallel_trial(trial, f"(Engine pid=100) {marker}\n")
+                        with self.assertRaises(RuntimeError):
+                            verify_parallel_trial(trial, marker + "0")
 
 
 if __name__ == "__main__":

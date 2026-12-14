@@ -12,17 +12,22 @@ try:
 except ImportError:
     lrc = None
 
+STALE_MAPPING = -777
+
 
 @unittest.skipUnless(lrc is not None, "build lrc_policy extension")
 class ParallelDemand(unittest.TestCase):
     completed_fastpath = False
+    reuse_plan = False
 
-    def fixture(self, demand=(4, 5), prefetch=(4,), cap=1, hold=True):
+    def fixture(self, demand=(4, 5), prefetch=(4,), cap=1, hold=True, prefetch_scores=None):
         self.policy = lrc.Policy(1, 8, 32, 0.9, 1.0, 0.5, 0.3, 0.01, True)
         self.source = np.arange(8 * 16, dtype=np.uint8).reshape(8, 16)
         self.destination = self.source[:4].copy()
         self.mapping = np.array([0, 1, 2, 3, -1, -1, -1, -1], dtype=np.int32)
         self.demand_mapping = self.mapping.copy()
+        if self.reuse_plan:
+            self.demand_mapping.fill(STALE_MAPPING)
         self.table = lrc.NativeTransfers(
             [[row.ctypes.data] for row in self.source],
             [[row.ctypes.data] for row in self.destination],
@@ -32,7 +37,7 @@ class ParallelDemand(unittest.TestCase):
             True,
         )
         self.tasks = []
-        self.ids = [np.array([prefetch], dtype=np.int64), np.array([demand], dtype=np.int64)]
+        self.ids = [np.array(ids, dtype=np.int64, ndmin=2) for ids in (prefetch, demand)]
         for index in range(2):
             self.tasks.append(
                 lrc.native_update_task(
@@ -40,14 +45,16 @@ class ParallelDemand(unittest.TestCase):
                     self.table if index == 0 else self.table.fork_stream(0),
                     0,
                     self.ids[index],
-                    None,
+                    prefetch_scores if index == 0 else None,
                     self.mapping if index == 0 else self.demand_mapping,
                     index == 0,
                     cap,
                     (self.source, self.destination),
                 )
             )
-        self.state = lrc.link_native_parallel_tasks(*self.tasks, hold, self.completed_fastpath)
+        # Keep exercising the original four-argument binding in the reference variants.
+        extra = (True,) if self.reuse_plan else ()
+        self.state = lrc.link_native_parallel_tasks(*self.tasks, hold, self.completed_fastpath, *extra)
         self.errors = []
         self.threads = []
         self.addCleanup(self.cleanup)
@@ -77,10 +84,13 @@ class ParallelDemand(unittest.TestCase):
             time.sleep(0.001)
 
     def assert_weights(self):
-        for expert in self.ids[1][0]:
+        for expert in self.ids[1].flat:
             slot = self.demand_mapping[expert]
             self.assertGreaterEqual(slot, 0)
             np.testing.assert_array_equal(self.destination[slot], self.source[expert])
+        self.assertTrue(np.all(self.demand_mapping >= -1))
+        for expert in np.flatnonzero(self.demand_mapping >= 0):
+            np.testing.assert_array_equal(self.destination[self.demand_mapping[expert]], self.source[expert])
         resident = self.demand_mapping[self.demand_mapping >= 0]
         self.assertEqual(len(set(resident)), len(resident))
 
@@ -120,6 +130,8 @@ class ParallelDemand(unittest.TestCase):
         for step in range(20):
             self.ids[0][:] = 4 if step % 2 else 6
             self.ids[1][:] = (4, 5) if step % 2 else (6, 7)
+            if self.reuse_plan:
+                self.demand_mapping.fill(STALE_MAPPING)
             lrc.run_native_update_for_test(self.tasks[0])
             lrc.run_native_update_for_test(self.tasks[1])
             self.assert_weights()
@@ -175,6 +187,95 @@ class CompletedFastPath(ParallelDemand):
 
     def test_done_fastpath_retains_capacity_failure(self):
         self.fixture(prefetch=(4,), demand=(0, 1, 2, 3, 4), hold=False)
+        lrc.run_native_update_for_test(self.tasks[0])
+        with self.assertRaises(RuntimeError):
+            lrc.run_native_update_for_test(self.tasks[1])
+        self.assertTrue(self.state.status()["failed"])
+        self.assertEqual(self.state.status()["consumed"], 0)
+
+
+class ReusePlan(ParallelDemand):
+    completed_fastpath = True
+    reuse_plan = True
+
+    def test_reuse_requires_completed_fastpath(self):
+        self.completed_fastpath = False
+        with self.assertRaises(ValueError):
+            self.fixture()
+
+    def test_reuse_matches_completed_fastpath_on_changing_routes(self):
+        rng = np.random.default_rng(812)
+        routes = [(rng.choice(8, 3), rng.choice(8, 4)) for _ in range(40)]
+        reference = []
+        for enabled in (False, True):
+            self.reuse_plan = enabled
+            self.fixture(prefetch=(4, 5, 6), demand=(0, 1, 6, 7), cap=3, hold=False)
+            for step, (predicted, routed) in enumerate(routes):
+                self.ids[0][:] = predicted
+                self.ids[1][:] = routed
+                self.demand_mapping[:] = STALE_MAPPING if enabled else self.mapping
+                lrc.run_native_update_for_test(self.tasks[0])
+                lrc.run_native_update_for_test(self.tasks[1])
+                self.assert_weights()
+                self.assertEqual(self.policy.step(0), step + 1)
+                if enabled:
+                    np.testing.assert_array_equal(self.demand_mapping, reference[step][0])
+                    np.testing.assert_array_equal(self.destination, reference[step][1])
+                else:
+                    reference.append((self.demand_mapping.copy(), self.destination.copy()))
+                self.mapping[:] = self.demand_mapping
+
+    def test_reuse_selects_best_missing_experts_across_prediction_rows(self):
+        # Resident 0 has the highest score. Expert 4 wins among misses only in row two.
+        scores = np.array([[0.05, 0.76, 0.51, 0.99], [0.85, 0.62, 0.67, 0.99]], dtype=np.float32)
+        self.fixture(
+            prefetch=((4, 5, 6, 0), (4, 6, 7, 0)),
+            prefetch_scores=scores,
+            demand=((4, 5), (4, 7)),
+            cap=2,
+            hold=False,
+        )
+        lrc.run_native_update_for_test(self.tasks[0])
+        loaded = {i for i in range(4, 8) if any(np.array_equal(row, self.source[i]) for row in self.destination)}
+        self.assertEqual(loaded, {4, 5})
+        self.assertEqual(self.policy.step(0), 0)
+        lrc.run_native_update_for_test(self.tasks[1])
+        self.assert_weights()
+        self.assertEqual(self.policy.step(0), 2)
+
+    def test_duplicate_ids_reuse_two_inflight_slots_at_exact_capacity(self):
+        self.fixture(prefetch=(4, 5), demand=((4, 5, 6), (4, 6, 7)), cap=2)
+        self.start(0)
+        self.until(lambda: self.state.status()["ready"])
+        demand = self.start(1)
+        self.until(lambda: self.state.status()["demand_copied"])
+        self.assertTrue(demand.is_alive())
+        for i in range(4, 8):
+            self.assertEqual(any(np.array_equal(row, self.source[i]) for row in self.destination), i >= 6)
+        self.state.release_cpu_test()
+        self.until(lambda: self.state.status()["consumed"] == 1)
+        self.assert_weights()
+        self.assertEqual(self.policy.step(0), 2)
+        self.assertFalse(self.errors)
+
+    def test_capacity_uses_actual_residents_when_one_slot_is_unmapped(self):
+        self.fixture(prefetch=(4, 5), demand=(4, 6, 7), cap=2)
+        self.mapping[3] = -1
+        self.start(0)
+        self.until(lambda: self.state.status()["ready"])
+        self.start(1)
+        time.sleep(0.02)
+        self.assertFalse(self.state.status()["demand_copied"])
+        self.assertFalse(self.errors)
+        self.state.release_cpu_test()
+        self.until(lambda: self.state.status()["consumed"] == 1)
+        self.assert_weights()
+        self.assertEqual(self.demand_mapping[5], -1)
+        self.assertEqual(self.policy.step(0), 1)
+        self.assertFalse(self.errors)
+
+    def test_unserviceable_demand_marks_pair_failed(self):
+        self.fixture(demand=(0, 1, 2, 3, 4), hold=False)
         lrc.run_native_update_for_test(self.tasks[0])
         with self.assertRaises(RuntimeError):
             lrc.run_native_update_for_test(self.tasks[1])

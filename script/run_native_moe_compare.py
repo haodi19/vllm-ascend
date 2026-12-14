@@ -48,6 +48,9 @@ from summarize_native_moe_results import SUMMARY_HEADER, rebuild, write_summary
 ROOT = Path(__file__).resolve().parents[1]
 PORT_RELEASE_TIMEOUT = 10
 PORT_POLL_INTERVAL = 0.2
+PARALLEL_TRIAL_MODES = ("lean", "multi", "both")
+# One input token plus up to two MTP candidates in the test_graph2 decode graph.
+PREDICTION_ROWS = 3
 
 
 def wait_port_free(port, timeout=0):
@@ -374,6 +377,14 @@ def stop_process_group(proc):
     proc.wait(timeout=10)
 
 
+def verify_parallel_trial(trial, service_log):
+    reuse = trial in ("lean", "both")
+    rows = PREDICTION_ROWS if trial in ("multi", "both") else 1
+    expected = f"[MOE-NATIVE] PARALLEL_REUSE_PLAN={reuse} PREDICTION_ROWS={rows}"
+    if not any(line.rstrip().endswith(expected) for line in service_log.splitlines()):
+        raise RuntimeError(f"parallel trial not confirmed in service log: {expected}")
+
+
 def service_command(
     source,
     case,
@@ -387,6 +398,7 @@ def service_command(
     completion_mode="stream_sync",
     completed_fastpath=False,
     expert_host_allocator="torch",
+    parallel_trial=None,
 ):
     match = re.search(r"(?m)^vllm\s+serve\s+", source)
     if match is None:
@@ -436,6 +448,13 @@ def service_command(
             raise ValueError("parallel demand requires native prefetch without input quantization overlap")
     if completed_fastpath and (not parallel_demand or case != "native" or reference_serial):
         raise ValueError("completed-prefetch fast path requires non-reference parallel native")
+    if parallel_trial is not None:
+        if parallel_trial not in PARALLEL_TRIAL_MODES or not completed_fastpath:
+            raise ValueError("parallel trial requires the completed-prefetch fast path")
+        if parallel_trial in ("lean", "both"):
+            offload["native_parallel_reuse_plan"] = True
+        if parallel_trial in ("multi", "both"):
+            offload["expert_prefetch_tokens"] = PREDICTION_ROWS
     if completion_mode not in ("stream_sync", "stream_query") or (
         completion_mode != "stream_sync" and (case != "native" or reference_serial)
     ):
@@ -461,6 +480,7 @@ def main():
     parser.add_argument("--overlap-input-quant", action="store_true")
     parser.add_argument("--parallel-demand", action="store_true")
     parser.add_argument("--parallel-completed-fastpath", action="store_true")
+    parser.add_argument("--parallel-trial", choices=PARALLEL_TRIAL_MODES)
     parser.add_argument("--expert-host-allocator", choices=("torch", "acl_legacy"), default="torch")
     parser.add_argument("--diagnose-scheduler", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--completion-mode", choices=("stream_sync", "stream_query"), default="stream_sync")
@@ -521,6 +541,8 @@ def main():
         not args.parallel_demand or args.case != "native" or args.profile_only_from or args.reference_serial_pair
     ):
         parser.error("--parallel-completed-fastpath requires a fresh --case native --parallel-demand run")
+    if args.parallel_trial and not args.parallel_completed_fastpath:
+        parser.error("--parallel-trial requires --parallel-completed-fastpath")
     if args.completion_mode != "stream_sync" and (
         args.case != "native" or args.reference_serial_pair or args.profile_only_from
     ):
@@ -644,6 +666,7 @@ def main():
                 args.completion_mode,
                 args.parallel_completed_fastpath,
                 args.expert_host_allocator,
+                args.parallel_trial,
             )
             for case in cases
         }
@@ -675,6 +698,7 @@ def main():
                     "--completion-mode",
                     args.completion_mode,
                     *(["--completed-fastpath"] if args.parallel_completed_fastpath else []),
+                    *(["--reuse-plan"] if args.parallel_trial in ("lean", "both") else []),
                 ],
             )
         elif args.completion_mode != "stream_sync":
@@ -707,6 +731,7 @@ def main():
                 args.completion_mode,
                 args.parallel_completed_fastpath,
                 args.expert_host_allocator,
+                args.parallel_trial,
             )
             for case in cases
         }
@@ -824,7 +849,10 @@ def main():
                         raise RuntimeError("native outputs/usage differ from original MTE; no speedup claim")
                     means[case] = statistics.mean(sample["http_wall_us"] / 1000 for sample in samples)
                     timings[case] = summarize_streams(samples)
-                    for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    service_log = log_path.read_text(encoding="utf-8", errors="replace")
+                    if args.parallel_trial:
+                        verify_parallel_trial(args.parallel_trial, service_log)
+                    for line in service_log.splitlines():
                         if "[MOE-NATIVE]" in line:
                             report(line)
                     result = dict(
@@ -843,6 +871,8 @@ def main():
                         output_match_scope="within_case" if len(cases) == 1 else "paired_run",
                         digest=hashlib.sha256(json.dumps(outputs).encode()).hexdigest(),
                     )
+                    if args.parallel_trial:
+                        result["parallel_trial"] = args.parallel_trial
                     (artifacts / "timing_result.json").write_text(json.dumps(result), encoding="utf-8")
                     report("RESULT " + json.dumps(result))
                     if same_service_profile:

@@ -7,8 +7,15 @@ import subprocess
 import sys
 from pathlib import Path
 
-from analyze_native_pair_process import SERIAL_PARALLEL_COMPARISONS, analyze_group, render_suite
+from analyze_native_pair_process import (
+    PARALLEL_TRIALS,
+    SERIAL_PARALLEL_COMPARISONS,
+    TRIAL_COMPARISONS,
+    analyze_group,
+    render_suite,
+)
 from analyze_native_pair_process import VARIANTS as PAIR_VARIANTS
+from analyze_native_parallel_gain import render_suite as render_gain
 from native_group_recovery import MAX_GROUP_ATTEMPTS, UnsafeRecovery, run_group
 from summarize_native_moe_results import rebuild
 
@@ -19,6 +26,7 @@ VARIANTS.update({f"prefetch{cap}": (cap, False) for cap in (3, 4, 6, 8)})
 VARIANTS.update({f"parallel{cap}": (cap, False) for cap in (1, 2, 3, 4, 6, 8)})
 VARIANTS.update({name: (cap, False) for cap in (1, 2) for name in (f"query{cap}", f"parallel_query{cap}")})
 VARIANTS.update({f"parallel{cap}_fast": (cap, False) for cap in (1, 2, 3)})
+VARIANTS.update({name: (cap, False) for name, (cap, _) in PARALLEL_TRIALS.items()})
 
 
 def command(args, tokens, variant, output):
@@ -60,8 +68,10 @@ def command(args, tokens, variant, output):
     cmd.extend(("--expert-host-allocator", getattr(args, "expert_host_allocator", "torch")))
     if variant.startswith("parallel"):
         cmd.append("--parallel-demand")
-    if variant in ("parallel1_fast", "parallel2_fast", "parallel3_fast"):
+    if variant in ("parallel1_fast", "parallel2_fast", "parallel3_fast") or variant in PARALLEL_TRIALS:
         cmd.append("--parallel-completed-fastpath")
+    if variant in PARALLEL_TRIALS:
+        cmd.extend(("--parallel-trial", PARALLEL_TRIALS[variant][1]))
     if "query" in variant:
         cmd.extend(("--completion-mode", "stream_query"))
     return cmd
@@ -74,7 +84,10 @@ def render_parallel_timing(results, signatures):
         "TPOT serial/parallel ms/token | TPOT reduction |",
         "| --- | --- | --- | --- | --- | --- | --- |",
     ]
-    for serial, parallel in SERIAL_PARALLEL_COMPARISONS:
+    if PARALLEL_TRIALS.keys() & results.keys():
+        lines[0] = "SAME_CAP_TRIALS: positive reduction means faster; raw means, 20 timed requests per group."
+        lines[1] = "| Control | Trial | Output match | Decode ms | Decode reduction | TPOT ms/token | TPOT reduction |"
+    for serial, parallel in (*SERIAL_PARALLEL_COMPARISONS, *TRIAL_COMPARISONS):
         if serial not in results or parallel not in results:
             continue
         match = signatures[serial] == signatures[parallel]
@@ -159,6 +172,10 @@ def summarize(root):
             + "".join(details)
         )
     sections.append(render_suite(root))
+    for tokens in (5, 128):
+        if any((root / f"token{tokens}" / name).is_dir() for name in PARALLEL_TRIALS):
+            sections.append("\n_lean 复用预取映射和规划，_multi 最多用三行预测，_both 同时开启。专家数上限不变。\n")
+            sections.append(render_gain(root, tokens=tokens) + "\n")
     (root / "summary.txt").write_text("\n".join(sections), encoding="utf-8")
     return comparable
 
@@ -249,6 +266,11 @@ def main():
                     report.write(f"\nCOMPLETION_WAIT_DIAGNOSIS_UNAVAILABLE: {exc}\n")
     finally:
         lock.rmdir()
+    if any(name in PARALLEL_TRIALS for name in args.variant):
+        # Print just the resulting comparison so interrupted jobs and
+        # verbose per-service logs do not have to be pasted back.
+        for tokens in args.tokens:
+            print(render_gain(root, tokens=tokens), flush=True)
     print(f"BATCH_EXIT={int(failed)} SUMMARY_FILE={root / 'summary.txt'}", flush=True)
     return int(failed)
 

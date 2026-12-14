@@ -34,6 +34,9 @@ def validate_native_update_config(config):
     completed_fastpath = config.get("native_parallel_completed_fastpath", False)
     if type(completed_fastpath) is not bool or (completed_fastpath and (not parallel or mode != "native")):
         raise ValueError("native_parallel_completed_fastpath requires parallel native demand")
+    reuse_plan = config.get("native_parallel_reuse_plan", False)
+    if type(reuse_plan) is not bool or (reuse_plan and not completed_fastpath):
+        raise ValueError("native_parallel_reuse_plan requires native_parallel_completed_fastpath")
     if demand_cpu >= 0 and (not parallel or mode != "native"):
         raise ValueError("host_sync_demand_cpu requires parallel native demand")
     if demand_cpu >= 0 and demand_cpu == worker_cpu:
@@ -216,6 +219,9 @@ class NativeUpdateRuntime:
             getattr(self.native, "NativeParallelState", None), "completed_fastpath"
         ):
             raise RuntimeError("rebuild lrc_policy for completed-prefetch fast path")
+        self.reuse_plan = getattr(manager.offload_config, "native_parallel_reuse_plan", False)
+        if self.reuse_plan and not hasattr(self.native.NativeParallelState, "reuse_plan"):
+            raise RuntimeError("rebuild lrc_policy for parallel prefetch plan reuse")
         self.reference_serial = getattr(manager.offload_config, "native_reference_serial", False)
         self.completion_mode = getattr(manager.offload_config, "native_completion_mode", "stream_sync")
         if self.completion_mode != "stream_sync" and not hasattr(self.native.NativeTransfers, "completion_mode"):
@@ -275,6 +281,11 @@ class NativeUpdateRuntime:
                 "[MOE-NATIVE] PARALLEL_DEMAND ready; independent workers/streams; reserved in-flight slots", flush=True
             )
             print(f"[MOE-NATIVE] COMPLETED_PREFETCH_FASTPATH={self.completed_fastpath}", flush=True)
+            if self.reuse_plan or manager.prefetch_tokens > 1:
+                print(
+                    f"[MOE-NATIVE] PARALLEL_REUSE_PLAN={self.reuse_plan} PREDICTION_ROWS={manager.prefetch_tokens}",
+                    flush=True,
+                )
         if self.full_submit:
             for layer_idx in range(len(self.tables)):
                 self.prefill_tables.append(self._prepare_prefill_layer(layer_idx))
@@ -562,7 +573,10 @@ class NativeUpdateRuntime:
         if scores is not None and manager.offload_config.cache_router_weight != 0:
             scores_host = manager.topk_weights_h[:rows]
             scores_host.copy_(scores.to(dtype=self.torch.float32), non_blocking=True)
-        manager.log2phy_h.copy_(device_mapping, non_blocking=True)
+        # Paired demand overwrites every entry from this replay's prefetch
+        # snapshot under the pair mutex. Unpaired layers still need the D2H.
+        if paired_task is None or not getattr(self, "reuse_plan", False):
+            manager.log2phy_h.copy_(device_mapping, non_blocking=True)
         args = (ids_host, manager.log2phy_np, manager.moe_layers[index], index, scores_host, False)
         demand.parallel_prefetch_task = paired_task
         demand.launch(stream, None, args)

@@ -750,6 +750,8 @@ class MteHostDispatcher:
             task = native.task(args)
             if getattr(native, "parallel_demand", False) and not args[5] and self.parallel_prefetch_task is not None:
                 extra = (False, True) if getattr(native, "completed_fastpath", False) else ()
+                if getattr(native, "reuse_plan", False):
+                    extra = (False, True, True)
                 self.parallel_pairs.append(
                     native.native.link_native_parallel_tasks(self.parallel_prefetch_task, task, *extra)
                 )

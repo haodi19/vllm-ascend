@@ -9,8 +9,13 @@ import time
 import traceback
 from pathlib import Path
 
+STALE_MAPPING = -777
 
-def run(path, completion_mode="stream_sync", completed_fastpath=False):
+
+def run(path, completion_mode="stream_sync", completed_fastpath=False, reuse_plan=False):
+    if reuse_plan and not completed_fastpath:
+        raise ValueError("--reuse-plan requires --completed-fastpath")
+
     import _vllm_ascend_lrc as native
     import torch
     import torch_npu  # noqa: F401
@@ -35,8 +40,22 @@ def run(path, completion_mode="stream_sync", completed_fastpath=False):
     target_scales.copy_(scales[:4])
     maps = [torch.tensor([0, 1, 2, 3, -1, -1, -1, -1], dtype=torch.int32).pin_memory() for _ in range(2)]
     device_map = maps[0].to("npu")
-    ids = [torch.empty((1, width), dtype=torch.int64, pin_memory=True) for width in (2, 4)]
-    device_ids = [torch.tensor([[4, 5]], device="npu"), torch.tensor([[0, 1, 6, 7]], device="npu")]
+
+    def candidates(pf):
+        if not reuse_plan:
+            return [pf]
+        # Three speculative rows with repeats and one extra candidate beyond cap=2.
+        a, b = pf
+        c = (b + 1) % len(source)
+        return [pf, [b, c], [a, c]]
+
+    device_ids = [torch.tensor(candidates([4, 5]), device="npu"), torch.tensor([[0, 1, 6, 7]], device="npu")]
+    ids = [torch.empty(t.shape, dtype=torch.int64, pin_memory=True) for t in device_ids]
+    # The second row can change which misses win the two-slot budget.
+    scores = device_scores = None
+    if reuse_plan:
+        scores = torch.empty(ids[0].shape, dtype=torch.float32, pin_memory=True)
+        device_scores = torch.tensor([[0.2, 0.4], [0.9, 0.8], [0.5, 0.6]], dtype=scores.dtype, device="npu")
     states = [torch.zeros(4, dtype=torch.int64, device="npu") for _ in range(2)]
     torch.npu.synchronize()
     table = native.NativeTransfers(
@@ -55,15 +74,20 @@ def run(path, completion_mode="stream_sync", completed_fastpath=False):
             table if i == 0 else table.fork_stream(int(loads[1].npu_stream)),
             0,
             ids[i].numpy(),
-            None,
+            scores.numpy() if i == 0 and scores is not None else None,
             maps[i].numpy(),
             i == 0,
             2,
-            (source, destination, scales, target_scales, ids, maps),
+            (source, destination, scales, target_scales, ids, maps, scores),
         )
         for i in range(2)
     ]
-    pair = native.link_native_parallel_tasks(*tasks, *([False, True] if completed_fastpath else []))
+    link_options = [False, True] if completed_fastpath else []
+    if reuse_plan:
+        link_options.append(True)
+    pair = native.link_native_parallel_tasks(*tasks, *link_options)
+    if reuse_plan and not pair.reuse_plan:
+        raise RuntimeError("native pair did not enable plan reuse")
     sessions, aliases, dones, errors = [], [], [], []
 
     def forbidden():
@@ -83,8 +107,10 @@ def run(path, completion_mode="stream_sync", completed_fastpath=False):
         errors.append(ctypes.c_uint64.from_address(info["host_address"] + 520))
     events = []  # keep captured event objects alive
 
-    def enqueue():
+    def enqueue(force_completed):
         ids[0].copy_(device_ids[0], non_blocking=True)
+        if scores is not None:
+            scores.copy_(device_scores, non_blocking=True)
         maps[0].copy_(device_map, non_blocking=True)
         fork = compute.record_event()
         with torch.npu.stream(prefetch):
@@ -95,31 +121,49 @@ def run(path, completion_mode="stream_sync", completed_fastpath=False):
             prefetch.wait_event(gate)
             wait(int(prefetch.npu_stream), aliases[0] + 512, states[0].data_ptr())
             done = prefetch.record_event()
-        if completed_fastpath:
-            # Force the completed branch in this small parity test. Real model
-            # execution keeps its original publication/dependency placement.
+        if force_completed:
             compute.wait_event(done)
         ids[1].copy_(device_ids[1], non_blocking=True)
-        maps[1].copy_(device_map, non_blocking=True)
+        if not reuse_plan:
+            maps[1].copy_(device_map, non_blocking=True)
         publish(int(compute.npu_stream), aliases[1], states[1].data_ptr())
         wait(int(compute.npu_stream), aliases[1] + 512, states[1].data_ptr())
         compute.wait_event(done)
         device_map.copy_(maps[1], non_blocking=True)
         events.extend((fork, gate, done))
 
+    if reuse_plan:
+        # Any attempt to plan from a stale demand map must fail. The paired
+        # prefetch mapping is authoritative, including entries with no slot.
+        maps[1].fill_(STALE_MAPPING)
     with torch.npu.stream(compute):
-        enqueue()
+        enqueue(force_completed=completed_fastpath)
     compute.synchronize()
+    if reuse_plan:
+        if pair.status()["completed_fastpath_calls"] != 1:
+            raise RuntimeError("forced completed-prefetch warmup did not use the fast path")
+        # With [0,1,2,3] initially resident and cap=2, the second row's
+        # experts 5 and 6 outrank expert 4 from the first row.
+        slot4, slot5, slot6 = maps[0][4:7].tolist()
+        if slot4 != -1 or min(slot5, slot6) < 0:
+            raise RuntimeError("multi-row prefetch did not select the two highest-scoring misses")
+        torch.testing.assert_close(device_map.cpu(), maps[1], rtol=0, atol=0)
+        if STALE_MAPPING in maps[1].tolist():
+            raise RuntimeError("completed-prefetch warmup left stale mapping entries")
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph, stream=compute):
-        enqueue()
+        # Keep the original forced-completion test. Reuse also tests the real
+        # order on replay, where demand can arrive while prefetch is in flight.
+        enqueue(force_completed=completed_fastpath and not reuse_plan)
     compute.synchronize()
     if pair.status()["consumed"] != 1:
         raise RuntimeError("capture unexpectedly executed the pair")
     patterns = [([4, 5], [0, 1, 6, 7]), ([2, 3], [2, 3, 6, 7]), ([0, 1], [0, 1, 2, 3])]
     for generation in range(2, 14):
         pf, demand = patterns[generation % len(patterns)]
-        device_ids[0].copy_(torch.tensor([pf], device="npu"))
+        if reuse_plan:
+            maps[1].fill_(STALE_MAPPING)
+        device_ids[0].copy_(torch.tensor(candidates(pf), device="npu"))
         device_ids[1].copy_(torch.tensor([demand], device="npu"))
         torch.npu.synchronize()
         with torch.npu.stream(compute):
@@ -140,6 +184,8 @@ def run(path, completion_mode="stream_sync", completed_fastpath=False):
             raise RuntimeError("parallel strict completion failed")
         compute.synchronize()
         torch.testing.assert_close(device_map.cpu(), maps[1], rtol=0, atol=0)
+        if reuse_plan and sorted(maps[1].tolist()) != [-1, -1, -1, -1, 0, 1, 2, 3]:
+            raise RuntimeError("paired prefetch plan did not fully replace stale mapping")
         for expert in demand:
             slot = int(maps[1][expert])
             if slot < 0:
@@ -147,7 +193,7 @@ def run(path, completion_mode="stream_sync", completed_fastpath=False):
             torch.testing.assert_close(destination[slot].cpu(), source[expert], rtol=0, atol=0)
             torch.testing.assert_close(target_scales[slot].cpu(), scales[expert], rtol=0, atol=0)
     graph.reset()
-    if completed_fastpath and pair.status()["completed_fastpath_calls"] != 13:
+    if completed_fastpath and not reuse_plan and pair.status()["completed_fastpath_calls"] != 13:
         raise RuntimeError("completed-prefetch fast path was not exercised on every test replay")
     for session in sessions:
         session.end_device_access(stream_synchronized=True)
@@ -164,9 +210,10 @@ if __name__ == "__main__":
     parser.add_argument("--library", type=Path, required=True)
     parser.add_argument("--completion-mode", choices=("stream_sync", "stream_query"), default="stream_sync")
     parser.add_argument("--completed-fastpath", action="store_true")
+    parser.add_argument("--reuse-plan", action="store_true")
     args = parser.parse_args()
     try:
-        run(args.library, args.completion_mode, args.completed_fastpath)
+        run(args.library, args.completion_mode, args.completed_fastpath, args.reuse_plan)
     except BaseException:
         traceback.print_exc()
         sys.stdout.flush()
