@@ -454,6 +454,18 @@ numactl --membind=1 python -u -B script/run_native_overlap_suite.py \
 `parallel3_vote` 分别与固定上限 2 和 3 比较按需命中、传输量和正式 Decode。
 对比前检查输出及 token 数一致性。同一次命令指定两个同上限的设备等待组与直接提交组时，自动将设备对照合入汇总，另存 `dma_event.txt` 和 `dma_event.json`。
 
+### 单卡 H2D 带宽参考测试
+
+激活现有环境，在已安装 native 扩展的仓库根目录执行
+`numactl --membind=1 python -u -B script/probe_native_h2d.py --npu 3`。
+无需启动模型，使用 204 MiB ACL 锁页源和 102 MiB NPU 目标，结果保存在
+`bench_results/native_h2d_01` 等自动递增目录。
+
+每个专家按 8、4、0.5、0.25 MiB 分四段。`bulk` 和 `bulk_burst` 使用连续源，`bulk_dual` 将连续源平分给两条流。
+`native_8`、`native_dual`、`native_event` 使用相同的分段源，分别单流搬运、双流独立搬运和双流按事件顺序搬运。
+一个 Host 线程发起拷贝，从首次提交前到两条流均完成只计一次墙钟时间。
+取连续块最快组的平均速率作为本次参考，实际值受 NUMA、卡和同机负载影响。该测试不测硬件标称峰值，也不复现模型的双线程调度。
+
 <a id="验证状态"></a>
 
 本地 CPU 测试覆盖加载分片顺序、原缓冲地址复用、prefill/eager 非零槽位、布局不匹配拒绝、替换后旧缓冲释放和原生任务执行。NPU 检查已集成到原测试入口；需要在目标服务器上运行后才能确认新版本的模型输出与性能。既有实验数据仍对应当时版本，不回填为本次改动的效果。
