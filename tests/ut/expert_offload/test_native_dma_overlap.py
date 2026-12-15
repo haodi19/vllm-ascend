@@ -14,7 +14,7 @@ dma = importlib.import_module("analyze_native_dma_overlap")
 suite = importlib.import_module("run_native_overlap_suite")
 
 
-def capture(folder, parallel, *, broken_clock=False, demand_copy=True, digest="abc", ordered=False):
+def capture(folder, parallel, *, broken_clock=False, demand_copy=True, digest="abc", ordered=False, single=False):
     native = folder / "native"
     native.mkdir(parents=True)
     trace = folder / "profile/native/trace_view.json"
@@ -38,7 +38,8 @@ def capture(folder, parallel, *, broken_clock=False, demand_copy=True, digest="a
         event(marker + "42|role=demand", 0, 1)
     shift = 10 if parallel else 28
     for call, kind, start, requested in [(1, "prefetch", 1, "1,3"), (2, "reactive", shift, "1,2,3")]:
-        label = f"|layer=1|kind={kind}|call={call}|parallel={int(parallel)}|rows=3"
+        rows = 1 if single and kind == "prefetch" else 3
+        label = f"|layer=1|kind={kind}|call={call}|parallel={int(parallel)}|rows={rows}"
         event("moe_offload/host_callback" + label, start, start + 25, tid=call)
         event("moe_offload/load_submit" + label, start + 1, start + 4, tid=call)
         event("moe_offload/synchronize" + label, start + 5, start + 23, tid=call)
@@ -71,6 +72,22 @@ def capture(folder, parallel, *, broken_clock=False, demand_copy=True, digest="a
 
 
 class TestNativeDmaOverlap(unittest.TestCase):
+    def test_fast_event_single_row(self):
+        with TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            run = Path(tmp)
+            names = ["parallel2_fast", "parallel2_fast_event"]
+            capture(run / "token128" / names[0], True, single=True)
+            capture(run / "token128" / names[1], True, single=True, ordered=True)
+            self.assertTrue(suite.append_event_diagnosis(run, names))
+            result = json.loads((run / "dma_fast_event.json").read_text(encoding="utf-8"))
+            self.assertEqual(result["2"][names[0]]["all_pairs"]["0"]["h2d_busy_us"], 29)
+            self.assertEqual(result["2"]["matched"]["serial"]["0"]["copy_overlap"], 6)
+            self.assertEqual(result["2"]["matched"]["parallel"]["0"]["copy_overlap"], 0)
+            with self.assertRaisesRegex(ValueError, "prediction row"):
+                dma.analyze_case(run / "token128" / names[0], True, 2, "multi")
+            with self.assertRaisesRegex(ValueError, "unexpected device"):
+                dma.analyze_case(run / "token128" / names[1], True, 2, "fast")
+
     def test_event_comparison_requires_wait_marker(self):
         with TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
             run = Path(tmp)

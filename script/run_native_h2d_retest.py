@@ -13,7 +13,8 @@ from probe_native_h2d import MIB, measurements
 from run_native_serial_baseline import next_output
 
 ROOT = Path(__file__).resolve().parents[1]
-GROUPS = ("parallel3_multi", "parallel3_event")
+GROUPS = ("parallel2_fast", "parallel2_fast_event")
+MULTI_GROUPS = ("parallel3_multi", "parallel3_event")
 BULK = ("bulk", "bulk_burst", "bulk_dual")
 REQUESTS = 20
 TOKENS = 128
@@ -25,8 +26,8 @@ def read(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def probe_rates(folder):
-    return {name: size / mean for name, _, size, mean, _, _ in measurements(read(folder / "samples.json"))}
+def probe_rates(folder, cap):
+    return {name: size / mean for name, _, size, mean, _, _ in measurements(read(folder / "samples.json"), cap)}
 
 
 def bandwidth(side, references):
@@ -57,7 +58,7 @@ def bandwidth(side, references):
     return busy, wall, host, low, high, verdict
 
 
-def comparison(report, references):
+def comparison(report, references, groups=GROUPS):
     if "error" in report:
         raise ValueError(report["error"])
     match = report["matched"]
@@ -67,19 +68,20 @@ def comparison(report, references):
         "|---|---:|---:|---:|---:|---:|---:|---:|---|",
     ]
     means = []
-    for group, key in zip(GROUPS, ("serial", "parallel")):
+    for group, key in zip(groups, ("serial", "parallel")):
         case = report[group]
         timing = case["timing"]
         if not timing or timing["n"] != REQUESTS:
             raise ValueError(f"{group} incomplete timing")
         means.append(timing["mean"])
-        side = match[key]
-        main = side["0"]
-        busy, wall, host, low, high, verdict = bandwidth(side, references)
-        lines.append(
-            f"| {group} | {main['h2d_bytes'] / MIB:.3f} | {main['has_overlap_pct']:.2f}% | "
-            f"{main['h2d_busy_us']:.3f} | {busy:.3f} | {wall:.3f} | {host:.3f} | {low:.1%}～{high:.1%} | {verdict} |"
-        )
+        for label, side in (("全部配对", case["all_pairs"]), ("同工作量", match[key])):
+            main = side["0"]
+            busy, wall, host, low, high, verdict = bandwidth(side, references)
+            lines.append(
+                f"| {group} {label} | {main['h2d_bytes'] / MIB:.3f} | {main['has_overlap_pct']:.2f}% | "
+                f"{main['h2d_busy_us']:.3f} | {busy:.3f} | {wall:.3f} | {host:.3f} | "
+                f"{low:.1%}～{high:.1%} | {verdict} |"
+            )
     delta = match["delta"]["h2d_busy_us"]
     lines.extend(
         [
@@ -92,8 +94,8 @@ def comparison(report, references):
             "搬运期间按专家字节数除以两个加载流的 MEMCPY 时间并集估算。"
             "提交到完成按非空搬运首个提交至最后一次同步返回计算。",
             "整对 Host 包括规划、空泡和零加载。参考为每次连续块最快组的均值，包含提交与同步。时间口径有差异。",
-            f"范围考虑前后参考与时间轴平移 ±{report[GROUPS[0]]['margin_us']:.2f} / "
-            f"±{report[GROUPS[1]]['margin_us']:.2f} μs，非置信区间。",
+            f"范围考虑前后参考与时间轴平移 ±{report[groups[0]]['margin_us']:.2f} / "
+            f"±{report[groups[1]]['margin_us']:.2f} μs，非置信区间。",
             f"前后参考差异不超过 {TOLERANCE:.0%} 且范围落在参考 ±{TOLERANCE:.0%} 内才标为接近。"
             "不能据此认定物理链路饱和或唯一瓶颈。",
         ]
@@ -101,9 +103,13 @@ def comparison(report, references):
     return "\n".join(lines)
 
 
-def run(root, npu, cpus):
+def run(root, npu, cpus, *, multi3=False):
+    groups, cap, mode = (MULTI_GROUPS, 3, "event") if multi3 else (GROUPS, 2, "fast_event")
     summary = root / "summary.txt"
-    lines = [f"RUN={root} physical_npu={npu} host_cpus={cpus} allocator=acl_legacy token128 multi_row cap3"]
+    lines = [
+        f"RUN={root} physical_npu={npu} host_cpus={cpus} allocator=acl_legacy token128 cap{cap}",
+        f"模型 {groups[0]} → {groups[1]}。独立测试模拟预取 {cap} 个、按需 {8 - cap} 个，模型使用实际搬运量。",
+    ]
     references = []
 
     def execute(script, *args):
@@ -113,8 +119,8 @@ def run(root, npu, cpus):
 
     def probe(stage):
         folder = root / stage
-        execute("probe_native_h2d.py", "--output-dir", str(folder))
-        rates = probe_rates(folder)
+        execute("probe_native_h2d.py", "--output-dir", str(folder), "--prefetch", str(cap))
+        rates = probe_rates(folder, cap)
         best = max(BULK, key=rates.get)
         references.append(rates[best])
         lines.append(f"{stage} GB/s  " + "  ".join(f"{k}={v:.3f}" for k, v in rates.items()))
@@ -138,14 +144,14 @@ def run(root, npu, cpus):
             "--expert-host-allocator",
             "acl_legacy",
             "--variant",
-            *GROUPS,
+            *groups,
             "--output-root",
             str(root / stage),
         )
         stage = "h2d_after"
         probe(stage)
         stage = "analysis"
-        lines.append(comparison(read(root / "model/dma_event.json")["3"], references))
+        lines.append(comparison(read(root / f"model/dma_{mode}.json")[str(cap)], references, groups))
     except (OSError, ValueError, KeyError, TypeError, ArithmeticError, subprocess.CalledProcessError) as exc:
         lines.append(f"FAILED stage={stage} {exc}，本次未完成带宽判断。")
         detail = root / stage / "summary.txt"
@@ -166,6 +172,7 @@ def run(root, npu, cpus):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--multi3", action="store_true", help="original three-row cap3 Event comparison")
     parser.add_argument("--npu", type=int, default=3)
     parser.add_argument("--host-cpus", default="63,62")
     args = parser.parse_args()
@@ -175,7 +182,7 @@ def main():
         cpus = {int(v) for v in args.host_cpus.split(",")}
         if len(cpus) != 2 or not cpus <= os.sched_getaffinity(0):
             parser.error("two allowed host CPUs required, or use --host-cpus auto")
-    return run(next_output(ROOT, "native_h2d_retest"), args.npu, args.host_cpus)
+    return run(next_output(ROOT, "native_h2d_retest"), args.npu, args.host_cpus, multi3=args.multi3)
 
 
 if __name__ == "__main__":

@@ -66,7 +66,7 @@ def load_case(folder, timing_folder, tokens, mode, *, cache_only):
         result = read(saved)
         if result.get("output_match") is False or result.get("requests") not in (None, len(result["stream_samples"])):
             raise ValueError("正式计时不完整或输出不一致")
-        if mode in ("lean", *MULTI_MODES) and result.get("parallel_trial") != mode:
+        if mode in ("lean", "fast_event", *MULTI_MODES) and result.get("parallel_trial") != mode:
             raise ValueError("正式计时未确认本组优化配置")
         timed = result["stream_samples"]
         if not timed or any((s["digest"], s["usage"]) != output for s in timed):
@@ -87,7 +87,9 @@ def load_case(folder, timing_folder, tokens, mode, *, cache_only):
     parallel = mode not in ("serial", "serial_multi")
     if any((p.get("completed_fastpath") in ("0", "1")) != parallel for p in pairs):
         raise ValueError("并行执行标记与组名不符或不完整")
-    if mode == "event" and any(p.get("event_wait") != str(int(bool(p["prefetch_loaded"]))) for p in pairs):
+    if mode in ("event", "fast_event") and any(
+        p.get("event_wait") != str(int(bool(p["prefetch_loaded"]))) for p in pairs
+    ):
         raise ValueError("设备等待标记与预取加载不一致")
     if mode == "vote":
         vote_report(pairs)
@@ -269,6 +271,9 @@ def contrasts(available):
         routes.extend([(serial, serial_multi), (serial_multi, multi)])
         router, staged, both_new = (case_name(cap, m) for m in ("router", "staged", "router_staged"))
         event = case_name(cap, "event")
+        if cap == 2:
+            work.append((fast, case_name(cap, "fast_event")))
+            routes.append((fast, case_name(cap, "fast_event")))
         work.append((multi, event))
         routes.append((multi, event))
         if cap in (2, 3):
@@ -311,7 +316,7 @@ def render_suite(root, *, tokens=128, baseline_source=None, cache_only=True):
     directory = Path(root) / f"token{tokens}"
     cases, notes = {}, []
     for cap in CAPS:
-        for mode in (*MODES, *MULTI_ABLATIONS, "vote"):
+        for mode in (*MODES, *MULTI_ABLATIONS, "vote", "fast_event"):
             if mode == "vote" and cap != 3:
                 continue
             name = case_name(cap, mode)
@@ -331,7 +336,7 @@ def render_suite(root, *, tokens=128, baseline_source=None, cache_only=True):
                     not p.get("demand_rows") or p.get("prefetch_rows") != min(limit, p["demand_rows"]) for p in pairs
                 ):
                     notes.append(f"ROWS_CHECK {name} 预取行数与预期不符或缺失，请核对。")
-                if mode == "event":
+                if mode in ("event", "fast_event"):
                     waits = sum(p["event_wait"] == "1" for p in pairs)
                     notes.append(f"DEVICE_ORDERED {name} 按需流等待预取事件 {waits}/{len(pairs)}")
                 if mode == "vote":

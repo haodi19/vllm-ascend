@@ -470,11 +470,13 @@ numactl --membind=1 python -u -B script/run_native_overlap_suite.py \
 
 在已安装 native 扩展的项目根目录执行 `numactl --membind=1 python -u -B script/run_native_h2d_retest.py`。
 默认物理卡 3、Host 核 63 和 62、ACL 锁页分配。脚本在模型测试前后各运行一次上述带宽测试。
-中间依次运行 `parallel3_multi` 和 `parallel3_event`，均采用多行预测、预取上限 3、输出 128 token。
+默认依次运行标准并行组 `parallel2_fast` 和 `parallel2_fast_event`。两组都使用单行预测、预取上限 2、预取完成时快速规划、输出 128 token。
+后者只增加设备侧 Event 等待，按需可提前提交，实际搬运排在预取后面。独立测试模拟预取 2 个、按需 6 个，模型统计使用实际加载字节数。
+如需原多行对照，追加 `--multi3`，运行 `parallel3_multi` 和 `parallel3_event`，独立测试按 3 个和 5 个专家分配。
 每组预热 5 次，关闭采集计时 20 次，再用同一服务单独采集一次。每次新建 `bench_results/native_h2d_retest_01` 等递增目录。
 只需查看顶层 `summary.txt`，详细记录在 `h2d_before`、`model`、`h2d_after`。
 
-模型按层和相同工作量加权，专家字节总量分别除以双流拷贝时间并集、首个非空提交到最后非空同步返回的跨度和整对 Host 跨度。
+先报告各组全部有效配对，再按层和相同工作量加权对照。专家字节总量分别除以双流拷贝时间并集、首个非空提交到最后非空同步返回的跨度和整对 Host 跨度。
 前两项排除两侧均未加载的样本，整对时间包括零加载。模型拷贝时间取自对齐后的加载流 MEMCPY 窗口，包含窗口裁剪误差。
 前后连续块参考相差超过 5% 时不判断是否接近。其余情况结合时间轴平移敏感性与前后参考，按 ±5% 作描述性比较。
 该范围不能代表物理链路上限。若搬运期间接近参考而整对吞吐较低，可进一步核查提交间隔与等待时间。

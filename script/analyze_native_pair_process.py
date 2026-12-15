@@ -16,6 +16,7 @@ FILENAME = "pair_process.json"
 MARKER = "\nNATIVE_PAIR_PROCESS\n"
 MULTI_ABLATIONS = ("router", "staged", "router_staged", "event")
 PARALLEL_TRIALS = {
+    "parallel2_fast_event": (2, "fast_event"),
     "parallel3_vote": (3, "vote"),
     **{f"parallel{cap}_{mode}": (cap, mode) for cap in (1, 2, 3) for mode in ("lean", "multi", "both")},
     **{f"prefetch{cap}_multi": (cap, "serial_multi") for cap in (1, 2, 3)},
@@ -60,7 +61,11 @@ TRIAL_COMPARISONS = tuple(
         (f"parallel{cap}_router", f"parallel{cap}_router_staged"),
         (f"parallel{cap}_staged", f"parallel{cap}_router_staged"),
     )
-) + (("parallel2_multi", "parallel3_vote"), ("parallel3_multi", "parallel3_vote"))
+) + (
+    ("parallel2_fast", "parallel2_fast_event"),
+    ("parallel2_multi", "parallel3_vote"),
+    ("parallel3_multi", "parallel3_vote"),
+)
 STAGES = (
     "host_callback",
     "expert_load_evidence",

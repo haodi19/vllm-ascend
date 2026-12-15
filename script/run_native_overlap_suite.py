@@ -193,8 +193,16 @@ def summarize(root):
 def append_event_diagnosis(root, variants):
     """Run the device comparison only for requested event/early-submission controls."""
     caps = [str(cap) for cap in (2, 3) if f"parallel{cap}_event" in variants and f"parallel{cap}_multi" in variants]
-    if not caps:
-        return True
+    standard = {"parallel2_fast", "parallel2_fast_event"}.issubset(variants)
+    ok = True
+    if standard:
+        ok = append_dma_report(root, ["--fast-event"])
+    if caps:
+        ok = append_dma_report(root, ["--event", "--caps", *caps]) and ok
+    return ok
+
+
+def append_dma_report(root, options):
     print("DEVICE_ORDERED_DMA START", flush=True)
     try:
         result = subprocess.run(
@@ -205,9 +213,7 @@ def append_event_diagnosis(root, variants):
                 str(ROOT / "script/analyze_native_dma_overlap.py"),
                 "--run-dir",
                 str(root),
-                "--event",
-                "--caps",
-                *caps,
+                *options,
             ],
             cwd=ROOT,
             capture_output=True,

@@ -51,7 +51,19 @@ PORT_RELEASE_TIMEOUT = 10
 PORT_POLL_INTERVAL = 0.2
 ROUTER_TRIALS = ("router", "router_staged")
 STAGED_TRIALS = ("staged", "router_staged")
-PARALLEL_TRIAL_MODES = ("lean", "multi", "both", "serial_multi", "router", "staged", "router_staged", "event", "vote")
+EVENT_TRIALS = ("event", "fast_event")
+PARALLEL_TRIAL_MODES = (
+    "fast_event",
+    "lean",
+    "multi",
+    "both",
+    "serial_multi",
+    "router",
+    "staged",
+    "router_staged",
+    "event",
+    "vote",
+)
 # One input token plus up to two MTP candidates in the test_graph2 decode graph.
 PREDICTION_ROWS = 3
 
@@ -415,12 +427,16 @@ def verify_parallel_trial(trial, service_log):
     reuse = trial in ("lean", "both")
     rows = PREDICTION_ROWS if trial in ("multi", "both", *ROUTER_TRIALS, "staged", "event", "vote") else 1
     expected = f"[MOE-NATIVE] PARALLEL_REUSE_PLAN={reuse} PREDICTION_ROWS={rows}"
+    if trial == "fast_event":
+        expected = "[MOE-NATIVE] COMPLETED_PREFETCH_FASTPATH=True"
+        if "[MOE-NATIVE] PARALLEL_REUSE_PLAN=" in service_log:
+            raise RuntimeError("expected single-row prediction without plan reuse")
     if trial == "serial_multi":
         expected = f"[MOE-NATIVE] SERIAL_PREDICTION_ROWS={PREDICTION_ROWS}"
     if not any(line.rstrip().endswith(expected) for line in service_log.splitlines()):
         raise RuntimeError(f"parallel trial not confirmed in service log: {expected}")
-    for name, flag in (("event", "DEVICE_ORDERED"), ("vote", "VOTE_THIRD")):
-        if (f"[MOE-NATIVE] {flag}=True" in service_log) != (trial == name):
+    for modes, flag in ((EVENT_TRIALS, "DEVICE_ORDERED"), (("vote",), "VOTE_THIRD")):
+        if (f"[MOE-NATIVE] {flag}=True" in service_log) != (trial in modes):
             raise RuntimeError(f"unexpected or missing {flag} in captured graph")
     if ("[MOE-NATIVE] STAGED_DEMAND_COPY=True" in service_log) != (trial in STAGED_TRIALS):
         raise RuntimeError("unexpected or missing staged copy gate in captured graph")
@@ -511,7 +527,7 @@ def service_command(
             offload["expert_prefetch_tokens"] = PREDICTION_ROWS
         if parallel_trial in ROUTER_TRIALS:
             offload["native_prefetch_router_scores"] = True
-        if parallel_trial == "event":
+        if parallel_trial in EVENT_TRIALS:
             offload["native_parallel_device_ordered"] = True
         if parallel_trial == "vote":
             if prefetch_experts != 3:
@@ -767,7 +783,7 @@ def main():
                     *(["--completed-fastpath"] if args.parallel_completed_fastpath else []),
                     *(["--reuse-plan"] if args.parallel_trial in ("lean", "both") else []),
                     *(["--vote"] if args.parallel_trial == "vote" else []),
-                    *(["--device-ordered"] if args.parallel_trial == "event" else []),
+                    *(["--device-ordered"] if args.parallel_trial in EVENT_TRIALS else []),
                     *(["--stage-copy"] if args.parallel_trial in STAGED_TRIALS else []),
                 ],
             )

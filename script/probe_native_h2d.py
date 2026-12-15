@@ -26,21 +26,28 @@ SAMPLES = 30
 TIMEOUT_SECONDS = 150
 SYNC_TIMEOUT_MS = 10000
 ACL_EVENT_SYNC = 1
-# (name, expert counts per stream, repetitions before drain, contiguous, event)
-CASES = (
-    ("bulk", (COUNT,), 1, True, False),
-    ("bulk_burst", (COUNT,), BURST, True, False),
-    ("bulk_dual", (COUNT // 2, COUNT // 2), BURST, True, False),
-    ("native_3", (PREFETCH,), 1, False, False),
-    ("native_5", (DEMAND,), 1, False, False),
-    ("native_8", (COUNT,), 1, False, False),
-    ("native_dual", (PREFETCH, DEMAND), 1, False, False),
-    ("native_event", (PREFETCH, DEMAND), 1, False, True),
-)
 
 
-def measurements(results):
-    for name, counts, repeat, _, _ in CASES:
+def probe_cases(prefetch):
+    """Return name, experts per stream, repetitions before drain, contiguous and ordered flags."""
+    demand = COUNT - prefetch
+    return (
+        ("bulk", (COUNT,), 1, True, False),
+        ("bulk_burst", (COUNT,), BURST, True, False),
+        ("bulk_dual", (COUNT // 2, COUNT // 2), BURST, True, False),
+        (f"native_{prefetch}", (prefetch,), 1, False, False),
+        (f"native_{demand}", (demand,), 1, False, False),
+        ("native_8", (COUNT,), 1, False, False),
+        ("native_dual", (prefetch, demand), 1, False, False),
+        ("native_event", (prefetch, demand), 1, False, True),
+    )
+
+
+CASES = probe_cases(PREFETCH)
+
+
+def measurements(results, prefetch=PREFETCH):
+    for name, counts, repeat, _, _ in probe_cases(prefetch):
         groups = [r["ns"] for r in results if r["case"] == name]
         if len(groups) != 2 or any(len(g) != SAMPLES or min(g) <= 0 for g in groups):
             raise ValueError(f"incomplete or invalid samples for {name}")
@@ -51,9 +58,9 @@ def measurements(results):
         yield name, len(samples), size, mean, a, b
 
 
-def summarize(results):
+def summarize(results, prefetch=PREFETCH):
     lines = [
-        "全部场景已逐组核对目标数据。native_dual 与 native_event 均按预取 3 个、按需 5 个专家模拟。",
+        f"各场景目标数据已核对。native_dual 与 native_event 模拟预取 {prefetch} 个、按需 {COUNT - prefetch} 个专家。",
         "有效 GB/s = 总有效字节 / Host 总耗时(ns)，从首次提交前到全部流同步返回。每轮先预热，正反序各一轮。",
         "单个 Host 线程提交。双流的时间只计一次。无模型，不含预测或路由，不能据此证明物理链路饱和。",
         "bulk 为连续块，native 为每专家四段独立锁页源。双流为两条独立加载流，event 让按需流等待预取。",
@@ -61,7 +68,7 @@ def summarize(results):
         "|---|---:|---:|---:|---:|---:|",
     ]
     rates = {}
-    for name, n, size, mean, a, b in measurements(results):
+    for name, n, size, mean, a, b in measurements(results, prefetch):
         rates[name] = size / mean
         lines.append(f"| {name} | {n} | {size / MIB:.2f} | {mean / 1000:.2f} | {rates[name]:.3f} | {a:.3f}/{b:.3f} |")
     ref = max(rates[name] for name in ("bulk", "bulk_burst", "bulk_dual"))
@@ -107,7 +114,7 @@ def run_once(acl, streams, lanes, repeat, event):
     return time.perf_counter_ns() - start
 
 
-def worker():
+def worker(prefetch=PREFETCH):
     import _vllm_ascend_lrc as native
     import torch
     import torch_npu  # noqa: F401
@@ -131,7 +138,8 @@ def worker():
     bulk = pool.allocate(BATCH)
     parts = [[pool.allocate(n) for n in COMPONENT_BYTES] for _ in range(COUNT)]
     results = []
-    for order, cases in enumerate((CASES, reversed(CASES)), 1):
+    tests = probe_cases(prefetch)
+    for order, cases in enumerate((tests, reversed(tests)), 1):
         for name, counts, repeat, contiguous, ordered in cases:
             print(f"START round={order} {name}", flush=True)
             # Distinct component patterns make a stale or misaddressed copy detectable.
@@ -164,6 +172,7 @@ def worker():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--npu", type=int, required=True)
+    parser.add_argument("--prefetch", type=int, choices=(2, 3), default=PREFETCH)
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -172,7 +181,7 @@ def main():
     if args.worker:
         if os.environ.get("ASCEND_RT_VISIBLE_DEVICES") != str(args.npu):
             parser.error("worker device selection mismatch")
-        worker()
+        worker(args.prefetch)
         return 0
     output = args.output_dir
     if output is None:
@@ -181,7 +190,17 @@ def main():
         output.mkdir(parents=True, exist_ok=False)
     header = f"physical_npu={args.npu} logical_npu=0 allocator=acl_legacy pinned={2 * BATCH / MIB:.1f} MiB"
     print(header, output, flush=True)
-    cmd = [sys.executable, "-u", "-B", str(Path(__file__).resolve()), "--npu", str(args.npu), "--worker"]
+    cmd = [
+        sys.executable,
+        "-u",
+        "-B",
+        str(Path(__file__).resolve()),
+        "--npu",
+        str(args.npu),
+        "--worker",
+        "--prefetch",
+        str(args.prefetch),
+    ]
     env = dict(os.environ, ASCEND_RT_VISIBLE_DEVICES=str(args.npu))
     with (output / "run.log").open("w", encoding="utf-8") as log:
         try:
@@ -195,7 +214,7 @@ def main():
     raw = [s.partition("=")[2] for s in lines if s.startswith("SAMPLES_JSON=")]
     if not code and len(raw) == 1:
         (output / "samples.json").write_text(raw[0], encoding="utf-8")
-        text = summarize(json.loads(raw[0]))
+        text = summarize(json.loads(raw[0]), args.prefetch)
     else:
         text = "PROBE_FAILED\n" + "\n".join(lines[-18:])
         code = 1

@@ -208,12 +208,13 @@ def analyze_case(folder, parallel, cap, trial=None):
     mode = trial or ("multi" if parallel else "serial_multi")
     case = load_case(folder, folder, TOKENS, mode, cache_only=False)
     pairs = case["pairs"]
+    rows = 1 if mode in ("fast", "fast_event") else MULTI_ROWS
+    if mode == "fast" and any(p.get("event_wait") is not None for p in pairs):
+        raise ValueError("unexpected device ordering in standard parallel group")
     if mode == "staged" and any(early_submission(p) is not False for p in pairs):
         raise ValueError("staged group has early or unverifiable demand submissions")
     if any(
-        not p["demand_rows"]
-        or p["prefetch_rows"] != min(MULTI_ROWS, p["demand_rows"])
-        or len(p["prefetch_loaded"]) > cap
+        not p["demand_rows"] or p["prefetch_rows"] != min(rows, p["demand_rows"]) or len(p["prefetch_loaded"]) > cap
         for p in pairs
     ):
         raise ValueError("prediction row count or prefetch cap mismatch")
@@ -241,6 +242,20 @@ def analyze_case(folder, parallel, cap, trial=None):
         excluded=case["excluded"],
         prediction=prediction,
         timing=timing_check(folder),
+        all_pairs={
+            shift: {
+                metric: fmean(pair["activity"][shift][metric] for pair in pairs)
+                for metric in (
+                    "h2d_bytes",
+                    "transfer_wall_us",
+                    "span",
+                    "h2d_busy_us",
+                    "missing_copy",
+                    "has_overlap_pct",
+                )
+            }
+            for shift in SHIFTS
+        },
     )
     return pairs, case["output"], quality
 
@@ -316,26 +331,33 @@ def main(argv=None):
     parser.add_argument("--run-dir", type=Path, required=True)
     parser.add_argument("--caps", nargs="+", type=int, choices=CAPS, default=CAPS)
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--fast-event", action="store_true", help="single-row fast path vs device ordering")
     modes.add_argument("--event", action="store_true", help="compare early submission with device ordering")
     modes.add_argument("--staged", action="store_true", help="compare parallel early submission with staged copies")
     args = parser.parse_args(argv)
     root = args.run_dir.resolve(strict=True)
     lines, report, failed = list(HEADER), {}, False
     target = "event" if args.event else "staged" if args.staged else None
+    if args.fast_event:
+        target = "fast_event"
+        args.caps = [2]
     if not target:
         lines.extend(prediction_report(root, TOKENS).splitlines())
     for cap in args.caps:
-        lines.append(f"\n多行预测，预取上限 {cap}")
+        prediction = "单行预测" if args.fast_event else "多行预测"
+        lines.append(f"\n{prediction}，预取上限 {cap}")
         report[cap] = {}
         try:
             cases = []
             groups = (f"prefetch{cap}_multi", f"parallel{cap}_multi")
-            if target:
+            if args.fast_event:
+                groups = ("parallel2_fast", "parallel2_fast_event")
+            elif target:
                 groups = (f"parallel{cap}_multi", f"parallel{cap}_{target}")
             lines.append(" → ".join(groups))
             for group in groups:
                 print(f"READ {group}", flush=True)
-                trial = target if group == groups[1] else None
+                trial = target if group == groups[1] else ("fast" if args.fast_event else None)
                 folder = root / "token128" / group
                 pairs, output, quality = analyze_case(folder, group.startswith("parallel"), cap, trial)
                 cases.append((pairs, output))

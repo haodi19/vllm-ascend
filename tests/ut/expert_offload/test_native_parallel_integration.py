@@ -154,6 +154,37 @@ class ParallelIntegration(unittest.TestCase):
                 self.assertIsNone(dispatcher.parallel_prefetch_task)
                 self.assertEqual(len(dispatcher.parallel_pairs), 1)
 
+    def test_fast_event_changes_only_device_order(self):
+        from run_native_moe_compare import service_command, verify_parallel_trial
+
+        source = (ROOT / "script/test_graph2.sh").read_text(encoding="utf-8")
+        args = SimpleNamespace(npu=3, host_cpus="63,62", test_script="test.sh", port=8156, timing_port=18156)
+        configs = []
+        for name in ("parallel2_fast", "parallel2_fast_event"):
+            cmd = command(args, 128, name, Path("out"))
+            trial = cmd[cmd.index("--parallel-trial") + 1] if "--parallel-trial" in cmd else None
+            config = service_command(
+                source,
+                "native",
+                Path("test.so"),
+                args.port,
+                prefetch_experts=int(cmd[cmd.index("--prefetch-experts") + 1]),
+                parallel_demand="--parallel-demand" in cmd,
+                completed_fastpath="--parallel-completed-fastpath" in cmd,
+                parallel_trial=trial,
+            )
+            cfg = json.loads(config[config.index("--additional-config") + 1])["expert_offload_config"]
+            runtime.validate_native_update_config(cfg)
+            self.assertEqual(cfg.get("expert_prefetch_tokens", 1), 1)
+            self.assertEqual(cfg["expert_prefetch_num"], 2)
+            self.assertTrue(cfg["native_parallel_completed_fastpath"])
+            configs.append(cfg)
+        self.assertEqual(configs[1], dict(configs[0], native_parallel_device_ordered=True))
+        marker = "[MOE-NATIVE] COMPLETED_PREFETCH_FASTPATH=True"
+        with self.assertRaises(RuntimeError):
+            verify_parallel_trial("fast_event", marker)
+        verify_parallel_trial("fast_event", marker + "\n[MOE-NATIVE] DEVICE_ORDERED=True")
+
     def test_multirow_ablations(self):
         from run_native_moe_compare import service_command, verify_parallel_trial
 
