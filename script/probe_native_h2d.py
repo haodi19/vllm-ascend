@@ -39,6 +39,18 @@ CASES = (
 )
 
 
+def measurements(results):
+    for name, counts, repeat, _, _ in CASES:
+        groups = [r["ns"] for r in results if r["case"] == name]
+        if len(groups) != 2 or any(len(g) != SAMPLES or min(g) <= 0 for g in groups):
+            raise ValueError(f"incomplete or invalid samples for {name}")
+        size = sum(counts) * EXPERT_BYTES * repeat
+        samples = groups[0] + groups[1]
+        mean = statistics.mean(samples)
+        a, b = (size / statistics.mean(g) for g in groups)
+        yield name, len(samples), size, mean, a, b
+
+
 def summarize(results):
     lines = [
         "全部场景已逐组核对目标数据。native_dual 与 native_event 均按预取 3 个、按需 5 个专家模拟。",
@@ -49,18 +61,9 @@ def summarize(results):
         "|---|---:|---:|---:|---:|---:|",
     ]
     rates = {}
-    for name, counts, repeat, _, _ in CASES:
-        groups = [r["ns"] for r in results if r["case"] == name]
-        if len(groups) != 2 or any(len(g) != SAMPLES or min(g) <= 0 for g in groups):
-            raise ValueError(f"incomplete or invalid samples for {name}")
-        size = sum(counts) * EXPERT_BYTES * repeat
-        samples = groups[0] + groups[1]
-        mean = statistics.mean(samples)
+    for name, n, size, mean, a, b in measurements(results):
         rates[name] = size / mean
-        a, b = (size / statistics.mean(g) for g in groups)
-        lines.append(
-            f"| {name} | {len(samples)} | {size / MIB:.2f} | {mean / 1000:.2f} | {rates[name]:.3f} | {a:.3f}/{b:.3f} |"
-        )
+        lines.append(f"| {name} | {n} | {size / MIB:.2f} | {mean / 1000:.2f} | {rates[name]:.3f} | {a:.3f}/{b:.3f} |")
     ref = max(rates[name] for name in ("bulk", "bulk_burst", "bulk_dual"))
     lines.append(f"连续块最高组均值 {ref:.3f} GB/s，仅为同次实测参考。")
     for name in ("native_8", "native_dual", "native_event"):
@@ -161,6 +164,7 @@ def worker():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--npu", type=int, required=True)
+    parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if sys.platform != "linux" or args.npu < 0:
@@ -170,7 +174,11 @@ def main():
             parser.error("worker device selection mismatch")
         worker()
         return 0
-    output = next_output(ROOT, "native_h2d")
+    output = args.output_dir
+    if output is None:
+        output = next_output(ROOT, "native_h2d")
+    else:
+        output.mkdir(parents=True, exist_ok=False)
     header = f"physical_npu={args.npu} logical_npu=0 allocator=acl_legacy pinned={2 * BATCH / MIB:.1f} MiB"
     print(header, output, flush=True)
     cmd = [sys.executable, "-u", "-B", str(Path(__file__).resolve()), "--npu", str(args.npu), "--worker"]

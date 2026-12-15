@@ -100,6 +100,10 @@ class TestNativeDmaOverlap(unittest.TestCase):
             self.assertEqual(matched["serial"]["0"]["copy_overlap"], 0)
             p = matched["parallel"]["0"]
             self.assertEqual(p["copy_overlap"], 6)
+            self.assertEqual(p["h2d_bytes"], 200)
+            self.assertEqual(p["h2d_busy_us"], 29)
+            self.assertEqual(p["transfer_wall_us"], 31)
+            self.assertEqual(p["missing_copy"], 0)
             self.assertEqual(p["copy_union"], 16 + 19 - 6)
             self.assertEqual(p["noncopy_span"], 34 - (16 + 19 - 6))
             self.assertEqual(p["demand_idle_during_prefetch_copy"], 0)

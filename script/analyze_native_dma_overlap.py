@@ -223,8 +223,16 @@ def analyze_case(folder, parallel, cap, trial=None):
         spans = windows(pair, host, tracks, bounds, margin)
         pair["activity"] = {k: occupancy(pair, spans, tracks, margin * k, parallel) for k in SHIFTS}
         position = timeline(pair)
+        # Aggregate bytes and times with exactly the same work-stratum weights.
+        loaded = [role for role in ROLES if pair[f"{role}_loaded"]]
+        transfer_us = float(max(spans[r][2] for r in loaded) - min(spans[r][0] for r in loaded)) if loaded else 0.0
         for values in pair["activity"].values():
             values.update(demand_submit=position["submission"], span=position["span"])
+            values["h2d_bytes"] = pair["prefetch_bytes"] + pair["demand_bytes"]
+            values["transfer_wall_us"] = transfer_us
+            # A shifted empty window can include a neighbouring copy. Never credit it.
+            values["h2d_busy_us"] = sum(values[f"{r}_transfer_copy"] for r in loaded) - values["copy_overlap"]
+            values["missing_copy"] = float(any(values[f"{r}_transfer_copy"] <= 0 for r in loaded))
     quality = dict(
         trace=str(trace),
         streams=info,
