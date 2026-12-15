@@ -400,6 +400,42 @@ numactl --membind=1 python -u -B script/run_native_overlap_suite.py \
   --output-root bench_results/native_parallel_legacy_01
 ```
 
+### 多行预测和双流搬运对照
+
+在已有 token128 结果目录上运行离线分析。命令仅读取已有数据，另存
+`dma_overlap.txt` 和 `dma_overlap.json`。使用同一次采集的校准和加载流标记。
+
+```bash
+python -u -B script/analyze_native_dma_overlap.py --run-dir bench_results/native_parallel_gain_01
+```
+
+按层、访问顺序、需求行数和专家集合对照预取上限，统计新增预取、减少的按需加载及驱逐重载。
+按层选上限的前后半验证只用于筛选候选策略，不模拟跨轮缓存状态。比较串并行时按同层相同工作量加权，
+将提交至同步返回的窗口分为 MEMCPY、其他流任务及空闲。两流重叠时长在并集中只计一次。
+尾部空闲可能包括调度和时钟误差，单看同步时长无法判断 DMA 带宽。
+
+新组沿用 native 三行预测、已完成预取的快速判断和原始按需路由，默认关闭以下两项。
+
+- `parallel2_router` 在非哈希层按目标门控激活函数和校正偏置对预测候选排序。
+  `native_prefetch_router_scores` 仅用于单卡 native 并行组图多行预测，要求单组门控。
+  哈希层仍查表。实际路由、权重和每层最多搬运的专家数不变。
+- `parallel3_staged` 保留按需提前规划和在途槽位保护。开启 `native_parallel_stage_copy`
+  后，有新专家要搬运时，按需线程等预取同步返回再提交。等待时间在 `prefetch_copy_gate`
+  中单列，已计入提交前时间。两项都可以在上限 2 或 3 下使用，组合后缀为 `_router_staged`。
+
+在空闲的设备和未占用的结果目录下进行对照。仅比较输出文本和 token 数一致的组。
+
+```bash
+numactl --membind=1 python -u -B script/run_native_overlap_suite.py \
+  --npu 3 --tokens 128 --host-cpus 63,62 --expert-host-allocator acl_legacy \
+  --variant parallel2_multi parallel2_router parallel3_multi parallel3_staged \
+  --output-root bench_results/native_parallel_gain_02
+python -u -B script/analyze_native_dma_overlap.py --run-dir bench_results/native_parallel_gain_02 --staged --caps 3
+```
+
+第二条命令对比相同预取上限下直接提交与错开提交，结果另存 `dma_staged.txt` 和 `dma_staged.json`。
+以总过程和正式 Decode 判断是否获益，避免将同步等待转移至提交前误判为优化。
+
 <a id="验证状态"></a>
 
 本地 CPU 测试覆盖加载分片顺序、原缓冲地址复用、prefill/eager 非零槽位、布局不匹配拒绝、替换后旧缓冲释放和原生任务执行。NPU 检查已集成到原测试入口；需要在目标服务器上运行后才能确认新版本的模型输出与性能。既有实验数据仍对应当时版本，不回填为本次改动的效果。

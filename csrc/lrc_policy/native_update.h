@@ -245,6 +245,8 @@ struct NativeParallelState {
   bool hold_for_cpu_test = false, demand_copied = false;
   bool completed_fastpath = false;
   bool reuse_plan = false;
+  bool stage_demand_copy = false;
+  uint64_t staged_calls = 0;
   uint64_t completed_fastpath_calls = 0;
   std::vector<Id> mapping, reserved;
   std::vector<Id> resident;
@@ -497,6 +499,13 @@ class NativeUpdate {
             work = plan(state.done ? std::vector<Id>{} : state.reserved);
           }
         }
+        // Planning is complete. Gate only actual demand copies, outside the
+        // plan marker. wait() releases the pair lock. Keep the final barrier.
+        if (!prefetch && state.stage_demand_copy && !state.done && !work.loads.empty()) {
+          NativeRange stage(ranges, "prefetch_copy_gate", context);
+          ++state.staged_calls;
+          state.wait(lock, [&] { return state.done; });
+        }
       }
       // Separate streams and transfer descriptors; no cache-policy mutex is
       // held while either thread waits for DMA completion.
@@ -653,6 +662,7 @@ inline void bind_native_update(py::module_& m) {
   py::class_<NativeParallelState, std::shared_ptr<NativeParallelState>>(m, "NativeParallelState")
       .def_readonly("completed_fastpath", &NativeParallelState::completed_fastpath)
       .def_readonly("reuse_plan", &NativeParallelState::reuse_plan)
+      .def_readonly("stage_demand_copy", &NativeParallelState::stage_demand_copy)
       .def("status", [](NativeParallelState& s) {
         std::lock_guard<std::mutex> lock(s.mutex);
         py::dict d;
@@ -660,6 +670,7 @@ inline void bind_native_update(py::module_& m) {
         d["ready"] = s.ready; d["done"] = s.done;
         d["demand_copied"] = s.demand_copied; d["failed"] = s.failed;
         d["completed_fastpath_calls"] = s.completed_fastpath_calls;
+        d["staged_calls"] = s.staged_calls;
         return d;
       })
       .def("release_cpu_test", [](NativeParallelState& s) {
@@ -668,7 +679,9 @@ inline void bind_native_update(py::module_& m) {
         s.changed.notify_all();
       });
   m.def("link_native_parallel_tasks", [](py::capsule pf, py::capsule demand, bool hold_cpu_test,
-                                         bool completed_fastpath, bool reuse_plan) {
+                                         bool completed_fastpath, bool reuse_plan, bool stage_demand_copy) {
+    if (stage_demand_copy && !completed_fastpath)
+      throw std::invalid_argument("stage_demand_copy requires completed_fastpath");
     if (reuse_plan && !completed_fastpath)
       throw std::invalid_argument("reuse_plan requires completed_fastpath");
     auto get = [](py::capsule c) {
@@ -692,10 +705,12 @@ inline void bind_native_update(py::module_& m) {
     state->hold_for_cpu_test = hold_cpu_test;
     state->completed_fastpath = completed_fastpath;
     state->reuse_plan = reuse_plan;
+    state->stage_demand_copy = stage_demand_copy;
     p->parallel = d->parallel = state;
     return state;
   }, py::arg("prefetch"), py::arg("demand"), py::arg("hold_cpu_test") = false,
-     py::arg("completed_fastpath") = false, py::arg("reuse_plan") = false);
+     py::arg("completed_fastpath") = false, py::arg("reuse_plan") = false,
+     py::arg("stage_demand_copy") = false);
   m.def("native_update_task", [](std::shared_ptr<Policy> policy, std::shared_ptr<NativeTransfers> table,
                                  Id layer, py::array ids, py::object scores, py::array mapping,
                                  bool prefetch, Id cap, py::object owners) {

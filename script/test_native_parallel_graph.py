@@ -12,7 +12,9 @@ from pathlib import Path
 STALE_MAPPING = -777
 
 
-def run(path, completion_mode="stream_sync", completed_fastpath=False, reuse_plan=False):
+def run(path, completion_mode="stream_sync", completed_fastpath=False, reuse_plan=False, stage_copy=False):
+    if stage_copy and not completed_fastpath:
+        raise ValueError("--stage-copy requires --completed-fastpath")
     if reuse_plan and not completed_fastpath:
         raise ValueError("--reuse-plan requires --completed-fastpath")
 
@@ -85,7 +87,11 @@ def run(path, completion_mode="stream_sync", completed_fastpath=False, reuse_pla
     link_options = [False, True] if completed_fastpath else []
     if reuse_plan:
         link_options.append(True)
+    if stage_copy:
+        link_options = [False, True, reuse_plan, True]
     pair = native.link_native_parallel_tasks(*tasks, *link_options)
+    if stage_copy and not pair.stage_demand_copy:
+        raise RuntimeError("staged submission missing")
     if reuse_plan and not pair.reuse_plan:
         raise RuntimeError("native pair did not enable plan reuse")
     sessions, aliases, dones, errors = [], [], [], []
@@ -154,7 +160,7 @@ def run(path, completion_mode="stream_sync", completed_fastpath=False, reuse_pla
     with torch.npu.graph(graph, stream=compute):
         # Keep the original forced-completion test. Reuse also tests the real
         # order on replay, where demand can arrive while prefetch is in flight.
-        enqueue(force_completed=completed_fastpath and not reuse_plan)
+        enqueue(force_completed=completed_fastpath and not (reuse_plan or stage_copy))
     compute.synchronize()
     if pair.status()["consumed"] != 1:
         raise RuntimeError("capture unexpectedly executed the pair")
@@ -193,7 +199,7 @@ def run(path, completion_mode="stream_sync", completed_fastpath=False, reuse_pla
             torch.testing.assert_close(destination[slot].cpu(), source[expert], rtol=0, atol=0)
             torch.testing.assert_close(target_scales[slot].cpu(), scales[expert], rtol=0, atol=0)
     graph.reset()
-    if completed_fastpath and not reuse_plan and pair.status()["completed_fastpath_calls"] != 13:
+    if completed_fastpath and not (reuse_plan or stage_copy) and pair.status()["completed_fastpath_calls"] != 13:
         raise RuntimeError("completed-prefetch fast path was not exercised on every test replay")
     for session in sessions:
         session.end_device_access(stream_synchronized=True)
@@ -211,9 +217,10 @@ if __name__ == "__main__":
     parser.add_argument("--completion-mode", choices=("stream_sync", "stream_query"), default="stream_sync")
     parser.add_argument("--completed-fastpath", action="store_true")
     parser.add_argument("--reuse-plan", action="store_true")
+    parser.add_argument("--stage-copy", action="store_true")
     args = parser.parse_args()
     try:
-        run(args.library, args.completion_mode, args.completed_fastpath, args.reuse_plan)
+        run(args.library, args.completion_mode, args.completed_fastpath, args.reuse_plan, args.stage_copy)
     except BaseException:
         traceback.print_exc()
         sys.stdout.flush()

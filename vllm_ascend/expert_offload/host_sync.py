@@ -752,9 +752,15 @@ class MteHostDispatcher:
                 extra = (False, True) if getattr(native, "completed_fastpath", False) else ()
                 if getattr(native, "reuse_plan", False):
                     extra = (False, True, True)
-                self.parallel_pairs.append(
-                    native.native.link_native_parallel_tasks(self.parallel_prefetch_task, task, *extra)
-                )
+                staged = getattr(native, "stage_copy", False)
+                if staged:
+                    extra = (False, True, native.reuse_plan, True)
+                pair = native.native.link_native_parallel_tasks(self.parallel_prefetch_task, task, *extra)
+                if staged and not pair.stage_demand_copy:
+                    raise RuntimeError("paired demand submission gate was not enabled")
+                self.parallel_pairs.append(pair)
+                if staged and len(self.parallel_pairs) == 1:
+                    print("[MOE-NATIVE] STAGED_DEMAND_COPY=True", flush=True)
                 self.parallel_prefetch_task = None
             self.native_tasks[slot] = task
             if self.pipeline is not None:

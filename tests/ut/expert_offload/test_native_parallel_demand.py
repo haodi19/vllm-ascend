@@ -20,7 +20,7 @@ class ParallelDemand(unittest.TestCase):
     completed_fastpath = False
     reuse_plan = False
 
-    def fixture(self, demand=(4, 5), prefetch=(4,), cap=1, hold=True, prefetch_scores=None):
+    def fixture(self, demand=(4, 5), prefetch=(4,), cap=1, hold=True, prefetch_scores=None, staged=False):
         self.policy = lrc.Policy(1, 8, 32, 0.9, 1.0, 0.5, 0.3, 0.01, True)
         self.source = np.arange(8 * 16, dtype=np.uint8).reshape(8, 16)
         self.destination = self.source[:4].copy()
@@ -54,6 +54,8 @@ class ParallelDemand(unittest.TestCase):
             )
         # Keep exercising the original four-argument binding in the reference variants.
         extra = (True,) if self.reuse_plan else ()
+        if staged:
+            extra = (self.reuse_plan, True)
         self.state = lrc.link_native_parallel_tasks(*self.tasks, hold, self.completed_fastpath, *extra)
         self.errors = []
         self.threads = []
@@ -162,6 +164,38 @@ class ParallelDemand(unittest.TestCase):
 
 class CompletedFastPath(ParallelDemand):
     completed_fastpath = True
+
+    def test_staged_plan_finishes_before_copy_but_does_not_write_early(self):
+        self.fixture(staged=True)
+        self.assertTrue(self.state.stage_demand_copy)
+        self.start(1)
+        self.start(0)
+        self.until(lambda: self.state.status()["staged_calls"] == 1)
+        self.assertEqual(self.policy.step(0), 1)
+        self.assertFalse(self.state.status()["demand_copied"])
+        np.testing.assert_array_equal(self.destination, self.source[:4])
+        self.state.release_cpu_test()
+        self.until(lambda: self.state.status()["consumed"] == 1)
+        self.assertFalse(self.errors)
+        self.assert_weights()
+        self.mapping[:] = self.demand_mapping
+        lrc.run_native_update_for_test(self.tasks[0])
+        lrc.run_native_update_for_test(self.tasks[1])
+        self.assert_weights()
+        self.assertEqual(self.state.status()["staged_calls"], 1)
+        self.assertEqual(self.state.status()["completed_fastpath_calls"], 1)
+
+    def test_staged_zero_new_demand_copies_still_waits_for_prefetch(self):
+        self.fixture(staged=True, demand=(4,))
+        self.start(0)
+        demand = self.start(1)
+        self.until(lambda: self.state.status()["demand_copied"])
+        self.assertEqual(self.state.status()["staged_calls"], 0)
+        self.assertTrue(demand.is_alive())
+        self.state.release_cpu_test()
+        self.until(lambda: self.state.status()["consumed"] == 1)
+        self.assertFalse(self.errors)
+        self.assert_weights()
 
     def test_done_fastpath_matches_original_across_changing_cache(self):
         rng = np.random.default_rng(721)

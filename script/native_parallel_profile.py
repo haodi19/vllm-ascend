@@ -155,6 +155,7 @@ def render_parallel(data):
             "synchronize",
             "prefetch_plan_wait",
             "prefetch_slot_wait",
+            "prefetch_copy_gate",
             "prefetch_dependency_wait",
         ):
             lines.append(f"| {name} | {stat['count']} | {stat['mean_us']} |")

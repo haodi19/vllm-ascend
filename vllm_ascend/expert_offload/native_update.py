@@ -37,6 +37,14 @@ def validate_native_update_config(config):
     reuse_plan = config.get("native_parallel_reuse_plan", False)
     if type(reuse_plan) is not bool or (reuse_plan and not completed_fastpath):
         raise ValueError("native_parallel_reuse_plan requires native_parallel_completed_fastpath")
+    stage_copy = config.get("native_parallel_stage_copy", False)
+    if type(stage_copy) is not bool or (stage_copy and not completed_fastpath):
+        raise ValueError("native_parallel_stage_copy requires native_parallel_completed_fastpath")
+    router_scores = config.get("native_prefetch_router_scores", False)
+    if type(router_scores) is not bool or (
+        router_scores and (not completed_fastpath or config.get("expert_prefetch_tokens", 1) < 2)
+    ):
+        raise ValueError("native_prefetch_router_scores requires parallel native multi-row prediction")
     if demand_cpu >= 0 and (not parallel or mode != "native"):
         raise ValueError("host_sync_demand_cpu requires parallel native demand")
     if demand_cpu >= 0 and demand_cpu == worker_cpu:
@@ -220,6 +228,9 @@ class NativeUpdateRuntime:
         ):
             raise RuntimeError("rebuild lrc_policy for completed-prefetch fast path")
         self.reuse_plan = getattr(manager.offload_config, "native_parallel_reuse_plan", False)
+        self.stage_copy = getattr(manager.offload_config, "native_parallel_stage_copy", False)
+        if self.stage_copy and not hasattr(self.native.NativeParallelState, "stage_demand_copy"):
+            raise RuntimeError("rebuild lrc_policy for staged parallel submission")
         if self.reuse_plan and not hasattr(self.native.NativeParallelState, "reuse_plan"):
             raise RuntimeError("rebuild lrc_policy for parallel prefetch plan reuse")
         self.reference_serial = getattr(manager.offload_config, "native_reference_serial", False)

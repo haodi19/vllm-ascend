@@ -1024,6 +1024,8 @@ class ExpertOffloadConfig:
         "native_parallel_demand": False,  # Native graph: publish demand before prefetch joins; reserve in-flight slots.
         "native_parallel_completed_fastpath": False,  # Parallel native: skip in-flight slot checks if prefetch is done.
         "native_parallel_reuse_plan": False,  # Paired native demand: reuse the current prefetch mapping and residents.
+        "native_parallel_stage_copy": False,  # Plan in parallel, wait for prefetch before submitting demand misses.
+        "native_prefetch_router_scores": False,  # Rank learned-layer predictions with target gate activation and bias.
         "host_update_backend": "python",  # python / native / native_full / native_pipeline
         # MTE load submission; ordinary is the validated late-wait experiment baseline.
         # ordinary selects torch_npu.npu.Stream; completion waits remain mandatory.

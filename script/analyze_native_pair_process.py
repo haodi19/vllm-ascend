@@ -14,9 +14,11 @@ from analyze_callback_gaps import MAX_INTERVALS, events, fields
 SCHEMA = 4
 FILENAME = "pair_process.json"
 MARKER = "\nNATIVE_PAIR_PROCESS\n"
+MULTI_ABLATIONS = ("router", "staged", "router_staged")
 PARALLEL_TRIALS = {
     **{f"parallel{cap}_{mode}": (cap, mode) for cap in (1, 2, 3) for mode in ("lean", "multi", "both")},
     **{f"prefetch{cap}_multi": (cap, "serial_multi") for cap in (1, 2, 3)},
+    **{f"parallel{cap}_{mode}": (cap, mode) for cap in (2, 3) for mode in MULTI_ABLATIONS},
 }
 VARIANTS = (
     "baseline",
@@ -51,6 +53,10 @@ TRIAL_COMPARISONS = tuple(
         ("baseline" if cap == 1 else f"prefetch{cap}", f"parallel{cap}_both"),
         ("baseline" if cap == 1 else f"prefetch{cap}", f"prefetch{cap}_multi"),
         (f"prefetch{cap}_multi", f"parallel{cap}_multi"),
+        (f"parallel{cap}_multi", f"parallel{cap}_router"),
+        (f"parallel{cap}_multi", f"parallel{cap}_staged"),
+        (f"parallel{cap}_router", f"parallel{cap}_router_staged"),
+        (f"parallel{cap}_staged", f"parallel{cap}_router_staged"),
     )
 )
 STAGES = (
@@ -62,6 +68,7 @@ STAGES = (
     "prefetch_plan_wait",
     "prefetch_dependency_wait",
     "prefetch_slot_wait",
+    "prefetch_copy_gate",
     "completion_evidence",
 )
 HOST_COST_PARTS = (
@@ -264,6 +271,14 @@ def host_cost(record):
         )
         parallel = host["meta"].get("parallel") == "1" or "parallel_execution" in record
         reactive = host["meta"]["kind"] == "reactive"
+        gate = record.get("prefetch_copy_gate")
+        if gate:
+            if not (
+                parallel and reactive and gate["tid"] == host["tid"]
+                and host["start"] <= gate["start"] <= gate["end"] <= submit["start"]
+            ):
+                raise ValueError("invalid demand copy gate")
+            cost["copy_gate"] = float(gate["end"] - gate["start"])
         for name, stage, lo, hi in (
             ("plan_range", "prefetch_plan_wait", host["start"], submit["start"]),
             ("dependency_range", "prefetch_dependency_wait", sync["end"], host["end"]),

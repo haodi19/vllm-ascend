@@ -10,10 +10,11 @@ from pathlib import Path
 from statistics import fmean
 
 from analyze_callback_gaps import events
-from analyze_native_pair_process import DECOMPOSITION_TOLERANCE_US, FILENAME, SCHEMA, analyze, work_key
+from analyze_native_pair_process import DECOMPOSITION_TOLERANCE_US, FILENAME, MULTI_ABLATIONS, SCHEMA, analyze, work_key
 
 CAPS = (1, 2, 3)
 MODES = ("serial", "serial_multi", "fast", "lean", "multi", "both")
+MULTI_MODES = ("multi", "both", "serial_multi", *MULTI_ABLATIONS)
 MULTI_ROWS = 3
 MIB = 1024**2
 MARKER = "NATIVE_PARALLEL_GAIN"
@@ -65,7 +66,7 @@ def load_case(folder, timing_folder, tokens, mode, *, cache_only):
         result = read(saved)
         if result.get("output_match") is False or result.get("requests") not in (None, len(result["stream_samples"])):
             raise ValueError("正式计时不完整或输出不一致")
-        if mode in ("lean", "multi", "both", "serial_multi") and result.get("parallel_trial") != mode:
+        if mode in ("lean", *MULTI_MODES) and result.get("parallel_trial") != mode:
             raise ValueError("正式计时未确认本组优化配置")
         timed = result["stream_samples"]
         if not timed or any((s["digest"], s["usage"]) != output for s in timed):
@@ -235,7 +236,10 @@ def contrasts(available):
             work.append((serial, lean))
         routes.extend([(serial, fast), (fast, multi), (lean, both), (fast, both), (serial, both)])
         routes.extend([(serial, serial_multi), (serial_multi, multi)])
-    for mode in MODES:
+        router, staged, both_new = (case_name(cap, m) for m in MULTI_ABLATIONS)
+        work.extend([(multi, staged), (router, both_new), (serial_multi, staged)])
+        routes.extend([(multi, router), (staged, both_new), (multi, staged), (router, both_new)])
+    for mode in (*MODES, *MULTI_ABLATIONS):
         names = [name for cap in CAPS if (name := case_name(cap, mode)) in available]
         routes.extend(zip(names, names[1:]))
     return [[(a, b) for a, b in comparisons if a in available and b in available] for comparisons in (work, routes)]
@@ -271,7 +275,7 @@ def render_suite(root, *, tokens=128, baseline_source=None, cache_only=True):
     directory = Path(root) / f"token{tokens}"
     cases, notes = {}, []
     for cap in CAPS:
-        for mode in MODES:
+        for mode in (*MODES, *MULTI_ABLATIONS):
             name = case_name(cap, mode)
             original = folder = directory / name
             if name == "baseline" and baseline_source:
@@ -284,11 +288,19 @@ def render_suite(root, *, tokens=128, baseline_source=None, cache_only=True):
                 pairs = case["pairs"]
                 if any(len(p["prefetch_loaded"]) > cap for p in pairs):
                     raise ValueError("实测预取加载超过组名上限")
-                limit = MULTI_ROWS if mode in ("multi", "both", "serial_multi") else 1
+                limit = MULTI_ROWS if mode in MULTI_MODES else 1
                 if any(
                     not p.get("demand_rows") or p.get("prefetch_rows") != min(limit, p["demand_rows"]) for p in pairs
                 ):
                     notes.append(f"ROWS_CHECK {name} 预取行数与预期不符或缺失，请核对。")
+                if mode in MULTI_ABLATIONS and mode.endswith("staged"):
+                    if any(early_submission(p) is not False for p in pairs):
+                        raise ValueError("错开传输组提前提交或缺少提交时间")
+                    gates = [p["demand_cost"]["copy_gate"] for p in pairs if "copy_gate" in p["demand_cost"]]
+                    notes.append(
+                        f"COPY_GATE {name} 等待预取 {len(gates)}/{len(pairs)}，"
+                        f"全样本平均等待 {sum(gates) / len(pairs):.3f} μs，已计入按需提交前。"
+                    )
                 if case["excluded"].get("unpaired_prefetch"):
                     notes.append(f"PARTIAL {name} 剔除了数量不一致的层 {case['excluded']}")
                 cases[name] = case

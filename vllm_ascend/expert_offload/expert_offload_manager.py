@@ -27,6 +27,7 @@ from vllm_ascend.expert_offload.h2d_transfer import (
 )
 from vllm_ascend.expert_offload.lrc_policy import LRCExpertCachePolicy, create_lrc_policy
 from vllm_ascend.ops.fused_moe.experts_selector import (
+    _expert_routing_scores,
     commit_expert_substitutions,
     maybe_prune_topk_experts,
     plan_expert_substitutions,
@@ -167,6 +168,16 @@ class ExpertOffloadManager:
         self.prefetch_topk = max(1, min(self.topk, self.expert_prefetch_num))
         # How many tokens to predict from
         self.prefetch_tokens = max(1, self.offload_config.expert_prefetch_tokens)
+        self._prediction_scoring = None
+        self._reported_prediction_scoring = False
+        if getattr(self.offload_config, "native_prefetch_router_scores", False):
+            cfg = _tc if _tc is not None and hasattr(_tc, "scoring_func") else _hf
+            scoring = getattr(cfg, "scoring_func", "softmax")
+            if scoring not in ("sqrtsoftplus", "sigmoid", "softmax") or (
+                getattr(cfg, "n_group", 1) != 1 or getattr(cfg, "topk_group", 1) != 1
+            ):
+                raise ValueError("native router prediction requires a supported single-group gate")
+            self._prediction_scoring = scoring
 
         # CPU weight buffers (post-transpose format, matching device after
         # process_weights_after_loading):
@@ -3596,8 +3607,8 @@ class ExpertOffloadManager:
         Two paths:
         - Hash-routed layers (first num_hash_layers): experts come from the
           tid2eid table indexed by token id (deterministic, 100% accurate).
-        - Learned layers (the rest): softmax + topk on the gate logits of the
-          first `expert_prefetch_tokens` token rows.
+        - Learned layers: softmax + topk by default. The optional native
+          graph trial uses the target gate's activation and correction bias.
 
         Args:
             layer_idx: Current layer index.
@@ -3669,6 +3680,19 @@ class ExpertOffloadManager:
         # On-device prediction: [n_tok, hidden_dim] x [n_experts, hidden_dim]
         n_tok = min(self.prefetch_tokens, hidden_states.shape[0])
         router_logits = F.linear(hidden_states[:n_tok].float(), gate_w)
+        scoring = getattr(self, "_prediction_scoring", None)
+        if scoring and _EXTRA_CTX.capturing:
+            # Use the corrected score only for selecting and ranking speculative
+            # copies. Neither the demand IDs nor the actual MoE weights change.
+            bias = getattr(next_layer.gate, "e_score_correction_bias", None)
+            if bias is None or bias.shape != (router_logits.shape[-1],) or bias.device != router_logits.device:
+                raise ValueError("missing or incompatible target gate correction bias")
+            scores = _expert_routing_scores(router_logits, scoring)
+            selected = (scores + bias.float().unsqueeze(0)).topk(self.topk, dim=-1)
+            if not self._reported_prediction_scoring:
+                print(f"[MOE-NATIVE] PREDICTION_ROUTER={scoring} BIAS=True", flush=True)
+                self._reported_prediction_scoring = True
+            return selected.values, selected.indices
         probs = router_logits.softmax(dim=-1)
         topk_weights, topk_ids = probs.topk(self.topk, dim=-1)
         return topk_weights, topk_ids

@@ -48,7 +48,9 @@ from summarize_native_moe_results import SUMMARY_HEADER, rebuild, write_summary
 ROOT = Path(__file__).resolve().parents[1]
 PORT_RELEASE_TIMEOUT = 10
 PORT_POLL_INTERVAL = 0.2
-PARALLEL_TRIAL_MODES = ("lean", "multi", "both", "serial_multi")
+ROUTER_TRIALS = ("router", "router_staged")
+STAGED_TRIALS = ("staged", "router_staged")
+PARALLEL_TRIAL_MODES = ("lean", "multi", "both", "serial_multi", "router", "staged", "router_staged")
 # One input token plus up to two MTP candidates in the test_graph2 decode graph.
 PREDICTION_ROWS = 3
 
@@ -379,12 +381,16 @@ def stop_process_group(proc):
 
 def verify_parallel_trial(trial, service_log):
     reuse = trial in ("lean", "both")
-    rows = PREDICTION_ROWS if trial in ("multi", "both") else 1
+    rows = PREDICTION_ROWS if trial in ("multi", "both", *ROUTER_TRIALS, "staged") else 1
     expected = f"[MOE-NATIVE] PARALLEL_REUSE_PLAN={reuse} PREDICTION_ROWS={rows}"
     if trial == "serial_multi":
         expected = f"[MOE-NATIVE] SERIAL_PREDICTION_ROWS={PREDICTION_ROWS}"
     if not any(line.rstrip().endswith(expected) for line in service_log.splitlines()):
         raise RuntimeError(f"parallel trial not confirmed in service log: {expected}")
+    if ("[MOE-NATIVE] STAGED_DEMAND_COPY=True" in service_log) != (trial in STAGED_TRIALS):
+        raise RuntimeError("unexpected or missing staged copy gate in captured graph")
+    if ("[MOE-NATIVE] PREDICTION_ROUTER=" in service_log) != (trial in ROUTER_TRIALS):
+        raise RuntimeError("unexpected or missing router prediction in captured graph")
 
 
 def service_command(
@@ -466,8 +472,12 @@ def service_command(
             raise ValueError("parallel trial requires the completed-prefetch fast path")
         if parallel_trial in ("lean", "both"):
             offload["native_parallel_reuse_plan"] = True
-        if parallel_trial in ("multi", "both"):
+        if parallel_trial in ("multi", "both", *ROUTER_TRIALS, "staged"):
             offload["expert_prefetch_tokens"] = PREDICTION_ROWS
+        if parallel_trial in ROUTER_TRIALS:
+            offload["native_prefetch_router_scores"] = True
+        if parallel_trial in STAGED_TRIALS:
+            offload["native_parallel_stage_copy"] = True
     if completion_mode not in ("stream_sync", "stream_query") or (
         completion_mode != "stream_sync" and (case != "native" or reference_serial)
     ):
@@ -715,6 +725,7 @@ def main():
                     args.completion_mode,
                     *(["--completed-fastpath"] if args.parallel_completed_fastpath else []),
                     *(["--reuse-plan"] if args.parallel_trial in ("lean", "both") else []),
+                    *(["--stage-copy"] if args.parallel_trial in STAGED_TRIALS else []),
                 ],
             )
         elif args.completion_mode != "stream_sync":

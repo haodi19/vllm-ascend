@@ -13,6 +13,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import torch
+import torch.nn.functional as F
+
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "script"))
 from native_parallel_profile import analyze_parallel, host_pairs  # noqa: E402
@@ -26,6 +29,53 @@ spec.loader.exec_module(runtime)
 
 
 class ParallelIntegration(unittest.TestCase):
+    def test_target_router_scores_change_only_learned_graph_predictions(self):
+        tree = ast.parse((ROOT / "vllm_ascend/expert_offload/expert_offload_manager.py").read_text(encoding="utf-8"))
+        method = next(
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef) and node.name == "predict_next_layer_experts_npu"
+        )
+        context = SimpleNamespace(capturing=True)
+        namespace = dict(
+            torch=torch, F=F, _EXTRA_CTX=context,
+            get_forward_context=lambda: SimpleNamespace(input_ids=torch.tensor([0, 1, 1])),
+        )
+        selector = ast.parse((ROOT / "vllm_ascend/ops/fused_moe/experts_selector.py").read_text(encoding="utf-8"))
+        scoring = next(
+            f for f in selector.body if isinstance(f, ast.FunctionDef) and f.name == "_expert_routing_scores"
+        )
+        exec(compile(ast.Module(body=[scoring, method], type_ignores=[]), "predict", "exec"), namespace)
+        predict = namespace[method.name]
+        hidden = torch.tensor([[1.0, 0.5, -0.5], [0.3, 0.8, 0.1], [0.9, 0.4, 0.0]])
+        bias = torch.tensor([0.0, 0.0, 2.0])
+        gate = SimpleNamespace(e_score_correction_bias=bias, tid2eid=None)
+        manager = SimpleNamespace(
+            moe_layers=[None, SimpleNamespace(gate=gate)], _gate_weights_npu=[None, torch.eye(3)],
+            prefetch_tokens=3, topk=2, _reported_prediction_scoring=False,
+        )
+        original = predict(manager, 0, hidden)
+        torch.testing.assert_close(original, tuple(hidden.softmax(dim=-1).topk(2)))
+        for method, scores in (
+            ("sqrtsoftplus", F.softplus(hidden).sqrt()),
+            ("sigmoid", hidden.sigmoid()),
+            ("softmax", hidden.softmax(dim=-1)),
+        ):
+            manager._prediction_scoring = method
+            result = predict(manager, 0, hidden)
+            torch.testing.assert_close(result, tuple((scores + bias).topk(2)))
+            self.assertEqual(result[1][:, 0].tolist(), [2, 2, 2])
+        self.assertTrue(manager._reported_prediction_scoring)
+        context.capturing = False
+        torch.testing.assert_close(predict(manager, 0, hidden), original)
+        context.capturing = True
+        gate.e_score_correction_bias = None
+        with self.assertRaisesRegex(ValueError, "bias"):
+            predict(manager, 0, hidden)
+        gate.tid2eid = torch.tensor([[1, 2], [0, 2]])
+        weights, experts = predict(manager, 0, hidden[:2])
+        torch.testing.assert_close(experts, gate.tid2eid)
+        torch.testing.assert_close(weights, torch.full((2, 2), 0.5))
+
     def test_completed_fastpath_is_opt_in_and_rejects_serial(self):
         from run_native_moe_compare import service_command
 
@@ -71,9 +121,14 @@ class ParallelIntegration(unittest.TestCase):
         method = next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == "_publish_task")
         namespace = {}
         exec(compile(ast.Module(body=[method], type_ignores=[]), "publish_task", "exec"), namespace)
-        for fast, reuse, extra in ((False, False, ()), (True, False, (False, True)), (True, True, (False, True, True))):
-            with self.subTest(fast=fast, reuse=reuse):
-                native = Mock(parallel_demand=True, completed_fastpath=fast, reuse_plan=reuse)
+        for fast, reuse, staged, extra in (
+            (False, False, False, ()),
+            (True, False, False, (False, True)),
+            (True, True, False, (False, True, True)),
+            (True, False, True, (False, True, False, True)),
+        ):
+            with self.subTest(fast=fast, reuse=reuse, staged=staged):
+                native = Mock(parallel_demand=True, completed_fastpath=fast, reuse_plan=reuse, stage_copy=staged)
                 native.task.return_value = "demand"
                 dispatcher = Mock(
                     manager=SimpleNamespace(_native_update=native),
@@ -98,6 +153,40 @@ class ParallelIntegration(unittest.TestCase):
                 native.native.link_native_parallel_tasks.assert_called_once_with("prefetch", "demand", *extra)
                 self.assertIsNone(dispatcher.parallel_prefetch_task)
                 self.assertEqual(len(dispatcher.parallel_pairs), 1)
+
+    def test_multirow_ablations(self):
+        from run_native_moe_compare import service_command, verify_parallel_trial
+
+        source = (ROOT / "script/test_graph2.sh").read_text(encoding="utf-8")
+        args = SimpleNamespace(npu=3, host_cpus="63,62", test_script="test.sh", port=8156, timing_port=18156)
+        for mode in ("multi", "router", "staged", "router_staged"):
+            for cap in (2, 3):
+                cmd = command(args, 128, f"parallel{cap}_{mode}", Path("out"))
+                trial = cmd[cmd.index("--parallel-trial") + 1]
+                self.assertEqual(trial, mode)
+                self.assertIn("--parallel-completed-fastpath", cmd)
+                self.assertIn("--parallel-demand", cmd)
+                config = service_command(
+                    source, "native", Path("test.so"), args.port, prefetch_experts=cap,
+                    parallel_demand=True, completed_fastpath=True, parallel_trial=trial,
+                )
+                cfg = json.loads(config[config.index("--additional-config") + 1])["expert_offload_config"]
+                runtime.validate_native_update_config(cfg)
+                self.assertEqual(cfg["expert_prefetch_tokens"], 3)
+                self.assertEqual(cfg["expert_prefetch_num"], cap)
+                self.assertEqual(cfg.get("native_prefetch_router_scores", False), "router" in trial)
+                self.assertEqual(cfg.get("native_parallel_stage_copy", False), "staged" in trial)
+                log = "[MOE-NATIVE] PARALLEL_REUSE_PLAN=False PREDICTION_ROWS=3"
+                if mode != "multi":
+                    with self.assertRaises(RuntimeError):
+                        verify_parallel_trial(trial, log)
+                    with self.assertRaises(ValueError):
+                        runtime.validate_native_update_config(dict(cfg, native_parallel_completed_fastpath=False))
+                if "router" in mode:
+                    log += "\n[MOE-NATIVE] PREDICTION_ROUTER=sqrtsoftplus BIAS=True"
+                if "staged" in mode:
+                    log += "\n[MOE-NATIVE] STAGED_DEMAND_COPY=True"
+                verify_parallel_trial(trial, log)
 
     def test_parallel_binding_launch_and_validation(self):
         from run_native_moe_compare import service_command

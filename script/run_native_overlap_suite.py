@@ -175,6 +175,11 @@ def summarize(root):
     for tokens in (5, 128):
         if any((root / f"token{tokens}" / name).is_dir() for name in PARALLEL_TRIALS):
             sections.append("\n_lean 复用规划，_multi 最多用三行预测，_both 同时开启。prefetch 开头为串行。\n")
+            if any(
+                name.endswith(("_router", "_staged")) and (root / f"token{tokens}" / name).is_dir()
+                for name in PARALLEL_TRIALS
+            ):
+                sections.append("_router 使用目标门控打分，_staged 保留提前规划并错开传输，两者均沿用三行预测。\n")
             sections.append(render_gain(root, tokens=tokens) + "\n")
     (root / "summary.txt").write_text("\n".join(sections), encoding="utf-8")
     return comparable

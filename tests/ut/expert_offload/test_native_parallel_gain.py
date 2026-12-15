@@ -55,6 +55,22 @@ def save_case(folder, p, *, count=2, digest="abc"):
 
 
 class TestParallelGain(unittest.TestCase):
+    def test_new_multi_modes_compare_one_change_and_validate_submission(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for mode in ("multi", "staged", "router", "router_staged"):
+                start = 5 if mode in ("multi", "router_staged") else 9
+                p = pair(start, prefetch_rows=3, completed_fastpath="0")
+                if mode == "staged":
+                    p["demand_cost"]["copy_gate"] = 1.25
+                save_case(root / f"token128/parallel2_{mode}", p)
+            report = gain.render_suite(root)
+            self.assertIn("COPY_GATE parallel2_staged 等待预取 1/1", report)
+            self.assertIn("UNAVAILABLE parallel2_router_staged", report)
+            self.assertIn("parallel2_multi→parallel2_router", report)
+            self.assertIn("parallel2_multi→parallel2_staged", report)
+            self.assertNotIn("ROWS_CHECK", report)
+
     def test_transfer_overlap_excludes_planning_commit_and_unloaded(self):
         self.assertEqual(gain.transfer_overlap(pair(5)), 2)
         self.assertEqual(gain.transfer_overlap(pair(8)), 0)
