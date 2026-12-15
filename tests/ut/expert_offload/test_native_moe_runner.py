@@ -683,6 +683,30 @@ class NativeRunnerTests(unittest.TestCase):
             run.assert_not_called()
             self.assertIn("Port 8156 is unavailable", (output / "run_details.log").read_text(encoding="utf-8"))
 
+    def test_timed_output_difference_keeps_first_outlier_and_unicode_positions(self):
+        outputs = [("a", {"n": 1}), ("b", {"n": 1}), ("b", {"n": 1})]
+        msg = runner.output_difference(outputs, ["中A", "中AB", "中AB"])
+        self.assertIn("ref_request=2 count=2/3", msg)
+        self.assertIn("text_diff_requests=1", msg)
+        self.assertIn("first_diff_char_1based=3", msg)
+        self.assertNotIn("usage_diff", msg)
+        self.assertNotIn("中A", msg)
+        msg = runner.output_difference(outputs, ["甲", "乙", "乙"])
+        self.assertIn("first_diff_char_1based=1", msg)
+
+    def test_usage_only_mismatch_does_not_claim_text_difference(self):
+        msg = runner.output_difference([("a", {"n": 1}), ("a", {"n": 2})], [])
+        self.assertIn("usage_diff_requests=2", msg)
+        self.assertNotIn("text_diff", msg)
+
+    def test_startup_error_extracts_only_expert_allocation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "inference.log"
+            self.assertEqual(runner.startup_error(log), "")
+            cause = "aclrtMallocHost expert allocation failed: code=207001; bytes=4194304"
+            log.write_text(f"RuntimeError: {cause} extra details\nEngine core initialization failed")
+            self.assertEqual(runner.startup_error(log), cause)
+
     def test_service_failure_keeps_partial_samples_and_engine_error(self):
         with tempfile.TemporaryDirectory() as directory:
             log = Path(directory) / "python.log"

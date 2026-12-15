@@ -18,7 +18,7 @@ MAX_SSE_ERROR_CHARS = 2048
 MAX_CLOCK_DRIFT_US = 10000
 
 
-def decode_sse(response, started_ns, *, clock=time.perf_counter_ns, timeout=300):
+def decode_sse(response, started_ns, *, clock=time.perf_counter_ns, timeout=300, text_sink=None):
     """Timestamp each complete SSE event; chunks are not assumed to be tokens."""
     parts, data = [], []
     usage = None
@@ -75,6 +75,9 @@ def decode_sse(response, started_ns, *, clock=time.perf_counter_ns, timeout=300)
         raise ValueError("stream must include authoritative completion_tokens; chunk count is not token count")
     latency = (last - started_ns) / 1000
     ttft = (first - started_ns) / 1000
+    output = "".join(parts)
+    if text_sink is not None:
+        text_sink(output)
     return dict(
         ttft_us=ttft,
         output_latency_us=latency,
@@ -83,11 +86,11 @@ def decode_sse(response, started_ns, *, clock=time.perf_counter_ns, timeout=300)
         completion_tokens=tokens,
         content_chunks=chunks,
         usage=usage,
-        digest=hashlib.sha256("".join(parts).encode()).hexdigest(),
+        digest=hashlib.sha256(output.encode()).hexdigest(),
     )
 
 
-def streaming_completion(opener, port, payload, *, timeout):
+def streaming_completion(opener, port, payload, *, timeout, text_sink=None):
     body = dict(payload, stream=True, stream_options={"include_usage": True})
     request = urllib.request.Request(
         f"http://127.0.0.1:{port}/v1/completions",
@@ -97,7 +100,7 @@ def streaming_completion(opener, port, payload, *, timeout):
     wall_start = time.time_ns()
     start = time.perf_counter_ns()
     with opener.open(request, timeout=timeout) as response:
-        result = decode_sse(response, start, timeout=timeout)
+        result = decode_sse(response, start, timeout=timeout, text_sink=text_sink)
     end = time.perf_counter_ns()
     wall_end = time.time_ns()
     result.update(

@@ -53,6 +53,15 @@ class TpotTests(unittest.TestCase):
             wall_clock_drift_us=0,
         )
 
+    def test_optional_output_capture_ignores_chunk_boundaries(self):
+        texts = []
+        result = self.module.decode_sse(
+            self.response(text_chunks=("A", "中B")), 0, clock=lambda: 0, text_sink=texts.append
+        )
+        self.assertEqual(texts, ["A中B"])
+        self.assertEqual(result["digest"], self.parse(text_chunks=("A中", "B"))["digest"])
+        self.assertNotIn("A中B", str(result))
+
     def test_empty_prefix_and_usage_tail_not_counted_as_generated_tokens(self):
         result = self.parse()
         self.assertEqual(result["ttft_us"], 4000)

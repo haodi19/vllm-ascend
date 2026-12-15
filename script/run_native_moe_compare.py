@@ -21,6 +21,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from collections import Counter
 from pathlib import Path
 
 from moe_host_affinity import read_host_affinity, resolve_host_cpus
@@ -349,6 +350,37 @@ def continue_profile(args, root, env, report):
         report(timing_row(case, summarize_streams(samples), statistics.mean(s["http_wall_us"] / 1000 for s in samples)))
     profile_cases(args, commands, root, env, report, wait_port_free, stop_process_group, reference)
     return 0
+
+
+def output_difference(outputs, texts):
+    """Compare against the most frequent signature, never accept a partial match or log generated text."""
+    signatures = [(digest, json.dumps(usage, sort_keys=True)) for digest, usage in outputs]
+    reference, count = Counter(signatures).most_common(1)[0]
+    ref = signatures.index(reference)
+    other = next(i for i, sig in enumerate(signatures) if sig != reference)
+    details = [f"ref_request={ref + 1} count={count}/{len(outputs)}", f"other_request={other + 1}"]
+    if len(texts) == len(outputs) and signatures[other][0] != reference[0]:
+        a, b = texts[ref], texts[other]
+        first = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+        details.append(f"first_diff_char_1based={first + 1} lengths={len(a)}/{len(b)}")
+    for field, index in (("text", 0), ("usage", 1)):
+        indices = [str(i + 1) for i, sig in enumerate(signatures) if sig[index] != reference[index]]
+        if indices:
+            details.append(f"{field}_diff_requests={','.join(indices)}")
+    return " ".join(details)
+
+
+def startup_error(log_path):
+    """Preserve the exact expert allocation failure when the engine exits before serving."""
+    try:
+        with log_path.open(encoding="utf-8", errors="replace") as lines:
+            for line in lines:
+                match = re.search(r"aclrtMallocHost expert allocation failed: code=\d+; bytes=\d+", line)
+                if match:
+                    return match.group()
+    except OSError:
+        pass
+    return ""
 
 
 def report_service_failure(case, log_path, samples, completed, proc, exc, report):
@@ -808,7 +840,9 @@ def main():
                     progress = StartupProgress(log_path)
                     while True:
                         if proc.poll() is not None:
-                            raise RuntimeError(f"{case} service exited: {proc.returncode}; see {log_path}")
+                            cause = startup_error(log_path)
+                            detail = f" {cause};" if cause else ""
+                            raise RuntimeError(f"{case} service exited: {proc.returncode};{detail} see {log_path}")
                         try:
                             models = request("/v1/models")
                             if same_service_profile:
@@ -832,7 +866,7 @@ def main():
                     host_affinity = read_host_affinity(log_path, case, host_cpus, parallel_demand=args.parallel_demand)
                     if host_affinity is not None:
                         report(f"HOST_AFFINITY_VERIFIED {case}: {json.dumps(host_affinity)}")
-                    outputs, samples = [], []
+                    outputs, samples, timed_texts = [], [], []
                     body = dict(
                         model=models["data"][0]["id"],
                         prompt="The future of AI is",
@@ -845,7 +879,14 @@ def main():
                         if i == args.warmup_requests and same_service_profile:
                             timing_before = control_request(opener, args.timing_port, "/status")
                             check_timing_status(timing_before, case)
-                        result = streaming_completion(opener, args.port, body, timeout=args.request_timeout)
+                        # Keep text only in memory for this batch. SSE chunk boundaries depend on MTP.
+                        result = streaming_completion(
+                            opener,
+                            args.port,
+                            body,
+                            timeout=args.request_timeout,
+                            text_sink=timed_texts.append if i >= args.warmup_requests and args.parallel_trial else None,
+                        )
                         elapsed = result["http_wall_us"] / 1000
                         if result["usage"]["completion_tokens"] != args.max_tokens:
                             raise RuntimeError("unexpected completion count")
@@ -880,7 +921,9 @@ def main():
                         if case in ("native_full", "native_pipeline"):
                             verify_full_submit(log_path)
                     if any(output != outputs[0] for output in outputs):
-                        raise RuntimeError(f"{case} outputs/usage differ between timed requests")
+                        detail = output_difference(outputs, timed_texts)
+                        raise RuntimeError(f"{case} outputs/usage differ between timed requests: {detail}")
+                    timed_texts.clear()
                     if reference is None:
                         reference = outputs
                     elif outputs != reference:
