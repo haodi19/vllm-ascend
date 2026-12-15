@@ -20,7 +20,17 @@ class ParallelDemand(unittest.TestCase):
     completed_fastpath = False
     reuse_plan = False
 
-    def fixture(self, demand=(4, 5), prefetch=(4,), cap=1, hold=True, prefetch_scores=None, staged=False):
+    def fixture(
+        self,
+        demand=(4, 5),
+        prefetch=(4,),
+        cap=1,
+        hold=True,
+        prefetch_scores=None,
+        staged=False,
+        event=False,
+        vote=False,
+    ):
         self.policy = lrc.Policy(1, 8, 32, 0.9, 1.0, 0.5, 0.3, 0.01, True)
         self.source = np.arange(8 * 16, dtype=np.uint8).reshape(8, 16)
         self.destination = self.source[:4].copy()
@@ -56,6 +66,8 @@ class ParallelDemand(unittest.TestCase):
         extra = (True,) if self.reuse_plan else ()
         if staged:
             extra = (self.reuse_plan, True)
+        if event or vote:
+            extra = (self.reuse_plan, staged, event, vote)
         self.state = lrc.link_native_parallel_tasks(*self.tasks, hold, self.completed_fastpath, *extra)
         self.errors = []
         self.threads = []
@@ -164,6 +176,47 @@ class ParallelDemand(unittest.TestCase):
 
 class CompletedFastPath(ParallelDemand):
     completed_fastpath = True
+
+    def test_event_gates_demand_until_record_and_skips_empty_prefetch(self):
+        self.fixture(event=True)
+        self.assertTrue(self.state.device_ordered)
+        self.start(1)
+        self.start(0)
+        self.until(lambda: self.policy.step(0) == 1)
+        self.assertFalse(self.state.status()["demand_copied"])
+        np.testing.assert_array_equal(self.destination, self.source[:4])
+        self.state.release_cpu_test()
+        self.until(lambda: self.state.status()["consumed"] == 1)
+        self.assertFalse(self.errors)
+        self.assert_weights()
+        self.mapping[:] = self.demand_mapping
+        for task in self.tasks:
+            lrc.run_native_update_for_test(task)
+        self.assertEqual(self.state.status()["event_waits"], 1)
+        self.assert_weights()
+
+    def test_event_consumed_even_when_demand_has_no_new_copy(self):
+        self.fixture(demand=(4,), hold=False, event=True)
+        for task in self.tasks:
+            lrc.run_native_update_for_test(task)
+        self.assertEqual(self.state.status()["event_waits"], 1)
+        self.assert_weights()
+
+    def test_third_vote_preserves_first_two_and_counts_distinct_rows(self):
+        for rows, expected in [(((4, 6, 6), (5, 5, 4)), False), (((4, 6, 6), (5, 6, 4)), True)]:
+            with self.subTest(rows=rows):
+                self.fixture(demand=(4, 5, 6), prefetch=rows, hold=False, cap=3, vote=True)
+                lrc.run_native_update_for_test(self.tasks[0])
+                self.assertTrue(np.all(self.mapping[4:6] >= 0))
+                self.assertEqual(self.mapping[6] >= 0, expected)
+                lrc.run_native_update_for_test(self.tasks[1])
+                self.assert_weights()
+
+    def test_invalid_parallel_trials(self):
+        with self.assertRaises(ValueError):
+            self.fixture(staged=True, event=True)
+        with self.assertRaises(ValueError):
+            self.fixture(vote=True, cap=2)
 
     def test_staged_plan_finishes_before_copy_but_does_not_write_early(self):
         self.fixture(staged=True)

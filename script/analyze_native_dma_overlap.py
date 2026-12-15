@@ -307,11 +307,14 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-dir", type=Path, required=True)
     parser.add_argument("--caps", nargs="+", type=int, choices=CAPS, default=CAPS)
-    parser.add_argument("--staged", action="store_true", help="compare parallel early submission with staged copies")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--event", action="store_true", help="compare early submission with device ordering")
+    modes.add_argument("--staged", action="store_true", help="compare parallel early submission with staged copies")
     args = parser.parse_args(argv)
     root = args.run_dir.resolve(strict=True)
     lines, report, failed = list(HEADER), {}, False
-    if not args.staged:
+    target = "event" if args.event else "staged" if args.staged else None
+    if not target:
         lines.extend(prediction_report(root, TOKENS).splitlines())
     for cap in args.caps:
         lines.append(f"\n多行预测，预取上限 {cap}")
@@ -319,12 +322,12 @@ def main(argv=None):
         try:
             cases = []
             groups = (f"prefetch{cap}_multi", f"parallel{cap}_multi")
-            if args.staged:
-                groups = (f"parallel{cap}_multi", f"parallel{cap}_staged")
+            if target:
+                groups = (f"parallel{cap}_multi", f"parallel{cap}_{target}")
             lines.append(" → ".join(groups))
             for group in groups:
                 print(f"READ {group}", flush=True)
-                trial = "staged" if group.endswith("_staged") else None
+                trial = target if group == groups[1] else None
                 folder = root / "token128" / group
                 pairs, output, quality = analyze_case(folder, group.startswith("parallel"), cap, trial)
                 cases.append((pairs, output))
@@ -352,7 +355,7 @@ def main(argv=None):
             failed = True
             report[cap]["error"] = f"{type(exc).__name__}: {exc}"
             lines.append(f"UNAVAILABLE {report[cap]['error']}")
-    summary = root / ("dma_staged.txt" if args.staged else "dma_overlap.txt")
+    summary = root / (f"dma_{target}.txt" if target else "dma_overlap.txt")
     summary.with_suffix(".json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     summary.write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("\n".join(lines), f"SUMMARY_FILE={summary}", sep="\n")

@@ -12,7 +12,19 @@ from pathlib import Path
 STALE_MAPPING = -777
 
 
-def run(path, completion_mode="stream_sync", completed_fastpath=False, reuse_plan=False, stage_copy=False):
+def run(
+    path,
+    completion_mode="stream_sync",
+    completed_fastpath=False,
+    reuse_plan=False,
+    stage_copy=False,
+    device_ordered=False,
+    vote=False,
+):
+    if vote and (stage_copy or device_ordered or not completed_fastpath or reuse_plan):
+        raise ValueError("--vote requires the direct completed-prefetch fast path")
+    if device_ordered and (stage_copy or not completed_fastpath):
+        raise ValueError("--device-ordered requires the fast path without --stage-copy")
     if stage_copy and not completed_fastpath:
         raise ValueError("--stage-copy requires --completed-fastpath")
     if reuse_plan and not completed_fastpath:
@@ -44,6 +56,11 @@ def run(path, completion_mode="stream_sync", completed_fastpath=False, reuse_pla
     device_map = maps[0].to("npu")
 
     def candidates(pf):
+        if vote:
+            a, b = pf
+            c = (b + 1) % len(source)
+            # c has one vote in the warmup and two on selected replays.
+            return [[a, c], [b, c if a != 4 else a], [a, b]]
         if not reuse_plan:
             return [pf]
         # Three speculative rows with repeats and one extra candidate beyond cap=2.
@@ -79,7 +96,7 @@ def run(path, completion_mode="stream_sync", completed_fastpath=False, reuse_pla
             scores.numpy() if i == 0 and scores is not None else None,
             maps[i].numpy(),
             i == 0,
-            2,
+            3 if vote else 2,
             (source, destination, scales, target_scales, ids, maps, scores),
         )
         for i in range(2)
@@ -89,7 +106,15 @@ def run(path, completion_mode="stream_sync", completed_fastpath=False, reuse_pla
         link_options.append(True)
     if stage_copy:
         link_options = [False, True, reuse_plan, True]
+    if device_ordered:
+        link_options = [False, True, reuse_plan, False, True]
+    if vote:
+        link_options = [False, True, False, False, False, True]
     pair = native.link_native_parallel_tasks(*tasks, *link_options)
+    if vote and not pair.vote_third:
+        raise RuntimeError("missing third-candidate voting")
+    if device_ordered and not pair.device_ordered:
+        raise RuntimeError("missing device event ordering")
     if stage_copy and not pair.stage_demand_copy:
         raise RuntimeError("staged submission missing")
     if reuse_plan and not pair.reuse_plan:
@@ -145,6 +170,10 @@ def run(path, completion_mode="stream_sync", completed_fastpath=False, reuse_pla
     with torch.npu.stream(compute):
         enqueue(force_completed=completed_fastpath)
     compute.synchronize()
+    if vote:
+        slot4, slot5, slot6 = maps[0][4:7].tolist()
+        if min(slot4, slot5) < 0 or slot6 != -1:
+            raise RuntimeError("single-row third candidate should have been skipped")
     if reuse_plan:
         if pair.status()["completed_fastpath_calls"] != 1:
             raise RuntimeError("forced completed-prefetch warmup did not use the fast path")
@@ -160,7 +189,7 @@ def run(path, completion_mode="stream_sync", completed_fastpath=False, reuse_pla
     with torch.npu.graph(graph, stream=compute):
         # Keep the original forced-completion test. Reuse also tests the real
         # order on replay, where demand can arrive while prefetch is in flight.
-        enqueue(force_completed=completed_fastpath and not (reuse_plan or stage_copy))
+        enqueue(force_completed=completed_fastpath and not (reuse_plan or stage_copy or device_ordered or vote))
     compute.synchronize()
     if pair.status()["consumed"] != 1:
         raise RuntimeError("capture unexpectedly executed the pair")
@@ -199,7 +228,13 @@ def run(path, completion_mode="stream_sync", completed_fastpath=False, reuse_pla
             torch.testing.assert_close(destination[slot].cpu(), source[expert], rtol=0, atol=0)
             torch.testing.assert_close(target_scales[slot].cpu(), scales[expert], rtol=0, atol=0)
     graph.reset()
-    if completed_fastpath and not (reuse_plan or stage_copy) and pair.status()["completed_fastpath_calls"] != 13:
+    if device_ordered and pair.status()["event_waits"] < 2:
+        raise RuntimeError("device event not reused across replays")
+    if (
+        completed_fastpath
+        and not (reuse_plan or stage_copy or device_ordered or vote)
+        and pair.status()["completed_fastpath_calls"] != 13
+    ):
         raise RuntimeError("completed-prefetch fast path was not exercised on every test replay")
     for session in sessions:
         session.end_device_access(stream_synchronized=True)
@@ -217,10 +252,20 @@ if __name__ == "__main__":
     parser.add_argument("--completion-mode", choices=("stream_sync", "stream_query"), default="stream_sync")
     parser.add_argument("--completed-fastpath", action="store_true")
     parser.add_argument("--reuse-plan", action="store_true")
+    parser.add_argument("--vote", action="store_true")
+    parser.add_argument("--device-ordered", action="store_true")
     parser.add_argument("--stage-copy", action="store_true")
     args = parser.parse_args()
     try:
-        run(args.library, args.completion_mode, args.completed_fastpath, args.reuse_plan, args.stage_copy)
+        run(
+            args.library,
+            args.completion_mode,
+            args.completed_fastpath,
+            args.reuse_plan,
+            args.stage_copy,
+            args.device_ordered,
+            args.vote,
+        )
     except BaseException:
         traceback.print_exc()
         sys.stdout.flush()

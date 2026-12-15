@@ -180,9 +180,49 @@ def summarize(root):
                 for name in PARALLEL_TRIALS
             ):
                 sections.append("_router 使用目标门控打分，_staged 保留提前规划并错开传输，两者均沿用三行预测。\n")
+            if any(
+                name.endswith(("_vote", "_event")) and (root / f"token{tokens}" / name).is_dir()
+                for name in PARALLEL_TRIALS
+            ):
+                sections.append("_event 提前提交，设备按序搬运。_vote 只在至少两行选中第三个缺失专家时预取它。\n")
             sections.append(render_gain(root, tokens=tokens) + "\n")
     (root / "summary.txt").write_text("\n".join(sections), encoding="utf-8")
     return comparable
+
+
+def append_event_diagnosis(root, variants):
+    """Run the device comparison only for requested event/early-submission controls."""
+    caps = [str(cap) for cap in (2, 3) if f"parallel{cap}_event" in variants and f"parallel{cap}_multi" in variants]
+    if not caps:
+        return True
+    print("DEVICE_ORDERED_DMA START", flush=True)
+    try:
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-u",
+                "-B",
+                str(ROOT / "script/analyze_native_dma_overlap.py"),
+                "--run-dir",
+                str(root),
+                "--event",
+                "--caps",
+                *caps,
+            ],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=1800,
+        )
+        text = result.stdout + result.stderr
+        ok = result.returncode == 0
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        text, ok = f"DEVICE_ORDERED_DMA_UNAVAILABLE {exc}", False
+    with (root / "summary.txt").open("a", encoding="utf-8") as report:
+        report.write("\nDEVICE_ORDERED_DMA\n" + text + "\n")
+    print(text, flush=True)
+    return ok
 
 
 def append_completion_diagnosis(root):
@@ -261,6 +301,8 @@ def main():
                     print(f"PAIR_PROCESS_UNAVAILABLE token{tokens}/{variant}: {exc}", flush=True)
             summarize(root)
         failed |= not summarize(root)
+        if 128 in args.tokens:
+            failed |= not append_event_diagnosis(root, args.variant)
         if 128 in args.tokens and any("query" in name for name in args.variant):
             print("COMPLETION_WAIT_DIAGNOSIS START (existing profiles only)", flush=True)
             try:

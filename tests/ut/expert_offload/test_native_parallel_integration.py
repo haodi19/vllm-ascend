@@ -159,16 +159,22 @@ class ParallelIntegration(unittest.TestCase):
 
         source = (ROOT / "script/test_graph2.sh").read_text(encoding="utf-8")
         args = SimpleNamespace(npu=3, host_cpus="63,62", test_script="test.sh", port=8156, timing_port=18156)
-        for mode in ("multi", "router", "staged", "router_staged"):
-            for cap in (2, 3):
+        for mode in ("multi", "router", "staged", "router_staged", "event", "vote"):
+            for cap in (3,) if mode == "vote" else (2, 3):
                 cmd = command(args, 128, f"parallel{cap}_{mode}", Path("out"))
                 trial = cmd[cmd.index("--parallel-trial") + 1]
                 self.assertEqual(trial, mode)
                 self.assertIn("--parallel-completed-fastpath", cmd)
                 self.assertIn("--parallel-demand", cmd)
                 config = service_command(
-                    source, "native", Path("test.so"), args.port, prefetch_experts=cap,
-                    parallel_demand=True, completed_fastpath=True, parallel_trial=trial,
+                    source,
+                    "native",
+                    Path("test.so"),
+                    args.port,
+                    prefetch_experts=cap,
+                    parallel_demand=True,
+                    completed_fastpath=True,
+                    parallel_trial=trial,
                 )
                 cfg = json.loads(config[config.index("--additional-config") + 1])["expert_offload_config"]
                 runtime.validate_native_update_config(cfg)
@@ -186,6 +192,14 @@ class ParallelIntegration(unittest.TestCase):
                     log += "\n[MOE-NATIVE] PREDICTION_ROUTER=sqrtsoftplus BIAS=True"
                 if "staged" in mode:
                     log += "\n[MOE-NATIVE] STAGED_DEMAND_COPY=True"
+                self.assertEqual(cfg.get("native_parallel_device_ordered", False), mode == "event")
+                self.assertEqual(cfg.get("native_parallel_vote_third", False), mode == "vote")
+                if mode == "event":
+                    log += "\n[MOE-NATIVE] DEVICE_ORDERED=True"
+                if mode == "vote":
+                    log += "\n[MOE-NATIVE] VOTE_THIRD=True"
+                    with self.assertRaises(ValueError):
+                        runtime.validate_native_update_config(dict(cfg, expert_prefetch_num=2))
                 verify_parallel_trial(trial, log)
 
     def test_parallel_binding_launch_and_validation(self):

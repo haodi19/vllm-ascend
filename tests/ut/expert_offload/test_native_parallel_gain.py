@@ -55,6 +55,13 @@ def save_case(folder, p, *, count=2, digest="abc"):
 
 
 class TestParallelGain(unittest.TestCase):
+    def test_vote_check(self):
+        keep = pair(prefetch_rows=3, third=2, votes=2, prefetch_loaded=[1, 2, 3])
+        skip = pair(prefetch_rows=3, third=5, votes=1, prefetch_loaded=[1, 3])
+        self.assertIn("未使用 1 次", gain.vote_report([keep, skip]))
+        with self.assertRaises(ValueError):
+            gain.vote_report([dict(skip, votes=3)])
+
     def test_new_multi_modes_compare_one_change_and_validate_submission(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

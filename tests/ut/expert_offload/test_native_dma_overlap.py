@@ -11,9 +11,10 @@ from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "script"))
 dma = importlib.import_module("analyze_native_dma_overlap")
+suite = importlib.import_module("run_native_overlap_suite")
 
 
-def capture(folder, parallel, *, broken_clock=False, demand_copy=True, digest="abc"):
+def capture(folder, parallel, *, broken_clock=False, demand_copy=True, digest="abc", ordered=False):
     native = folder / "native"
     native.mkdir(parents=True)
     trace = folder / "profile/native/trace_view.json"
@@ -44,11 +45,12 @@ def capture(folder, parallel, *, broken_clock=False, demand_copy=True, digest="a
         load = label + f"|requested={requested}|loaded={call}|bytes=100"
         event("moe_offload/expert_load_evidence" + load, start + 24, start + 25, tid=call)
         if parallel and call == 2:
+            label += "|event_wait=1" if ordered else ""
             event("moe_offload/parallel_execution" + label + "|completed_fastpath=0", start + 24, start + 25, tid=call)
     event("MEMCPY_ASYNC", 3, 19, pid=9, tid=17)
     event("TRANSPOSE", 19, 21, pid=9, tid=17)
     if demand_copy:
-        event("MEMCPY_ASYNC", shift + 3, shift + 22, pid=9, tid=19 if parallel else 17)
+        event("MEMCPY_ASYNC", (21 if ordered else shift + 3), shift + 22, pid=9, tid=19 if parallel else 17)
     trace.write_text(json.dumps(records), encoding="utf-8")
     align = dict(
         aligned_trace=str(trace.resolve()),
@@ -69,6 +71,20 @@ def capture(folder, parallel, *, broken_clock=False, demand_copy=True, digest="a
 
 
 class TestNativeDmaOverlap(unittest.TestCase):
+    def test_event_comparison_requires_wait_marker(self):
+        with TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            run = Path(tmp)
+            capture(run / "token128/parallel3_multi", True)
+            capture(run / "token128/parallel3_event", True, ordered=True)
+            self.assertTrue(suite.append_event_diagnosis(run, ["parallel3_multi"]))
+            self.assertFalse((run / "summary.txt").exists())
+            self.assertTrue(suite.append_event_diagnosis(run, ["parallel3_multi", "parallel3_event"]))
+            self.assertIn("parallel3_multi → parallel3_event", (run / "summary.txt").read_text(encoding="utf-8"))
+            result = json.loads((run / "dma_event.json").read_text(encoding="utf-8"))
+            self.assertEqual(result["3"]["matched"]["parallel"]["0"]["copy_overlap"], 0)
+            with self.assertRaisesRegex(ValueError, "设备等待"):
+                dma.analyze_case(run / "token128/parallel3_multi", True, 3, "event")
+
     def test_cli_and_invalid_alignment(self):
         with TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
             run = Path(tmp)

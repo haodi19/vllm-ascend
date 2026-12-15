@@ -14,8 +14,9 @@ from analyze_callback_gaps import MAX_INTERVALS, events, fields
 SCHEMA = 4
 FILENAME = "pair_process.json"
 MARKER = "\nNATIVE_PAIR_PROCESS\n"
-MULTI_ABLATIONS = ("router", "staged", "router_staged")
+MULTI_ABLATIONS = ("router", "staged", "router_staged", "event")
 PARALLEL_TRIALS = {
+    "parallel3_vote": (3, "vote"),
     **{f"parallel{cap}_{mode}": (cap, mode) for cap in (1, 2, 3) for mode in ("lean", "multi", "both")},
     **{f"prefetch{cap}_multi": (cap, "serial_multi") for cap in (1, 2, 3)},
     **{f"parallel{cap}_{mode}": (cap, mode) for cap in (2, 3) for mode in MULTI_ABLATIONS},
@@ -55,10 +56,11 @@ TRIAL_COMPARISONS = tuple(
         (f"prefetch{cap}_multi", f"parallel{cap}_multi"),
         (f"parallel{cap}_multi", f"parallel{cap}_router"),
         (f"parallel{cap}_multi", f"parallel{cap}_staged"),
+        (f"parallel{cap}_multi", f"parallel{cap}_event"),
         (f"parallel{cap}_router", f"parallel{cap}_router_staged"),
         (f"parallel{cap}_staged", f"parallel{cap}_router_staged"),
     )
-)
+) + (("parallel2_multi", "parallel3_vote"), ("parallel3_multi", "parallel3_vote"))
 STAGES = (
     "host_callback",
     "expert_load_evidence",
@@ -233,6 +235,9 @@ def analyze(items):
                     old_hits=len(need - useful - dl),
                     supplied=len(useful),
                     inflight_reused=inflight,
+                    event_wait=row.get("parallel_execution", {}).get("meta", {}).get("event_wait"),
+                    third=int(pe["third"]) if "third" in pe else None,
+                    votes=int(pe["votes"]) if "votes" in pe else None,
                     completed_fastpath=row.get("parallel_execution", {}).get("meta", {}).get("completed_fastpath"),
                     prefetch_bytes=int(pe["bytes"]),
                     demand_bytes=int(de["bytes"]),

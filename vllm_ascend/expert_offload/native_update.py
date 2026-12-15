@@ -40,6 +40,14 @@ def validate_native_update_config(config):
     stage_copy = config.get("native_parallel_stage_copy", False)
     if type(stage_copy) is not bool or (stage_copy and not completed_fastpath):
         raise ValueError("native_parallel_stage_copy requires native_parallel_completed_fastpath")
+    ordered = config.get("native_parallel_device_ordered", False)
+    vote = config.get("native_parallel_vote_third", False)
+    if type(ordered) is not bool or type(vote) is not bool:
+        raise ValueError("native event and voting options must be boolean")
+    if (ordered or vote) and (not completed_fastpath or stage_copy or (ordered and vote)):
+        raise ValueError("select one parallel trial with the completed-prefetch fast path")
+    if vote and (config.get("expert_prefetch_num") != 3 or config.get("expert_prefetch_tokens", 1) < 2):
+        raise ValueError("third-candidate voting requires multi-row prediction and prefetch cap 3")
     router_scores = config.get("native_prefetch_router_scores", False)
     if type(router_scores) is not bool or (
         router_scores and (not completed_fastpath or config.get("expert_prefetch_tokens", 1) < 2)
@@ -229,6 +237,10 @@ class NativeUpdateRuntime:
             raise RuntimeError("rebuild lrc_policy for completed-prefetch fast path")
         self.reuse_plan = getattr(manager.offload_config, "native_parallel_reuse_plan", False)
         self.stage_copy = getattr(manager.offload_config, "native_parallel_stage_copy", False)
+        self.device_ordered = getattr(manager.offload_config, "native_parallel_device_ordered", False)
+        self.vote_third = getattr(manager.offload_config, "native_parallel_vote_third", False)
+        if (self.device_ordered or self.vote_third) and not hasattr(self.native.NativeParallelState, "vote_third"):
+            raise RuntimeError("rebuild lrc_policy for parallel event and voting support")
         if self.stage_copy and not hasattr(self.native.NativeParallelState, "stage_demand_copy"):
             raise RuntimeError("rebuild lrc_policy for staged parallel submission")
         if self.reuse_plan and not hasattr(self.native.NativeParallelState, "reuse_plan"):

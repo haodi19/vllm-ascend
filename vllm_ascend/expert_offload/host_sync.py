@@ -755,10 +755,20 @@ class MteHostDispatcher:
                 staged = getattr(native, "stage_copy", False)
                 if staged:
                     extra = (False, True, native.reuse_plan, True)
+                ordered = getattr(native, "device_ordered", False) is True
+                vote = getattr(native, "vote_third", False) is True
+                if ordered or vote:
+                    extra = (False, True, native.reuse_plan, False, ordered, vote)
                 pair = native.native.link_native_parallel_tasks(self.parallel_prefetch_task, task, *extra)
+                if (ordered or vote) and (pair.device_ordered != ordered or pair.vote_third != vote):
+                    raise RuntimeError("native copy ordering or prediction policy mismatch")
                 if staged and not pair.stage_demand_copy:
                     raise RuntimeError("paired demand submission gate was not enabled")
                 self.parallel_pairs.append(pair)
+                if ordered and len(self.parallel_pairs) == 1:
+                    print("[MOE-NATIVE] DEVICE_ORDERED=True", flush=True)
+                if vote and len(self.parallel_pairs) == 1:
+                    print("[MOE-NATIVE] VOTE_THIRD=True", flush=True)
                 if staged and len(self.parallel_pairs) == 1:
                     print("[MOE-NATIVE] STAGED_DEMAND_COPY=True", flush=True)
                 self.parallel_prefetch_task = None

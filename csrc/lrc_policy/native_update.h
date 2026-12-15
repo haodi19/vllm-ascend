@@ -126,6 +126,9 @@ class NativeTransfers {
               NativeRanges* ranges = nullptr, const std::string& context = "") {
     // Keep the native graph baseline's validation order and measured ranges.
     enqueue_impl(loads, ranges, context);
+    finish(ranges, context);
+  }
+  void finish(NativeRanges* ranges, const std::string& context) {
     // Preserve the completion barrier even when this batch has no loads.
     int64_t wall_ns = 0, cpu_ns = -1;
     moe_native::ThreadSchedule schedule_before, schedule_after;
@@ -179,6 +182,7 @@ class NativeTransfers {
     ++batches;
   }
  private:
+  friend class NativeCopyEvent;
   using Copy = int (*)(void*, size_t, const void*, size_t, int, void*);
   using Wait = int (*)(void*, int32_t);
   using Query = int (*)(void*, int*);
@@ -203,6 +207,42 @@ class NativeTransfers {
     if (p) return reinterpret_cast<T>(p);
 #endif
     throw std::runtime_error(std::string("missing ACL symbol: ") + name);
+  }
+};
+
+// One reusable ACL_EVENT_SYNC per captured pair. The worker that issues
+// prefetch owns the record. Only the demand stream waits and resets it.
+// The pair cannot start another generation until both streams have drained.
+class NativeCopyEvent {
+  using Create = int (*)(void**, uint32_t);
+  using Operation = int (*)(void*, void*);
+  using Destroy = int (*)(void*);
+  static constexpr uint32_t kAclEventSync = 0x1U;
+  std::shared_ptr<NativeTransfers> owner_;  // Keep ACL symbols alive through destruction.
+  void* event_ = nullptr;
+  Operation record_ = nullptr, wait_ = nullptr, reset_ = nullptr;
+  Destroy destroy_ = nullptr;
+ public:
+  explicit NativeCopyEvent(std::shared_ptr<NativeTransfers> owner) : owner_(std::move(owner)) {
+    if (owner_->cpu) return;
+    record_ = owner_->symbol<Operation>("aclrtRecordEvent");
+    wait_ = owner_->symbol<Operation>("aclrtStreamWaitEvent");
+    reset_ = owner_->symbol<Operation>("aclrtResetEvent");
+    destroy_ = owner_->symbol<Destroy>("aclrtDestroyEvent");
+    auto create = owner_->symbol<Create>("aclrtCreateEventWithFlag");
+    NativeTransfers::check(create(&event_, kAclEventSync), "aclrtCreateEventWithFlag");
+    if (!event_) throw std::runtime_error("null ACL copy event");
+  }
+  NativeCopyEvent(const NativeCopyEvent&) = delete;
+  NativeCopyEvent& operator=(const NativeCopyEvent&) = delete;
+  ~NativeCopyEvent() { if (event_) destroy_(event_); }
+  void record() {
+    if (event_) NativeTransfers::check(record_(event_, owner_->stream), "aclrtRecordEvent");
+  }
+  void enqueue_wait(void* stream) {
+    if (!event_) return;  // CPU test copies complete synchronously before record().
+    NativeTransfers::check(wait_(stream, event_), "aclrtStreamWaitEvent");
+    NativeTransfers::check(reset_(event_, stream), "aclrtResetEvent");
   }
 };
 
@@ -246,6 +286,11 @@ struct NativeParallelState {
   bool completed_fastpath = false;
   bool reuse_plan = false;
   bool stage_demand_copy = false;
+  bool device_ordered = false, record_issued = false, vote_third = false;
+  static constexpr Id kVoteCap = 3;
+  static constexpr int kMinimumRows = 2;
+  std::unique_ptr<NativeCopyEvent> copy_event;
+  uint64_t event_waits = 0;
   uint64_t staged_calls = 0;
   uint64_t completed_fastpath_calls = 0;
   std::vector<Id> mapping, reserved;
@@ -275,6 +320,8 @@ class NativeUpdate {
   struct Plan {
     std::vector<std::pair<Id, Id>> loads;
     std::vector<Id> victims, missing;
+    Id third = -1;
+    int votes = 0;
   };
 
   NativeUpdate(std::shared_ptr<Policy> p, std::shared_ptr<NativeTransfers> t,
@@ -351,9 +398,18 @@ class NativeUpdate {
     }
     if (!prefetch) policy->observe_values(layer, rows, values, bool(scores));
     std::vector<Id> missing;
+    Id third = -1;
+    int votes = 0;
     if (prefetch) {
       std::stable_sort(candidates.begin(), candidates.end(), [&](Id a, Id b) { return best[a] > best[b]; });
       candidates.resize(std::min(static_cast<size_t>(cap), candidates.size()));
+      if (parallel && parallel->vote_third && candidates.size() == NativeParallelState::kVoteCap) {
+        // Keep the original first two misses. A row gets at most one vote.
+        third = candidates.back();
+        for (const auto& row : rows)
+          votes += std::find(row.begin(), row.end(), third) != row.end();
+        if (votes < NativeParallelState::kMinimumRows) candidates.pop_back();
+      }
       missing = candidates;
     } else for (Id e : needed) if (original[e] < 0) missing.push_back(e);
     // Explicit deterministic ordering, independent of Python's hash table.
@@ -410,7 +466,9 @@ class NativeUpdate {
           context + "|requested=" + join(requested) +
           "|loaded=" + join(std::set<Id>(work.missing.begin(), work.missing.end())) +
           "|evicted=" + join(std::set<Id>(work.victims.begin(), work.victims.end())) +
-          "|bytes=" + std::to_string(bytes_per_expert * work.loads.size()));
+          "|bytes=" + std::to_string(bytes_per_expert * work.loads.size()) +
+          (prefetch && parallel && parallel->vote_third ?
+           "|third=" + std::to_string(work.third) + "|votes=" + std::to_string(work.votes) : ""));
     }
   }
 
@@ -419,7 +477,7 @@ class NativeUpdate {
     try {
       Plan work;
       bool planned_inflight = false, slot_fallback = false, copied_inflight = false;
-      bool completed_fastpath_used = false;
+      bool completed_fastpath_used = false, event_wait = false;
       size_t reused_inflight = 0;
       {
         std::unique_lock<std::mutex> lock(state.mutex);
@@ -428,6 +486,7 @@ class NativeUpdate {
           if (state.produced != state.consumed)
             throw std::runtime_error("parallel prefetch reused before demand completion");
           state.ready = state.done = state.demand_copied = false;
+          state.record_issued = false;
           work = plan();
           // Reserve destination slots before releasing the planning lock.
           commit(work);
@@ -506,16 +565,38 @@ class NativeUpdate {
           ++state.staged_calls;
           state.wait(lock, [&] { return state.done; });
         }
+        if (!prefetch && state.device_ordered && !state.reserved.empty()) {
+          // Planning can run immediately. Never enqueue a wait on an unrecorded
+          // event, even if the demand thread reached its worker first.
+          state.wait(lock, [&] { return state.record_issued; });
+        }
       }
-      // Separate streams and transfer descriptors; no cache-policy mutex is
-      // held while either thread waits for DMA completion.
-      transfer->submit(work.loads, ranges, context);
+      // No cache-policy mutex is held while issuing ACL calls or waiting for DMA.
+      if (state.device_ordered && prefetch && !work.loads.empty()) {
+        if (!state.copy_event) state.copy_event = std::make_unique<NativeCopyEvent>(transfer);
+        transfer->enqueue_impl(work.loads, ranges, context);
+        state.copy_event->record();
+        {
+          std::lock_guard<std::mutex> lock(state.mutex);
+          state.record_issued = true;
+          state.changed.notify_all();
+        }
+        transfer->finish(ranges, context);
+      } else {
+        if (state.device_ordered && !prefetch && !state.reserved.empty()) {
+          // A zero-miss demand must still consume/reset the current event.
+          state.copy_event->enqueue_wait(transfer->stream);
+          event_wait = true;
+        }
+        transfer->submit(work.loads, ranges, context);
+      }
       {
         std::unique_lock<std::mutex> lock(state.mutex);
         if (prefetch) {
           state.done = true;
           state.changed.notify_all();
         } else {
+          if (event_wait) ++state.event_waits;
           copied_inflight = !state.done && !work.loads.empty();
           state.demand_copied = true;
           state.changed.notify_all();
@@ -532,7 +613,8 @@ class NativeUpdate {
             "|slot_fallback=" + std::to_string(slot_fallback) +
             "|reused_inflight=" + std::to_string(reused_inflight) +
             "|completed_fastpath=" + std::to_string(completed_fastpath_used) +
-            "|demand_loads=" + std::to_string(work.loads.size()));
+            "|demand_loads=" + std::to_string(work.loads.size()) +
+            (state.device_ordered ? "|event_wait=" + std::to_string(event_wait) : ""));
       }
       return work;
     } catch (...) {
@@ -599,9 +681,18 @@ class NativeUpdate {
     }
     if (!prefetch) policy->observe_values(layer, rows, values, bool(scores));
     std::vector<Id> missing;
+    Id third = -1;
+    int votes = 0;
     if (prefetch) {
       std::stable_sort(candidates.begin(), candidates.end(), [&](Id a, Id b) { return best[a] > best[b]; });
       candidates.resize(std::min(static_cast<size_t>(cap), candidates.size()));
+      if (parallel && parallel->vote_third && candidates.size() == NativeParallelState::kVoteCap) {
+        // Keep the original first two misses. A row gets at most one vote.
+        third = candidates.back();
+        for (const auto& row : rows)
+          votes += std::find(row.begin(), row.end(), third) != row.end();
+        if (votes < NativeParallelState::kMinimumRows) candidates.pop_back();
+      }
       missing = candidates;
     } else for (Id e : needed) if (original[e] < 0) missing.push_back(e);
     // Explicit deterministic ordering, independent of Python's hash table.
@@ -613,7 +704,7 @@ class NativeUpdate {
     if (victims.size() != missing.size()) throw std::runtime_error("native expert cache has insufficient slots");
     std::vector<std::pair<Id, Id>> loads;
     for (size_t i = 0; i < missing.size(); ++i) loads.emplace_back(original[victims[i]], missing[i]);
-    return {std::move(loads), std::move(victims), std::move(missing)};
+    return {std::move(loads), std::move(victims), std::move(missing), third, votes};
   }
   void commit(const Plan& work) {
     for (size_t i = 0; i < work.missing.size(); ++i) {
@@ -663,6 +754,8 @@ inline void bind_native_update(py::module_& m) {
       .def_readonly("completed_fastpath", &NativeParallelState::completed_fastpath)
       .def_readonly("reuse_plan", &NativeParallelState::reuse_plan)
       .def_readonly("stage_demand_copy", &NativeParallelState::stage_demand_copy)
+      .def_readonly("vote_third", &NativeParallelState::vote_third)
+      .def_readonly("device_ordered", &NativeParallelState::device_ordered)
       .def("status", [](NativeParallelState& s) {
         std::lock_guard<std::mutex> lock(s.mutex);
         py::dict d;
@@ -671,6 +764,7 @@ inline void bind_native_update(py::module_& m) {
         d["demand_copied"] = s.demand_copied; d["failed"] = s.failed;
         d["completed_fastpath_calls"] = s.completed_fastpath_calls;
         d["staged_calls"] = s.staged_calls;
+        d["event_waits"] = s.event_waits;
         return d;
       })
       .def("release_cpu_test", [](NativeParallelState& s) {
@@ -679,7 +773,10 @@ inline void bind_native_update(py::module_& m) {
         s.changed.notify_all();
       });
   m.def("link_native_parallel_tasks", [](py::capsule pf, py::capsule demand, bool hold_cpu_test,
-                                         bool completed_fastpath, bool reuse_plan, bool stage_demand_copy) {
+                                         bool completed_fastpath, bool reuse_plan, bool stage_demand_copy,
+                                         bool device_ordered, bool vote_third) {
+    if (device_ordered && (!completed_fastpath || stage_demand_copy))
+      throw std::invalid_argument("device ordering requires fast path without Host staging");
     if (stage_demand_copy && !completed_fastpath)
       throw std::invalid_argument("stage_demand_copy requires completed_fastpath");
     if (reuse_plan && !completed_fastpath)
@@ -701,16 +798,22 @@ inline void bind_native_update(py::module_& m) {
         (!p->transfer->cpu && p->transfer->stream == d->transfer->stream) ||
         (hold_cpu_test && (!p->transfer->cpu || !d->transfer->cpu)))
       throw std::invalid_argument("invalid parallel prefetch/demand pair");
+    if (vote_third && (p->cap != NativeParallelState::kVoteCap || !completed_fastpath ||
+                       stage_demand_copy || device_ordered))
+      throw std::invalid_argument("third-candidate voting requires fast path, cap 3 and direct submission");
     auto state = std::make_shared<NativeParallelState>();
     state->hold_for_cpu_test = hold_cpu_test;
     state->completed_fastpath = completed_fastpath;
     state->reuse_plan = reuse_plan;
     state->stage_demand_copy = stage_demand_copy;
+    state->device_ordered = device_ordered;
+    state->vote_third = vote_third;
     p->parallel = d->parallel = state;
     return state;
   }, py::arg("prefetch"), py::arg("demand"), py::arg("hold_cpu_test") = false,
      py::arg("completed_fastpath") = false, py::arg("reuse_plan") = false,
-     py::arg("stage_demand_copy") = false);
+     py::arg("stage_demand_copy") = false, py::arg("device_ordered") = false,
+     py::arg("vote_third") = false);
   m.def("native_update_task", [](std::shared_ptr<Policy> policy, std::shared_ptr<NativeTransfers> table,
                                  Id layer, py::array ids, py::object scores, py::array mapping,
                                  bool prefetch, Id cap, py::object owners) {

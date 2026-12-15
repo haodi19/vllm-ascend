@@ -436,6 +436,24 @@ python -u -B script/analyze_native_dma_overlap.py --run-dir bench_results/native
 第二条命令对比相同预取上限下直接提交与错开提交，结果另存 `dma_staged.txt` 和 `dma_staged.json`。
 以总过程和正式 Decode 判断是否获益，避免将同步等待转移至提交前误判为优化。
 
+### 提前提交与第三个预取专家的独立对照
+
+两项试验默认关闭，都沿用多行预测、按需提前规划和原有的权重就绪检查。
+
+- `parallel3_event` 开启 `native_parallel_device_ordered`。预取线程提交搬运并记录事件后，按需线程即可提交等待和缺失权重的搬运。按需流等待预取流的事件后再搬运，避免两条流同时搬运权重。预取没有加载时跳过事件，按需没有加载时仍消费已有事件。上限 2 也可用 `parallel2_event`。
+- `parallel3_vote` 开启 `native_parallel_vote_third`。保留排名靠前的两个缺失专家，仅当第三个缺失专家被至少两行预测选中时才预取。每行最多计一票。若路由需要被跳过的专家，按需阶段仍会补齐。统计分开显示被保留和跳过的第三候选有多少被本次按需使用。
+
+```bash
+numactl --membind=1 python -u -B script/run_native_overlap_suite.py \
+  --npu 3 --host-cpus 63,62 --expert-host-allocator acl_legacy --tokens 128 \
+  --variant parallel2_multi parallel3_vote parallel3_multi parallel3_event \
+  --output-root bench_results/native_parallel_gain_04
+```
+
+用同批次的 `parallel3_multi` 对照设备等待时的提前提交比例、双流搬运交集和同工作量下的总过程。
+`parallel3_vote` 分别与固定上限 2 和 3 比较按需命中、传输量和正式 Decode。
+对比前检查输出及 token 数一致性。同一次命令指定两个同上限的设备等待组与直接提交组时，自动将设备对照合入汇总，另存 `dma_event.txt` 和 `dma_event.json`。
+
 <a id="验证状态"></a>
 
 本地 CPU 测试覆盖加载分片顺序、原缓冲地址复用、prefill/eager 非零槽位、布局不匹配拒绝、替换后旧缓冲释放和原生任务执行。NPU 检查已集成到原测试入口；需要在目标服务器上运行后才能确认新版本的模型输出与性能。既有实验数据仍对应当时版本，不回填为本次改动的效果。

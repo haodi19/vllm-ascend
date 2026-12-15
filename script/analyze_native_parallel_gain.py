@@ -14,7 +14,7 @@ from analyze_native_pair_process import DECOMPOSITION_TOLERANCE_US, FILENAME, MU
 
 CAPS = (1, 2, 3)
 MODES = ("serial", "serial_multi", "fast", "lean", "multi", "both")
-MULTI_MODES = ("multi", "both", "serial_multi", *MULTI_ABLATIONS)
+MULTI_MODES = ("vote", "multi", "both", "serial_multi", *MULTI_ABLATIONS)
 MULTI_ROWS = 3
 MIB = 1024**2
 MARKER = "NATIVE_PARALLEL_GAIN"
@@ -87,7 +87,38 @@ def load_case(folder, timing_folder, tokens, mode, *, cache_only):
     parallel = mode not in ("serial", "serial_multi")
     if any((p.get("completed_fastpath") in ("0", "1")) != parallel for p in pairs):
         raise ValueError("并行执行标记与组名不符或不完整")
+    if mode == "event" and any(p.get("event_wait") != str(int(bool(p["prefetch_loaded"]))) for p in pairs):
+        raise ValueError("设备等待标记与预取加载不一致")
+    if mode == "vote":
+        vote_report(pairs)
     return dict(pairs=pairs, output=output, timing=timing, excluded=excluded)
+
+
+def vote_report(pairs):
+    """Measure actual routing of retained and skipped candidates in this capture."""
+    kept = skipped = kept_used = skipped_needed = 0
+    for p in pairs:
+        third, votes = p.get("third"), p.get("votes")
+        loaded = p["prefetch_loaded"]
+        if third is None or votes is None or third < -1 or not 0 <= votes <= p["prefetch_rows"]:
+            raise ValueError("第三候选记录缺失或非法")
+        if third == -1:
+            if votes or len(loaded) > 2:
+                raise ValueError("第三候选为空却发生投票或加载")
+            continue
+        keep = votes >= 2
+        if not votes or len(loaded) != 2 + int(keep) or (third in loaded) != keep:
+            raise ValueError("第三候选投票与预取结果不符")
+        if keep:
+            kept += 1
+            kept_used += third in p["requested"]
+        else:
+            skipped += 1
+            skipped_needed += third in p["requested"]
+    return (
+        f"第三候选保留 {kept} 次，其中本次按需使用 {kept_used} 次。"
+        f"跳过 {skipped} 次，其中本次按需仍需要 {skipped_needed} 次，未使用 {skipped - skipped_needed} 次。"
+    )
 
 
 def timeline(p):
@@ -236,7 +267,12 @@ def contrasts(available):
             work.append((serial, lean))
         routes.extend([(serial, fast), (fast, multi), (lean, both), (fast, both), (serial, both)])
         routes.extend([(serial, serial_multi), (serial_multi, multi)])
-        router, staged, both_new = (case_name(cap, m) for m in MULTI_ABLATIONS)
+        router, staged, both_new = (case_name(cap, m) for m in ("router", "staged", "router_staged"))
+        event = case_name(cap, "event")
+        work.append((multi, event))
+        routes.append((multi, event))
+        if cap in (2, 3):
+            routes.append((multi, "parallel3_vote"))
         work.extend([(multi, staged), (router, both_new), (serial_multi, staged)])
         routes.extend([(multi, router), (staged, both_new), (multi, staged), (router, both_new)])
     for mode in (*MODES, *MULTI_ABLATIONS):
@@ -275,7 +311,9 @@ def render_suite(root, *, tokens=128, baseline_source=None, cache_only=True):
     directory = Path(root) / f"token{tokens}"
     cases, notes = {}, []
     for cap in CAPS:
-        for mode in (*MODES, *MULTI_ABLATIONS):
+        for mode in (*MODES, *MULTI_ABLATIONS, "vote"):
+            if mode == "vote" and cap != 3:
+                continue
             name = case_name(cap, mode)
             original = folder = directory / name
             if name == "baseline" and baseline_source:
@@ -293,6 +331,11 @@ def render_suite(root, *, tokens=128, baseline_source=None, cache_only=True):
                     not p.get("demand_rows") or p.get("prefetch_rows") != min(limit, p["demand_rows"]) for p in pairs
                 ):
                     notes.append(f"ROWS_CHECK {name} 预取行数与预期不符或缺失，请核对。")
+                if mode == "event":
+                    waits = sum(p["event_wait"] == "1" for p in pairs)
+                    notes.append(f"DEVICE_ORDERED {name} 按需流等待预取事件 {waits}/{len(pairs)}")
+                if mode == "vote":
+                    notes.append(f"VOTE {name} {vote_report(pairs)}")
                 if mode in MULTI_ABLATIONS and mode.endswith("staged"):
                     if any(early_submission(p) is not False for p in pairs):
                         raise ValueError("错开传输组提前提交或缺少提交时间")
