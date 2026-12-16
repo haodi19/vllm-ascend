@@ -58,6 +58,22 @@ class TestNativeOverlapBandwidth(unittest.TestCase):
         with self.assertRaises(ValueError):
             h2d.bounds(unknown[:-1], peer)
 
+    def test_order_resolves_overlapping_margins(self):
+        rows = [(i, i + 1, None) for i in range(8)]
+        windows = [(0, 4, 4, 1), (4, 8, 4, 2)]
+        selected, _ = h2d.select_decode_rows(rows, windows, 1, "prefetch")
+        self.assertEqual(selected, rows)
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            h2d.select_decode_rows(rows, windows[:1], 1, "prefetch")
+        with self.assertRaisesRegex(ValueError, "disagree"):
+            h2d.select_decode_rows(rows[1:], windows, 1, "prefetch")
+
+    def test_exclude_unrelated_transfers_without_cutting_any_copy(self):
+        rows = [(i, i + 1, None) for i in range(18)]
+        selected, report = h2d.select_decode_rows(rows, [(3, 7, 4, 4), (11, 15, 4, 6)], 0, "prefetch")
+        self.assertEqual(selected, rows[3:7] + rows[11:15])
+        self.assertIn("排除首批之前=3、批次之间=4、末批之后=3", report)
+
     def test_prior_model_trace(self):
         with TemporaryDirectory() as temp:
             folder = Path(temp) / "parallel2_fast"
@@ -69,9 +85,23 @@ class TestNativeOverlapBandwidth(unittest.TestCase):
                 for name in (
                     f"host_callback|kind={kind}|call={tid}|layer=1",
                     f"loading_stream|schema=1|device=0|stream_id={tid}|role={role}",
-                    f"expert_load_evidence|kind={kind}|loaded=1|bytes={h2d.EXPERT_BYTES}",
+                    f"expert_load_evidence|kind={kind}|call={tid}|layer=1|loaded=1|bytes={h2d.EXPERT_BYTES}",
                 ):
                     records.append(dict(ph="X", pid=7, tid=1, ts=0, dur=1, name="moe_offload/" + name))
+                for stage, t in (("load_submit", start), ("synchronize", start + 2)):
+                    records.append(
+                        dict(
+                            ph="X",
+                            pid=7,
+                            tid=1,
+                            ts=t,
+                            dur=2,
+                            name=f"moe_offload/{stage}|kind={kind}|call={tid}|layer=1",
+                        )
+                    )
+                if role == "prefetch":
+                    for t in range(-10, -6):
+                        records.append(dict(ph="X", pid=9, tid=tid, ts=t, dur=1, name="MEMCPY_ASYNC"))
                 for i in range(h2d.PARTS):
                     records.append(dict(ph="X", pid=9, tid=tid, ts=start + i, dur=1, name="MEMCPY_ASYNC"))
             trace.write_text(json.dumps(records))
@@ -81,10 +111,18 @@ class TestNativeOverlapBandwidth(unittest.TestCase):
                         status="calibration_validated",
                         held_out_after={"outside_bracket_1us_tolerance": 0},
                         aligned_trace=str(trace),
+                        calibration_layout="model_request_brackets",
+                        endpoint_mapping_envelope_width_us=[1, 1],
+                        device_pids=["9"],
+                        trace_origin_us="-20",
+                        host_span_us=[0, 60],
                     )
                 )
             )
-            self.assertIn("33.33%", h2d.model_lines(folder)[0])
+            result = h2d.model_lines(folder)
+            self.assertIn("33.33%", result[0])
+            self.assertIn("Decode匹配=4/4", result[1])
+            self.assertIn("排除首批之前=4", result[1])
             trace.write_text(json.dumps(records[:-1]))
             with self.assertRaisesRegex(ValueError, "disagree"):
                 h2d.model_lines(folder)
