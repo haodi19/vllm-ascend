@@ -211,7 +211,7 @@ def bounds(rows, peer):
     return active, common, exclusive_bytes, exclusive_us, lower, upper
 
 
-def model_lines(folder):
+def read_model_rows(folder):
     trace = aligned_trace_path(one_trace(folder / "profile"))
     markers = []
     counts, names, callbacks, _ = read_offload_header(trace, loading_streams=markers)
@@ -223,6 +223,11 @@ def model_lines(folder):
         raise ValueError("expected two distinct streams on one NPU")
     audit = []
     rows = copies(trace, keys, callbacks=callbacks, audit=audit)
+    return rows, audit
+
+
+def model_lines(folder):
+    rows, audit = read_model_rows(folder)
     activities = [Activity([(a, b) for a, b, _ in lane]) for lane in rows]
     stats = [bounds(lane, activities[1 - i]) for i, lane in enumerate(rows)]
     common = stats[0][1]
