@@ -260,22 +260,25 @@ def balanced(rounds):
     return lines
 
 
-def retest(root, log):
+def retest(root, log, *, npu=None, numa=None, host_cpus=None):
+    npu = NPU if npu is None else npu
+    numa = NUMA if numa is None else numa
+    host_cpus = CPUS if host_cpus is None else host_cpus
     names = FAMILIES[1]
     directories = []
     for index, order in enumerate((names, names[::-1]), 1):
         directory = root / f"round_{index:02d}"
         command = [
             "numactl",
-            f"--membind={NUMA}",
+            f"--membind={numa}",
             sys.executable,
             "-u",
             "-B",
             str(ROOT / "script/run_native_overlap_suite.py"),
             "--npu",
-            str(NPU),
+            str(npu),
             "--host-cpus",
-            CPUS,
+            host_cpus,
             "--expert-host-allocator",
             "acl_legacy",
             "--tokens",
@@ -286,7 +289,7 @@ def retest(root, log):
             str(directory),
         ]
         path = root / f"round_{index:02d}.log"
-        log(f"真实模型第 {index} 轮 NPU={NPU} NUMA={NUMA} CPU={CPUS} 顺序={order} 日志={path}")
+        log(f"真实模型第 {index} 轮 NPU={npu} NUMA={numa} CPU={host_cpus} 顺序={order} 日志={path}")
         with path.open("x", encoding="utf-8") as stream:
             subprocess.run(command, cwd=ROOT, stdout=stream, stderr=subprocess.STDOUT, check=True)
         log(f"完成第 {index} 轮，原报告 {directory / 'summary.txt'}")
@@ -295,14 +298,22 @@ def retest(root, log):
     log(*balanced(rounds))
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     options = parser.add_mutually_exclusive_group()
     options.add_argument("--source", type=Path, help="existing run containing token128/ or model/token128/")
     options.add_argument(
         "--retest", action="store_true", help="run three real multi-row model groups twice in reverse order"
     )
-    args = parser.parse_args()
+    hardware = parser.add_argument_group("Hardware for --retest")
+    hardware.add_argument("--npu", type=int, help=f"Physical NPU ID (default: {NPU})")
+    hardware.add_argument("--numa", type=int, help=f"Memory node for numactl --membind (default: {NUMA})")
+    hardware.add_argument("--host-cpus", help=f"WORKER_CPU,DEMAND_CPU, auto or none (default: {CPUS})")
+    args = parser.parse_args(argv)
+    if not args.retest and any(v is not None for v in (args.npu, args.numa, args.host_cpus)):
+        parser.error("--npu, --numa and --host-cpus require --retest")
+    if any(v is not None and v < 0 for v in (args.npu, args.numa)):
+        parser.error("--npu and --numa must be non-negative")
     root = next_output(ROOT, "native_parallel_cost")
     summary = root / "summary.txt"
 
@@ -315,7 +326,7 @@ def main():
     log(f"SUMMARY_FILE={summary}", *HEADER)
     try:
         if args.retest:
-            retest(root, log)
+            retest(root, log, npu=args.npu, numa=args.numa, host_cpus=args.host_cpus)
         else:
             source = args.source or ROOT / "bench_results/native_h2d_retest_02"
             if (source / "model/token128").is_dir():

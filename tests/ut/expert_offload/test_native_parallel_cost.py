@@ -163,6 +163,38 @@ class TestNativeParallelCost(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "shape"):
                 cost.measure(folder)
 
+    def test_retest_cli_hardware_applies_to_both_rounds(self):
+        names = cost.FAMILIES[1]
+        with (
+            TemporaryDirectory() as tmp,
+            patch.object(cost, "next_output", return_value=Path(tmp)),
+            patch.object(cost.subprocess, "run") as execute,
+            patch.object(cost, "analyze", return_value=[service(name, 100) for name in names]),
+        ):
+            self.assertEqual(cost.main(["--retest", "--npu", "0", "--numa", "0", "--host-cpus", "31,30"]), 0)
+            self.assertEqual(execute.call_count, 2)
+            for call in execute.call_args_list:
+                cmd = call.args[0]
+                self.assertEqual(cmd[:2], ["numactl", "--membind=0"])
+                self.assertEqual(cmd[cmd.index("--npu") + 1], "0")
+                self.assertEqual(cmd[cmd.index("--host-cpus") + 1], "31,30")
+            summary = (Path(tmp) / "summary.txt").read_text(encoding="utf-8")
+            self.assertEqual(summary.count("NPU=0 NUMA=0 CPU=31,30"), 2)
+
+    def test_invalid_hardware_or_offline_options_fail_before_output(self):
+        with patch.object(cost, "next_output") as create:
+            for args in (
+                ["--retest", "--npu", "-1"],
+                ["--retest", "--numa", "-1"],
+                ["--source", "saved", "--npu", "0"],
+                ["--numa", "0"],
+                ["--host-cpus", "none"],
+            ):
+                with self.subTest(args=args), self.assertRaises(SystemExit) as error:
+                    cost.main(args)
+                self.assertEqual(error.exception.code, 2)
+            create.assert_not_called()
+
     def test_reversed_retest_and_output_gate(self):
         names = cost.FAMILIES[1]
         rounds = [[service(n, t) for n, t in zip(names, times)] for times in ((100, 98, 95), (102, 103, 94))]
@@ -177,6 +209,8 @@ class TestNativeParallelCost(unittest.TestCase):
                 cmd = call.args[0]
                 self.assertEqual(tuple(cmd[cmd.index("--variant") + 1 : cmd.index("--output-root")]), order)
                 self.assertIn("--membind=1", cmd)
+                self.assertEqual(cmd[cmd.index("--npu") + 1], "3")
+                self.assertEqual(cmd[cmd.index("--host-cpus") + 1], "63,62")
                 self.assertIn("128", cmd)
         report = cost.balanced(rounds)
         self.assertIn("方向不一致", report[1])

@@ -521,11 +521,13 @@ numactl --membind=1 python -u -B script/run_native_overlap_suite.py \
 python -u -B script/analyze_native_parallel_cost.py
 ```
 
-需要控制服务先后顺序时，下面的命令只使用真实模型，独立于历史采集。它在物理 NPU 3 上按 NUMA 1 分配，沿用 CPU 63、62 和 `acl_legacy`。上限固定为 2，最多 3 行预测。第一轮依次执行 `prefetch2_multi`、`parallel2_multi`、`parallel2_event`，第二轮反序。每组 5 次预热、20 次无采集计时、同一服务 1 次 profile，沿用原套件的恢复和校验。
+需要控制服务先后顺序时，下面的命令只使用真实模型，独立于历史采集。默认使用物理 NPU 3、NUMA 节点 1、CPU 63 和 62，沿用 `acl_legacy`。上限固定为 2，最多 3 行预测。第一轮依次执行 `prefetch2_multi`、`parallel2_multi`、`parallel2_event`，第二轮反序。每组 5 次预热、20 次无采集计时、同一服务 1 次 profile，沿用原套件的恢复和校验。
 
 ```bash
-python -u -B script/analyze_native_parallel_cost.py --retest
+python -u -B script/analyze_native_parallel_cost.py --retest --npu 3 --numa 1 --host-cpus 63,62
 ```
+
+三个硬件参数仅用于 `--retest`，可单独指定，正反两轮使用相同设置。`--npu` 指定物理卡号。`--numa` 仅设置 `numactl --membind`，切换内存节点时不会自动更换 CPU。`--host-cpus` 依次指定主工作线程和并行按需线程的 CPU 编号，也支持 `auto` 和 `none`。例如，若节点 0 上的 31、30 是可用的不同物理核，可用 `--numa 0 --host-cpus 31,30`。
 
 每次新建 `bench_results/native_parallel_cost_XX/`，只需查看顶层 `summary.txt`。重测的完整指标与原始日志保存在各轮子目录。检查同层、层内访问序号、需求专家 ID 集合、行数、两阶段加载 ID 集合、字节与缓存计数一致的配对。每次 Host 提交到同步返回的窗口按校准余量向两端扩展，正向和反向匹配必须得到相同的整笔拷贝。不能唯一归属时不强行匹配。跨服务核对输出摘要、用量、配置和卡号，未通过时不合并两轮结果。
 
