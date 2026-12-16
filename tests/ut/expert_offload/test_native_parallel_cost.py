@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import importlib
 import json
+import socket
 import sys
 import unittest
 from decimal import Decimal
@@ -168,16 +169,20 @@ class TestNativeParallelCost(unittest.TestCase):
         with (
             TemporaryDirectory() as tmp,
             patch.object(cost, "next_output", return_value=Path(tmp)),
+            patch.object(cost, "wait_port_free"),
             patch.object(cost.subprocess, "run") as execute,
             patch.object(cost, "analyze", return_value=[service(name, 100) for name in names]),
         ):
-            self.assertEqual(cost.main(["--retest", "--npu", "0", "--numa", "0", "--host-cpus", "31,30"]), 0)
+            args = ["--retest", "--npu", "0", "--numa", "0", "--host-cpus", "31,30"]
+            self.assertEqual(cost.main([*args, "--port", "8157", "--timing-port", "18157"]), 0)
             self.assertEqual(execute.call_count, 2)
             for call in execute.call_args_list:
                 cmd = call.args[0]
                 self.assertEqual(cmd[:2], ["numactl", "--membind=0"])
                 self.assertEqual(cmd[cmd.index("--npu") + 1], "0")
                 self.assertEqual(cmd[cmd.index("--host-cpus") + 1], "31,30")
+                self.assertEqual(cmd[cmd.index("--port") + 1], "8157")
+                self.assertEqual(cmd[cmd.index("--timing-port") + 1], "18157")
             summary = (Path(tmp) / "summary.txt").read_text(encoding="utf-8")
             self.assertEqual(summary.count("NPU=0 NUMA=0 CPU=31,30"), 2)
 
@@ -189,17 +194,72 @@ class TestNativeParallelCost(unittest.TestCase):
                 ["--source", "saved", "--npu", "0"],
                 ["--numa", "0"],
                 ["--host-cpus", "none"],
+                ["--auto-ports"],
+                ["--source", "saved", "--timing-port", "18157"],
+                ["--retest", "--port", "0"],
+                ["--retest", "--timing-port", "65536"],
+                ["--retest", "--port", "18156"],
+                ["--retest", "--auto-ports", "--port", "8157"],
             ):
                 with self.subTest(args=args), self.assertRaises(SystemExit) as error:
                     cost.main(args)
                 self.assertEqual(error.exception.code, 2)
             create.assert_not_called()
 
+    def test_auto_ports_reused_for_both_rounds(self):
+        with (
+            TemporaryDirectory() as tmp,
+            patch.object(cost, "next_output", return_value=Path(tmp)),
+            patch.object(cost, "wait_port_free") as probe,
+            patch.object(cost.subprocess, "run") as execute,
+            patch.object(cost, "analyze", return_value=[service(n, 100) for n in cost.FAMILIES[1]]),
+        ):
+            self.assertEqual(cost.main(["--retest", "--auto-ports"]), 0)
+            pairs = []
+            for call in execute.call_args_list:
+                cmd = call.args[0]
+                pairs.append(tuple(int(cmd[cmd.index(key) + 1]) for key in ("--port", "--timing-port")))
+            self.assertEqual(len(pairs), 2)
+            self.assertEqual(pairs[0], pairs[1])
+            self.assertNotEqual(*pairs[0])
+            self.assertTrue(all(1 <= port <= 65535 for port in pairs[0]))
+            self.assertEqual([c.args[0] for c in probe.call_args_list], list(pairs[0]) * 2)
+
+    def test_live_listener_stops_before_round_and_is_reported(self):
+        with (
+            TemporaryDirectory() as tmp,
+            socket.socket() as listener,
+            patch.object(cost, "next_output", return_value=Path(tmp)),
+            patch.object(cost.subprocess, "run") as execute,
+        ):
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            port = listener.getsockname()[1]
+            other = 8157 if port != 8157 else 8158
+            self.assertEqual(cost.main(["--retest", "--port", str(port), "--timing-port", str(other)]), 1)
+            execute.assert_not_called()
+            self.assertIn(f"--port={port}", (Path(tmp) / "summary.txt").read_text(encoding="utf-8"))
+
+    def test_child_error_propagates_to_summary(self):
+        with (
+            TemporaryDirectory() as tmp,
+            patch.object(cost, "next_output", return_value=Path(tmp)),
+            patch.object(cost, "wait_port_free"),
+            patch.object(cost.subprocess, "run", side_effect=cost.subprocess.CalledProcessError(1, "suite")) as execute,
+        ):
+            folder = Path(tmp) / "round_01/token128/parallel2_event/native"
+            folder.mkdir(parents=True)
+            (folder / "run_status.json").write_text(json.dumps({"error": "Port 8156 is unavailable"}))
+            self.assertEqual(cost.main(["--retest"]), 1)
+            execute.assert_called_once()
+            self.assertIn("FAILED parallel2_event Port 8156", (Path(tmp) / "summary.txt").read_text(encoding="utf-8"))
+
     def test_reversed_retest_and_output_gate(self):
         names = cost.FAMILIES[1]
         rounds = [[service(n, t) for n, t in zip(names, times)] for times in ((100, 98, 95), (102, 103, 94))]
         with (
             TemporaryDirectory() as tmp,
+            patch.object(cost, "wait_port_free"),
             patch.object(cost.subprocess, "run") as execute,
             patch.object(cost, "analyze", side_effect=rounds),
         ):
@@ -211,6 +271,8 @@ class TestNativeParallelCost(unittest.TestCase):
                 self.assertIn("--membind=1", cmd)
                 self.assertEqual(cmd[cmd.index("--npu") + 1], "3")
                 self.assertEqual(cmd[cmd.index("--host-cpus") + 1], "63,62")
+                self.assertEqual(cmd[cmd.index("--port") + 1], "8156")
+                self.assertEqual(cmd[cmd.index("--timing-port") + 1], "18156")
                 self.assertIn("128", cmd)
         report = cost.balanced(rounds)
         self.assertIn("方向不一致", report[1])

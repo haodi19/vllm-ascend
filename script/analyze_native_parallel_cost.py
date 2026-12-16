@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import socket
 import subprocess
 import sys
 from itertools import combinations
@@ -13,6 +14,8 @@ from analyze_native_pair_process import work_key
 from analyze_native_parallel_gain import by_visit, early_submission, expert_metrics, load_case, read, timeline
 from diagnose_native_synchronize import Activity
 from measure_native_h2d_overlap import EXPERT_BYTES, PARTS, ROOT, read_model_rows
+from native_group_recovery import read_status
+from run_native_moe_compare import wait_port_free
 from run_native_serial_baseline import next_output
 
 TOKENS = 128
@@ -38,6 +41,8 @@ FAMILIES = (
 NUMA = 1
 NPU = 3
 CPUS = "63,62"
+DEFAULT_PORT = 8156
+DEFAULT_TIMING_PORT = 18156
 METRICS = ("submit", "p", "d", "shared", "union", "switch", "gaps", "outside", "span")
 HEADER = (
     "逐对分析使用同层同访问序号、相同按需专家集合与行数，再要求两阶段的实际加载 ID、字节及命中数均相同。",
@@ -260,7 +265,15 @@ def balanced(rounds):
     return lines
 
 
-def retest(root, log, *, npu=None, numa=None, host_cpus=None):
+def choose_ports():
+    """Keep both sockets bound during selection so the two ports differ."""
+    with socket.socket() as service, socket.socket() as timing:
+        service.bind(("0.0.0.0", 0))
+        timing.bind(("0.0.0.0", 0))
+        return service.getsockname()[1], timing.getsockname()[1]
+
+
+def retest(root, log, *, npu=None, numa=None, host_cpus=None, port=DEFAULT_PORT, timing_port=DEFAULT_TIMING_PORT):
     npu = NPU if npu is None else npu
     numa = NUMA if numa is None else numa
     host_cpus = CPUS if host_cpus is None else host_cpus
@@ -279,6 +292,10 @@ def retest(root, log, *, npu=None, numa=None, host_cpus=None):
             str(npu),
             "--host-cpus",
             host_cpus,
+            "--port",
+            str(port),
+            "--timing-port",
+            str(timing_port),
             "--expert-host-allocator",
             "acl_legacy",
             "--tokens",
@@ -289,9 +306,29 @@ def retest(root, log, *, npu=None, numa=None, host_cpus=None):
             str(directory),
         ]
         path = root / f"round_{index:02d}.log"
-        log(f"真实模型第 {index} 轮 NPU={npu} NUMA={numa} CPU={host_cpus} 顺序={order} 日志={path}")
-        with path.open("x", encoding="utf-8") as stream:
-            subprocess.run(command, cwd=ROOT, stdout=stream, stderr=subprocess.STDOUT, check=True)
+        log(
+            f"真实模型第 {index} 轮 NPU={npu} NUMA={numa} CPU={host_cpus} "
+            f"port={port} timing_port={timing_port} 顺序={order} 日志={path}"
+        )
+        # Fail before launching all three groups on the same busy port. The
+        # service runner still checks again immediately before each launch.
+        for option, selected in (("--port", port), ("--timing-port", timing_port)):
+            try:
+                wait_port_free(selected)
+            except RuntimeError as exc:
+                raise RuntimeError(f"{option}={selected} 不可用，可改用 --auto-ports。{exc}") from exc
+        try:
+            with path.open("x", encoding="utf-8") as stream:
+                subprocess.run(command, cwd=ROOT, stdout=stream, stderr=subprocess.STDOUT, check=True)
+        except subprocess.CalledProcessError as exc:
+            for name in order:
+                try:
+                    status = read_status(directory / f"token{TOKENS}" / name)
+                except (OSError, ValueError):
+                    continue
+                if isinstance(status, dict) and status.get("error"):
+                    log(f"FAILED {name} {status['error']}")
+            raise RuntimeError(f"第 {index} 轮退出码 {exc.returncode}，详见 {path}") from exc
         log(f"完成第 {index} 轮，原报告 {directory / 'summary.txt'}")
         directories.append(directory)
     rounds = [analyze(directory, names, log) for directory in directories]
@@ -309,9 +346,21 @@ def main(argv=None):
     hardware.add_argument("--npu", type=int, help=f"Physical NPU ID (default: {NPU})")
     hardware.add_argument("--numa", type=int, help=f"Memory node for numactl --membind (default: {NUMA})")
     hardware.add_argument("--host-cpus", help=f"WORKER_CPU,DEMAND_CPU, auto or none (default: {CPUS})")
+    ports = parser.add_argument_group("Ports for --retest")
+    ports.add_argument("--port", type=int, help=f"Model service port (default: {DEFAULT_PORT})")
+    ports.add_argument("--timing-port", type=int, help=f"Profile control port (default: {DEFAULT_TIMING_PORT})")
+    ports.add_argument("--auto-ports", action="store_true", help="Select two available ports for both rounds")
     args = parser.parse_args(argv)
-    if not args.retest and any(v is not None for v in (args.npu, args.numa, args.host_cpus)):
-        parser.error("--npu, --numa and --host-cpus require --retest")
+    manual_ports = args.port is not None or args.timing_port is not None
+    hardware_set = any(v is not None for v in (args.npu, args.numa, args.host_cpus))
+    if not args.retest and (manual_ports or args.auto_ports or hardware_set):
+        parser.error("hardware and port options require --retest")
+    if args.auto_ports and manual_ports:
+        parser.error("--auto-ports cannot be combined with --port or --timing-port")
+    port = DEFAULT_PORT if args.port is None else args.port
+    timing_port = DEFAULT_TIMING_PORT if args.timing_port is None else args.timing_port
+    if port == timing_port or not all(1 <= value <= 65535 for value in (port, timing_port)):
+        parser.error("--port and --timing-port must be distinct and in 1..65535")
     if any(v is not None and v < 0 for v in (args.npu, args.numa)):
         parser.error("--npu and --numa must be non-negative")
     root = next_output(ROOT, "native_parallel_cost")
@@ -326,7 +375,11 @@ def main(argv=None):
     log(f"SUMMARY_FILE={summary}", *HEADER)
     try:
         if args.retest:
-            retest(root, log, npu=args.npu, numa=args.numa, host_cpus=args.host_cpus)
+            if args.auto_ports:
+                port, timing_port = choose_ports()
+            retest(
+                root, log, npu=args.npu, numa=args.numa, host_cpus=args.host_cpus, port=port, timing_port=timing_port
+            )
         else:
             source = args.source or ROOT / "bench_results/native_h2d_retest_02"
             if (source / "model/token128").is_dir():
