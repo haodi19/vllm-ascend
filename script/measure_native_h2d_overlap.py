@@ -86,7 +86,7 @@ def decode_windows(records, callbacks, limits):
     return windows
 
 
-def select_decode_rows(rows, windows, margin, role):
+def select_decode_rows(rows, windows, margin, role, *, by_call=None):
     """Require the same ordered assignment in both directions, including clock uncertainty."""
     starts = [a for a, _, _ in rows]
     ends = [b for _, b, _ in rows]
@@ -121,6 +121,11 @@ def select_decode_rows(rows, windows, margin, role):
         if first != last:
             raise ValueError(f"{role} ambiguous at call={call}, earliest={first}, latest={last}, expected={n}")
         cursor = last
+    if by_call is not None:
+        for first, _, n, call in candidates:
+            if call in by_call:
+                raise ValueError(f"duplicate device batch for call={call}")
+            by_call[call] = rows[first : first + n]
     selected = [row for first, _, n, _ in candidates for row in rows[first : first + n]]
     before = candidates[0][0]
     after = len(rows) - candidates[-1][0] - candidates[-1][2]
@@ -132,7 +137,7 @@ def select_decode_rows(rows, windows, margin, role):
     return selected, info
 
 
-def copies(trace, keys, *, callbacks=None, audit=None):
+def copies(trace, keys, *, callbacks=None, audit=None, by_call=None):
     tasks = defaultdict(list)
     records = defaultdict(dict)
     if callbacks is not None:
@@ -170,13 +175,17 @@ def copies(trace, keys, *, callbacks=None, audit=None):
         tasks[keys[key]].append((*interval(e), next(iter(sizes), None)))
     if callbacks is not None:
         windows = decode_windows(records, callbacks, limits)
+    roles = ROLES
+    if callbacks is not None and set(keys.values()) == {"serial"}:
+        roles = ("serial",)
+        windows["serial"] = sorted(windows["prefetch"] + windows["demand"])
     result = []
-    for role in ROLES:
+    for role in roles:
         rows = sorted(tasks[role])
         if not rows or any(b <= a for a, b, _ in rows) or any(x[1] > y[0] for x, y in zip(rows, rows[1:])):
             raise ValueError(f"{role} missing or overlapping same-stream tasks")
         if callbacks is not None:
-            rows, info = select_decode_rows(rows, windows[role], margin, role)
+            rows, info = select_decode_rows(rows, windows[role], margin, role, by_call=by_call)
             if audit is not None:
                 audit.append(info)
         result.append(rows)
@@ -211,18 +220,19 @@ def bounds(rows, peer):
     return active, common, exclusive_bytes, exclusive_us, lower, upper
 
 
-def read_model_rows(folder):
+def read_model_rows(folder, *, serial=False, by_call=None):
     trace = aligned_trace_path(one_trace(folder / "profile"))
     markers = []
     counts, names, callbacks, _ = read_offload_header(trace, loading_streams=markers)
-    keys = {
-        select_loading_track(counts, names, callbacks, [m for m in markers if m.get("role") == role], "auto"): role
-        for role in ROLES
-    }
-    if len(keys) != 2 or len({k[0] for k in keys}) != 1:
-        raise ValueError("expected two distinct streams on one NPU")
+    roles = ("serial",) if serial else ROLES
+    keys = {}
+    for role in roles:
+        selected = markers if serial else [m for m in markers if m.get("role") == role]
+        keys[select_loading_track(counts, names, callbacks, selected, "auto")] = role
+    if len(keys) != len(roles) or len({k[0] for k in keys}) != 1:
+        raise ValueError(f"expected {len(roles)} distinct loading stream(s) on one NPU")
     audit = []
-    rows = copies(trace, keys, callbacks=callbacks, audit=audit)
+    rows = copies(trace, keys, callbacks=callbacks, audit=audit, by_call=by_call)
     return rows, audit
 
 

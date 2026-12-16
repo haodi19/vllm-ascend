@@ -1,0 +1,347 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Compare real token128 native Decode profiles. Offline unless --retest is given."""
+
+import argparse
+import json
+import subprocess
+import sys
+from itertools import combinations
+from pathlib import Path
+from statistics import fmean, pstdev
+
+from analyze_native_pair_process import work_key
+from analyze_native_parallel_gain import by_visit, early_submission, expert_metrics, load_case, read, timeline
+from diagnose_native_synchronize import Activity
+from measure_native_h2d_overlap import EXPERT_BYTES, PARTS, ROOT, read_model_rows
+from run_native_serial_baseline import next_output
+
+TOKENS = 128
+REQUESTS = 20
+PREDICTION_ROWS = 3
+MODES = {
+    "prefetch2": "serial",
+    "parallel2_fast": "fast",
+    "parallel2_fast_event": "fast_event",
+    "prefetch2_multi": "serial_multi",
+    "parallel2_multi": "multi",
+    "parallel2_event": "event",
+    "prefetch3_multi": "serial_multi",
+    "parallel3_multi": "multi",
+    "parallel3_staged": "staged",
+    "parallel3_event": "event",
+}
+FAMILIES = (
+    ("prefetch2", "parallel2_fast", "parallel2_fast_event"),
+    ("prefetch2_multi", "parallel2_multi", "parallel2_event"),
+    ("prefetch3_multi", "parallel3_multi", "parallel3_staged", "parallel3_event"),
+)
+NUMA = 1
+NPU = 3
+CPUS = "63,62"
+METRICS = ("submit", "p", "d", "shared", "union", "switch", "gaps", "outside", "span")
+HEADER = (
+    "逐对分析使用同层同访问序号、相同按需专家集合与行数，再要求两阶段的实际加载 ID、字节及命中数均相同。",
+    "整笔设备拷贝按提交顺序和同步范围唯一归属。Host 总过程含零加载。时间单位 μs/对。",
+    "并集=预取占用+按需占用−交集。总过程=并集+两批间隔+其余设备间隙+余项。",
+    "两批间隔只计预取末笔结束到按需首笔开始的正间隔。余项为 Host 总过程减首末拷贝跨度，含前后处理与时钟误差。",
+    "整段拷贝跨度和分组配对使用不同范围。首末拷贝之间的间隙包括模型计算，不能当成纯等待。",
+    "Δ 均为后组减前组，各分组贡献=分组差值×该组对数占比。分组与结果有关，不能用来直接证明因果。",
+    "按需提交起点以较早 Host 入口为零，单列、不可再相加。分组按直接并行侧有无交集，仅用于定位差值。",
+)
+
+
+def device_cost(pair, batches):
+    """No clipping at Host timestamps. Preserve partially concurrent tasks at full duration."""
+    lanes = []
+    for role in ("prefetch", "demand"):
+        rows = batches.get(pair[f"{role}_call"], [])
+        count = len(pair[f"{role}_loaded"])
+        if len(rows) != count * PARTS or pair[f"{role}_bytes"] != count * EXPERT_BYTES:
+            raise ValueError(f"inconsistent {role} assignment at layer {pair['layer']}")
+        lanes.append([(a, b) for a, b, _ in rows])
+    p, d = lanes
+    active = Activity(d)
+    shared = sum(active.duration(a, b) for a, b in p)
+    dp, dd = (sum(b - a for a, b in spans) for spans in lanes)
+    union = dp + dd - shared
+    copies = p + d
+    window = max(b for _, b in copies) - min(a for a, _ in copies) if copies else 0
+    switch = max(0, d[0][0] - p[-1][1]) if p and d else 0
+    gaps = window - union - switch
+    if gaps < 0 or not 0 <= shared <= min(dp, dd):
+        raise ValueError("invalid device interval partition")
+    return dict(
+        submit=timeline(pair)["submission"],
+        p=float(dp),
+        d=float(dd),
+        shared=float(shared),
+        union=float(union),
+        switch=float(switch),
+        gaps=float(gaps),
+        outside=pair["span_us"] - float(window),
+        span=pair["span_us"],
+    )
+
+
+def all_transfers(batches):
+    """Whole-device span of assigned Decode copies, including unpaired head/tail batches."""
+    intervals = [(a, b) for rows in batches.values() for a, b, _ in rows]
+    if not intervals:
+        raise ValueError("no Decode copies")
+    merged = Activity(intervals).spans
+    window = merged[-1][1] - merged[0][0]
+    union = sum(b - a for a, b in merged)
+    shared = sum(b - a for a, b in intervals) - union
+    return (
+        f"含未配对调用的 Decode 拷贝 {len(intervals)} 笔，首笔开始至末笔结束 {window / 1000:.3f} ms，"
+        f"交集 {shared / 1000:.3f} ms，并集 {union / 1000:.3f} ms，跨度内未搬运时间 {(window - union) / 1000:.3f} ms。"
+    )
+
+
+def measure(folder):
+    name = folder.name
+    mode = MODES[name]
+    serial = mode in ("serial", "serial_multi")
+    ordered = mode in ("event", "fast_event")
+    cap = 3 if name in FAMILIES[2] else 2
+    rows = 1 if name in FAMILIES[0] else PREDICTION_ROWS
+    saved = read(folder / "native/timing_result.json")
+    samples = saved["stream_samples"]
+    if (
+        len(samples) != REQUESTS
+        or saved["output_match"] is not True
+        or any(not 0 < s["decode_us"] < float("inf") for s in samples)
+    ):
+        raise ValueError("incomplete timing")
+    command = read(folder / "native/command.json")
+    offload = json.loads(command[command.index("--additional-config") + 1])["expert_offload_config"]
+    if (
+        offload["host_update_backend"] != "native"
+        or offload["expert_prefetch_num"] != cap
+        or offload.get("expert_prefetch_tokens", 1) != rows
+        or offload["native_parallel_demand"] != (not serial)
+        or offload["native_parallel_completed_fastpath"] != (not serial)
+        or offload.get("native_parallel_device_ordered", False) != ordered
+        or offload.get("native_parallel_stage_copy", False) != (mode == "staged")
+    ):
+        raise ValueError(f"{name} configuration mismatch")
+    if offload.get("native_parallel_reuse_plan"):
+        raise ValueError("plan reuse in direct control")
+    case = load_case(folder, folder, TOKENS, mode, cache_only=False)
+    pairs = case["pairs"]
+    if any(
+        not p.get("demand_rows") or p["prefetch_rows"] != min(p["demand_rows"], rows) or len(p["prefetch_loaded"]) > cap
+        for p in pairs
+    ):
+        raise ValueError("unexpected prediction shape or count")
+    batches = {}
+    _, audit = read_model_rows(folder, serial=serial, by_call=batches)
+    for pair in pairs:
+        pair["cost"] = device_cost(pair, batches)
+        if (ordered or serial) and pair["cost"]["shared"] > 0:
+            raise ValueError("overlap on an ordered transfer")
+    timing = [s["decode_us"] / 1000 for s in samples]
+    denom = sum(p["cost"]["union"] for p in pairs)
+    if not denom:
+        raise ValueError("no copies in pairs")
+    row = expert_metrics(pairs)
+    count = len(pairs)
+    early = [early_submission(p) for p in pairs]
+    if None in early:
+        raise ValueError("incomplete Host stages")
+    mean = fmean(timing)
+    avg = {k: fmean(p["cost"][k] for p in pairs) for k in METRICS}
+    lines = [
+        f"{name} 正式 Decode {mean:.3f} ms，标准差 {pstdev(timing):.3f}，TPOT {mean / (TOKENS - 1):.3f} ms/token，"
+        f"配对 {count}，排除 {case['excluded']}，命中 {row['hit_pct']:.3f}%，H2D {row['mib']:.3f} MiB/对。",
+        f"按需请求 {fmean(len(p['requested']) for p in pairs):.3f}，旧命中 {row['old']:.3f}，"
+        f"预取提供 {row['supplied']:.3f}，预取加载 {row['loaded']:.3f}，按需加载 {row['demand']:.3f}。",
+        f"Host 重叠 {sum(p['overlap_us'] > 0 for p in pairs) / count:.2%}，按需提前提交 {sum(early) / count:.2%}，"
+        f"设备有交集的对数占比 {sum(p['cost']['shared'] > 0 for p in pairs) / count:.2%}，"
+        f"交集/并集时间 {sum(p['cost']['shared'] for p in pairs) / denom:.2%}。",
+        f"预取 {avg['p']:.3f}，按需 {avg['d']:.3f}，交集 {avg['shared']:.3f}，并集 {avg['union']:.3f}，"
+        f"两批间隔 {avg['switch']:.3f}，其余设备间隙 {avg['gaps']:.3f}，余项 {avg['outside']:.3f}，"
+        f"总过程 {avg['span']:.3f}。",
+        all_transfers(batches),
+        *audit,
+    ]
+    # Keep system settings and request signatures for cross-service checks.
+    reserved = {
+        "native_parallel_demand",
+        "native_parallel_completed_fastpath",
+        "native_parallel_device_ordered",
+        "native_parallel_stage_copy",
+        "host_sync_library",
+        "host_sync_demand_cpu",
+    }
+    return dict(
+        name=name,
+        mean=mean,
+        visits=by_visit(pairs),
+        output=case["output"],
+        lines=lines,
+        settings=(
+            saved["physical_npu"],
+            saved["expert_host_allocator"],
+            {k: v for k, v in offload.items() if k not in reserved},
+            command[command.index("serve") + 1],
+            command[command.index("--speculative-config") + 1],
+        ),
+    )
+
+
+def load_identity(pair):
+    return (work_key(pair), tuple(sorted(pair["prefetch_loaded"])), tuple(sorted(pair["demand_loaded"])))
+
+
+def compare(a, b):
+    if (a["output"], a["settings"]) != (b["output"], b["settings"]):
+        raise ValueError("request output, usage or system configuration mismatch")
+    x, y = a["visits"], b["visits"]
+    visits = x.keys() & y.keys()
+    common = [(x[k]["cost"], y[k]["cost"]) for k in visits if load_identity(x[k]) == load_identity(y[k])]
+    if not common:
+        raise ValueError("no exact matches")
+    direct = {"parallel2_fast", "parallel2_multi", "parallel3_multi"}
+    label = f"{a['name']} → {b['name']}"
+    change = 100 * (b["mean"] / a["mean"] - 1)
+    lines = [
+        f"{label} 正式 Decode 变化 {change:+.3f}%，同需求 {len(visits)}，"
+        f"同加载 {len(common)}/{len(x)},{len(common)}/{len(y)}。",
+        "样本 | 对数 | Δ提交起点 | Δ预取 | Δ按需 | Δ交集 | Δ并集 | Δ两批间隔 | "
+        "Δ其余设备间隙 | Δ余项 | Δ总过程 | 对并集变化贡献 | 对总变化贡献",
+    ]
+    sections = [("全部", common)]
+    if a["name"] in direct or b["name"] in direct:
+        side = 0 if a["name"] in direct else 1
+        sections.extend(
+            (label, [r for r in common if (r[side]["shared"] > 0) == flag])
+            for label, flag in (("有交集", True), ("无交集", False))
+        )
+    for title, part in sections:
+        if not part:
+            continue
+        deltas = [fmean(new[k] - old[k] for old, new in part) for k in METRICS]
+        weight = len(part) / len(common)
+        weighted = [deltas[METRICS.index(k)] * weight for k in ("union", "span")]
+        lines.append(" | ".join([title, str(len(part)), *(f"{v:+.3f}" for v in deltas + weighted)]))
+    return lines
+
+
+def analyze(root, names, log):
+    cases = []
+    log(f"SOURCE={root}", f"各组原始统计与重统计见 {root / 'summary.txt'}")
+    for name in names:
+        print(f"READ {name}", flush=True)
+        case = measure(root / "token128" / name)
+        log(*case["lines"])
+        cases.append(case)
+    for a, b in combinations(cases, 2):
+        log(*compare(a, b))
+    return cases
+
+
+def balanced(rounds):
+    if len(rounds) != 2 or any(tuple(c["name"] for c in run) != FAMILIES[1] for run in rounds):
+        raise ValueError("need both complete multi-row rounds")
+    first = rounds[0][0]
+    if any((c["output"], c["settings"]) != (first["output"], first["settings"]) for run in rounds for c in run):
+        raise ValueError("cross-round signatures or settings differ")
+    lines = ["正反两轮按服务等权，正数表示变慢。两轮只检查方向与顺序漂移，不能证明长期稳定性。"]
+    for i, j in combinations(range(len(rounds[0])), 2):
+        base = [run[i]["mean"] for run in rounds]
+        new = [run[j]["mean"] for run in rounds]
+        deltas = [v - u for u, v in zip(base, new)]
+        direction = "两轮均缩短" if max(deltas) < 0 else "两轮均增加" if min(deltas) > 0 else "方向不一致或持平"
+        lines.append(
+            f"{rounds[0][i]['name']} → {rounds[0][j]['name']}  ΔDecode {deltas[0]:+.3f}/{deltas[1]:+.3f} ms，"
+            f"合并 {100 * (fmean(new) / fmean(base) - 1):+.3f}%，{direction}"
+        )
+    return lines
+
+
+def retest(root, log):
+    names = FAMILIES[1]
+    directories = []
+    for index, order in enumerate((names, names[::-1]), 1):
+        directory = root / f"round_{index:02d}"
+        command = [
+            "numactl",
+            f"--membind={NUMA}",
+            sys.executable,
+            "-u",
+            "-B",
+            str(ROOT / "script/run_native_overlap_suite.py"),
+            "--npu",
+            str(NPU),
+            "--host-cpus",
+            CPUS,
+            "--expert-host-allocator",
+            "acl_legacy",
+            "--tokens",
+            str(TOKENS),
+            "--variant",
+            *order,
+            "--output-root",
+            str(directory),
+        ]
+        path = root / f"round_{index:02d}.log"
+        log(f"真实模型第 {index} 轮 NPU={NPU} NUMA={NUMA} CPU={CPUS} 顺序={order} 日志={path}")
+        with path.open("x", encoding="utf-8") as stream:
+            subprocess.run(command, cwd=ROOT, stdout=stream, stderr=subprocess.STDOUT, check=True)
+        log(f"完成第 {index} 轮，原报告 {directory / 'summary.txt'}")
+        directories.append(directory)
+    rounds = [analyze(directory, names, log) for directory in directories]
+    log(*balanced(rounds))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    options = parser.add_mutually_exclusive_group()
+    options.add_argument("--source", type=Path, help="existing run containing token128/ or model/token128/")
+    options.add_argument(
+        "--retest", action="store_true", help="run three real multi-row model groups twice in reverse order"
+    )
+    args = parser.parse_args()
+    root = next_output(ROOT, "native_parallel_cost")
+    summary = root / "summary.txt"
+
+    def log(*lines):
+        text = "\n".join(lines) + "\n"
+        with summary.open("a", encoding="utf-8") as f:
+            f.write(text)
+        print(text, end="", flush=True)
+
+    log(f"SUMMARY_FILE={summary}", *HEADER)
+    try:
+        if args.retest:
+            retest(root, log)
+        else:
+            source = args.source or ROOT / "bench_results/native_h2d_retest_02"
+            if (source / "model/token128").is_dir():
+                source = source / "model"
+            found = False
+            for family in FAMILIES:
+                names = [name for name in family if (source / "token128" / name).is_dir()]
+                if len(names) >= 2:
+                    found = True
+                    analyze(source, names, log)
+            if not found:
+                raise ValueError(f"no comparable real profiles in {source}")
+    except (
+        ValueError,
+        OSError,
+        RuntimeError,
+        KeyError,
+        ArithmeticError,
+        TypeError,
+        subprocess.CalledProcessError,
+    ) as exc:
+        log(f"INCOMPLETE {exc}", f"SUMMARY_FILE={summary}")
+        return 1
+    log(f"SUMMARY_FILE={summary}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

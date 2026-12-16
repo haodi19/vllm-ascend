@@ -1,0 +1,186 @@
+# SPDX-License-Identifier: Apache-2.0
+import importlib
+import json
+import sys
+import unittest
+from decimal import Decimal
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+with patch.object(sys, "path", [str(Path(__file__).resolve().parents[3] / "script"), *sys.path]):
+    cost = importlib.import_module("analyze_native_parallel_cost")
+    run = importlib.import_module("run_native_moe_compare")
+    io = importlib.import_module("measure_native_h2d_overlap")
+
+
+def sample():
+    return dict(
+        layer=1,
+        prefetch_call=1,
+        demand_call=2,
+        prefetch_rows=3,
+        demand_rows=3,
+        requested=[5, 9],
+        old_hits=0,
+        supplied=1,
+        prefetch_loaded=[5],
+        demand_loaded=[9],
+        prefetch_bytes=cost.EXPERT_BYTES,
+        demand_bytes=cost.EXPERT_BYTES,
+        prefetch_host_us=10.0,
+        demand_host_us=12.0,
+        signed_gap_us=-6.0,
+        overlap_us=6.0,
+        demand_sync_us=9.0,
+        prefetch_cost=dict(after_sync=1.0),
+        demand_cost=dict(before_submit=1.0, submit=1.0, before_sync=0.0, after_sync=1.0),
+        span_us=16.0,
+    )
+
+
+def copies(start):
+    return [(Decimal(t), Decimal(t + 1), None) for t in range(start, start + cost.PARTS)]
+
+
+def service(name, mean, pairs=()):
+    return dict(name=name, mean=mean, visits=cost.by_visit(pairs), output="reference", settings=(3,))
+
+
+class TestNativeParallelCost(unittest.TestCase):
+    def test_union_switch_gaps_and_zero_load(self):
+        pair = sample()
+        split = cost.device_cost(pair, {1: copies(1), 2: copies(3)})
+        self.assertEqual((split["shared"], split["union"], split["switch"], split["outside"]), (2, 6, 0, 10))
+        self.assertEqual(split["submit"], 5)
+        first = copies(1)
+        first[-1] = (Decimal(5), Decimal(6), None)
+        split = cost.device_cost(pair, {1: first, 2: copies(8)})
+        self.assertEqual(
+            (split["shared"], split["union"], split["switch"], split["gaps"], split["outside"]), (0, 8, 2, 1, 5)
+        )
+        for role in ("prefetch", "demand"):
+            pair[role + "_loaded"] = []
+            pair[role + "_bytes"] = 0
+        split = cost.device_cost(pair, {})
+        self.assertEqual((split["union"], split["outside"]), (0, 16))
+
+    def test_whole_capture_includes_unpaired_batches(self):
+        report = cost.all_transfers({1: copies(2), 2: copies(4), 17: copies(10)})
+        self.assertIn("12 笔", report)
+        self.assertIn("交集 0.002 ms，并集 0.010 ms", report)
+        self.assertIn("未搬运时间 0.002 ms", report)
+        with self.assertRaisesRegex(ValueError, "no Decode copies"):
+            cost.all_transfers({})
+
+    def test_invalid_transfer_or_span(self):
+        p = sample()
+        with self.assertRaisesRegex(ValueError, "assignment"):
+            cost.device_cost(p, {1: copies(1), 2: copies(5)[:-1]})
+        p["span_us"] = 1
+        with self.assertRaises(ValueError):
+            cost.device_cost(p, {1: copies(1), 2: copies(5)})
+
+    def test_serial_lane_and_dual_use_same_call_ids(self):
+        markers = []
+        callbacks = []
+        for call, kind, t in ((1, "prefetch", 1), (2, "reactive", 6)):
+            callbacks.append(dict(call=call, kind=kind, layer=1, tid="1", pid="7"))
+            for stage, start, dur in (("load_submit", t, 1), ("synchronize", t + 1, 3), ("expert_load_evidence", t, 1)):
+                name = f"moe_offload/{stage}|kind={kind}|layer=1|call={call}|loaded=1|bytes={cost.EXPERT_BYTES}"
+                markers.append(dict(ph="X", pid=7, tid=1, ts=start, dur=dur, name=name))
+            for i in range(4):
+                markers.append(dict(ph="X", pid=9, tid=10, ts=t + i, dur=1, name="MEMCPY_ASYNC"))
+        batches = {}
+        with (
+            patch.object(io, "events", return_value=markers),
+            patch.object(io, "calibration", return_value=((0, 20), 0, {"9"})),
+        ):
+            io.copies(None, {("9", "10"): "serial"}, callbacks=callbacks, by_call=batches)
+        self.assertEqual(batches, {1: copies(1), 2: copies(6)})
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            io.select_decode_rows(copies(1), [(1, 5, 4, 1)], 0, "prefetch", by_call=batches)
+
+    def test_same_loads_and_contributions(self):
+        p = sample()
+        p["cost"] = cost.device_cost(p, {1: copies(1), 2: copies(3)})
+        q = dict(p, cost=dict(p["cost"], shared=0.0, span=17.0))
+        z = dict(q, cost=dict(q["cost"], span=19.0))
+        diff = dict(q, prefetch_loaded=[9], demand_loaded=[5])
+        a = service("parallel2_multi", 100, [p, q, p])
+        b = service("parallel2_event", 101, [q, z, diff])
+        lines = cost.compare(a, b)
+        self.assertIn("同加载 2/3", lines[0])
+        self.assertIn("对并集变化贡献", lines[1])
+        self.assertEqual([line.split(" | ")[-1] for line in lines[-3:]], ["+1.500", "+0.500", "+1.000"])
+        b["output"] = "different"
+        with self.assertRaisesRegex(ValueError, "mismatch"):
+            cost.compare(a, b)
+
+    def test_variants_accept_actual_command_layout(self):
+        def extract(_folder, *, serial, by_call):
+            by_call.update({1: copies(1), 2: copies(6)})
+            return [], []
+
+        p = sample()
+        result = dict(
+            physical_npu=3,
+            expert_host_allocator="acl_legacy",
+            output_match=True,
+            stream_samples=[dict(decode_us=2000)] * 20,
+        )
+        fixture = dict(output="test", pairs=[p], excluded={})
+        text = (cost.ROOT / "script/test_graph2.sh").read_text(encoding="utf-8")
+        with (
+            TemporaryDirectory() as tmp,
+            patch.object(cost, "load_case", return_value=fixture),
+            patch.object(cost, "read_model_rows", side_effect=extract),
+        ):
+            cases = []
+            for name in cost.FAMILIES[1]:
+                parallel = name.startswith("parallel")
+                folder = Path(tmp) / name
+                (folder / "native").mkdir(parents=True)
+                argv = run.service_command(
+                    text,
+                    "native",
+                    folder / "lib",
+                    8156,
+                    host_cpus=(63, 62),
+                    prefetch_experts=2,
+                    parallel_demand=parallel,
+                    completed_fastpath=parallel,
+                    expert_host_allocator="acl_legacy",
+                    parallel_trial=cost.MODES[name],
+                )
+                (folder / "native/command.json").write_text(json.dumps(argv))
+                (folder / "native/timing_result.json").write_text(json.dumps(result))
+                cases.append(cost.measure(folder))
+            self.assertEqual(cases[0]["settings"], cases[1]["settings"])
+            self.assertEqual(cases[1]["settings"], cases[2]["settings"])
+            self.assertEqual(cases[0]["mean"], 2.0)
+            p["prefetch_rows"] = 1
+            with self.assertRaisesRegex(ValueError, "shape"):
+                cost.measure(folder)
+
+    def test_reversed_retest_and_output_gate(self):
+        names = cost.FAMILIES[1]
+        rounds = [[service(n, t) for n, t in zip(names, times)] for times in ((100, 98, 95), (102, 103, 94))]
+        with (
+            TemporaryDirectory() as tmp,
+            patch.object(cost.subprocess, "run") as execute,
+            patch.object(cost, "analyze", side_effect=rounds),
+        ):
+            cost.retest(Path(tmp), lambda *_: None)
+            self.assertEqual(execute.call_count, 2)
+            for call, order in zip(execute.call_args_list, (names, names[::-1])):
+                cmd = call.args[0]
+                self.assertEqual(tuple(cmd[cmd.index("--variant") + 1 : cmd.index("--output-root")]), order)
+                self.assertIn("--membind=1", cmd)
+                self.assertIn("128", cmd)
+        report = cost.balanced(rounds)
+        self.assertIn("方向不一致", report[1])
+        self.assertIn("两轮均缩短", report[2])
+        rounds[1][2]["output"] = "different"
+        with self.assertRaisesRegex(ValueError, "signatures"):
+            cost.balanced(rounds)

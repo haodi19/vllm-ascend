@@ -513,6 +513,24 @@ numactl --membind=1 python -u -B script/run_native_overlap_suite.py \
 若没有单次拷贝的明确字节数，则按四段合计 12.75 MiB 的专家计界。界过宽时无法确定交集的实际带宽。
 专项测试不包含模型计算，不能将其结果直接代入模型短时重叠区间。
 
+## 同层预取与按需的成本分解
+
+在已加载项目环境的 `vllm-ascend` 根目录运行。默认命令只读 `bench_results/native_h2d_retest_02/model/token128/` 的标准上限 2 和 Event 两组，不启动服务。也可用 `--source` 指向同一批次、含 `token128/` 的结果根目录。
+
+```bash
+python -u -B script/analyze_native_parallel_cost.py
+```
+
+需要控制服务先后顺序时，下面的命令只使用真实模型，独立于历史采集。它在物理 NPU 3 上按 NUMA 1 分配，沿用 CPU 63、62 和 `acl_legacy`。上限固定为 2，最多 3 行预测。第一轮依次执行 `prefetch2_multi`、`parallel2_multi`、`parallel2_event`，第二轮反序。每组 5 次预热、20 次无采集计时、同一服务 1 次 profile，沿用原套件的恢复和校验。
+
+```bash
+python -u -B script/analyze_native_parallel_cost.py --retest
+```
+
+每次新建 `bench_results/native_parallel_cost_XX/`，只需查看顶层 `summary.txt`。重测的完整指标与原始日志保存在各轮子目录。检查同层、层内访问序号、需求专家 ID 集合、行数、两阶段加载 ID 集合、字节与缓存计数一致的配对。每次 Host 提交到同步返回的窗口按校准余量向两端扩展，正向和反向匹配必须得到相同的整笔拷贝。不能唯一归属时不强行匹配。跨服务核对输出摘要、用量、配置和卡号，未通过时不合并两轮结果。
+
+“有交集”和“无交集”按直接并行组的设备拷贝分类，贡献等于该类平均差乘以该类配对占比。只用它们定位差异，不能视为随机分组。比较正式 Decode 时先看正反两轮方向，再核对实际搬运量和并集。设备时间并集不要求知道跨界拷贝的中途字节进度，不能从中推出交集内瞬时带宽。
+
 <a id="验证状态"></a>
 
 本地 CPU 测试覆盖加载分片顺序、原缓冲地址复用、prefill/eager 非零槽位、布局不匹配拒绝、替换后旧缓冲释放和原生任务执行。NPU 检查已集成到原测试入口；需要在目标服务器上运行后才能确认新版本的模型输出与性能。既有实验数据仍对应当时版本，不回填为本次改动的效果。
