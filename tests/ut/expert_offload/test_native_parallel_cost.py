@@ -45,7 +45,7 @@ def copies(start):
 
 
 def service(name, mean, pairs=()):
-    return dict(name=name, mean=mean, visits=cost.by_visit(pairs), output="reference", settings=(3,))
+    return dict(name=name, mean=mean, visits=cost.by_visit(pairs), output="reference", settings={"physical_npu": 3})
 
 
 class TestNativeParallelCost(unittest.TestCase):
@@ -159,12 +159,42 @@ class TestNativeParallelCost(unittest.TestCase):
                     expert_host_allocator="acl_legacy",
                     parallel_trial=cost.MODES[name],
                 )
+                # A resumed serial group uses a new control port in its saved same-service argv.
+                port = 18157 if name == "prefetch2_multi" else 18156
+                argv = run.profile_command(argv, folder / "profile", port)
                 (folder / "native/command.json").write_text(json.dumps(argv))
                 (folder / "native/timing_result.json").write_text(json.dumps(result))
                 cases.append(cost.measure(folder))
             self.assertEqual(cases[0]["settings"], cases[1]["settings"])
             self.assertEqual(cases[1]["settings"], cases[2]["settings"])
             self.assertEqual(cases[0]["mean"], 2.0)
+            self.assertIn("callback_timing_port=18157", " ".join(cases[0]["lines"]))
+            cost.compare(cases[0], cases[1])
+            original = cases[0]["settings"]
+            for field in (
+                "physical_npu",
+                "offload.host_sync_worker_cpu",
+                "offload.callback_mstx_enabled",
+                "callback_timing_enabled",
+                "model",
+                "speculative_config",
+                "expert_host_allocator",
+            ):
+                self.assertIn(field, original)
+                altered = dict(cases[0], settings={**original, field: None})
+                with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
+                    cost.compare(altered, cases[1])
+            index = argv.index("--additional-config") + 1
+            cfg = json.loads(argv[index])
+            for invalid in (True, -1, 65536, "18156"):
+                cfg["expert_offload_config"]["callback_timing_port"] = invalid
+                argv[index] = json.dumps(cfg)
+                (folder / "native/command.json").write_text(json.dumps(argv))
+                with self.assertRaisesRegex(ValueError, "invalid callback_timing_port"):
+                    cost.measure(folder)
+            cfg["expert_offload_config"]["callback_timing_port"] = 18156
+            argv[index] = json.dumps(cfg)
+            (folder / "native/command.json").write_text(json.dumps(argv))
             for case in cases[3:]:
                 self.assertEqual(case["settings"], cases[0]["settings"])
             p["layer"] = 3

@@ -138,6 +138,10 @@ def measure(folder):
         or offload.get("native_parallel_stage_copy", False) != (mode == "staged")
     ):
         raise ValueError(f"{name} configuration mismatch")
+    # A resumed service may select a fresh port. Keep the control mode and MSTX flag comparable.
+    port = offload.get("callback_timing_port", 0)
+    if type(port) is not int or (port and not 1024 <= port <= 65535):
+        raise ValueError(f"{name} invalid callback_timing_port")
     if offload.get("native_parallel_reuse_plan"):
         raise ValueError("plan reuse in direct control")
     case = load_case(folder, folder, TOKENS, mode, cache_only=False)
@@ -177,6 +181,7 @@ def measure(folder):
         f"预取 {avg['p']:.3f}，按需 {avg['d']:.3f}，交集 {avg['shared']:.3f}，并集 {avg['union']:.3f}，"
         f"两批间隔 {avg['switch']:.3f}，其余设备间隙 {avg['gaps']:.3f}，余项 {avg['outside']:.3f}，"
         f"总过程 {avg['span']:.3f}。",
+        f"{name} NPU={saved['physical_npu']} callback_timing_port={port}（比较控制服务是否开启，允许端口号不同）。",
         all_transfers(batches),
         *audit,
     ]
@@ -193,6 +198,7 @@ def measure(folder):
         "native_parallel_device_ordered",
         "native_parallel_stage_copy",
         "native_prefetch_extra_layers",
+        "callback_timing_port",
         "host_sync_library",
         "host_sync_demand_cpu",
     }
@@ -202,13 +208,14 @@ def measure(folder):
         visits=by_visit(pairs),
         output=case["output"],
         lines=lines,
-        settings=(
-            saved["physical_npu"],
-            saved["expert_host_allocator"],
-            {k: v for k, v in offload.items() if k not in reserved},
-            command[command.index("serve") + 1],
-            command[command.index("--speculative-config") + 1],
-        ),
+        settings={
+            "physical_npu": saved["physical_npu"],
+            "expert_host_allocator": saved["expert_host_allocator"],
+            "callback_timing_enabled": bool(port),
+            "model": command[command.index("serve") + 1],
+            "speculative_config": command[command.index("--speculative-config") + 1],
+            **{f"offload.{k}": v for k, v in offload.items() if k not in reserved},
+        },
     )
 
 
@@ -216,9 +223,18 @@ def load_identity(pair):
     return (work_key(pair), tuple(sorted(pair["prefetch_loaded"])), tuple(sorted(pair["demand_loaded"])))
 
 
+def check_compatible(a, b, context="comparison"):
+    """Report changed keys without logging request content or secrets."""
+    left, right = a["settings"], b["settings"]
+    changed = sorted(k for k in left.keys() | right.keys() if k not in left or k not in right or left[k] != right[k])
+    if a["output"] != b["output"]:
+        changed.append("output digest or usage")
+    if changed:
+        raise ValueError(f"{context} mismatch {a['name']} vs {b['name']}: {', '.join(changed)}")
+
+
 def compare(a, b):
-    if (a["output"], a["settings"]) != (b["output"], b["settings"]):
-        raise ValueError("request output, usage or system configuration mismatch")
+    check_compatible(a, b)
     x, y = a["visits"], b["visits"]
     visits = x.keys() & y.keys()
     same = [k for k in visits if load_identity(x[k]) == load_identity(y[k])]
@@ -261,8 +277,7 @@ def compare(a, b):
 
 def compare_layers(a, b):
     """Condition on demand, never on the loads modified by the policy."""
-    if (a["output"], a["settings"]) != (b["output"], b["settings"]):
-        raise ValueError("request output, usage or system configuration mismatch")
+    check_compatible(a, b)
     x, y = a["visits"], b["visits"]
     matched = [(x[k], y[k], None) for k in x if k in y]
     if not matched:
@@ -322,8 +337,9 @@ def balanced(rounds):
     if len(rounds) != 2 or names not in (FAMILIES[1], LAYER_GROUPS) or tuple(c["name"] for c in rounds[1]) != names:
         raise ValueError("need both complete multi-row rounds")
     first = rounds[0][0]
-    if any((c["output"], c["settings"]) != (first["output"], first["settings"]) for run in rounds for c in run):
-        raise ValueError("cross-round signatures or settings differ")
+    for number, run in enumerate(rounds, 1):
+        for case in run:
+            check_compatible(first, case, f"round {number} signatures or settings")
     lines = ["正反两轮按服务等权，正数表示变慢。两轮只检查方向与顺序漂移，不能证明长期稳定性。"]
     for i, j in LAYER_COMPARISONS if names == LAYER_GROUPS else combinations(range(len(names)), 2):
         base = [run[i]["mean"] for run in rounds]
