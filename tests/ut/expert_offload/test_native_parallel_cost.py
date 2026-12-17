@@ -269,6 +269,63 @@ class TestNativeParallelCost(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "layer-specific"):
                     run.verify_parallel_trial(mode, wrong)
 
+    def test_layer_event_positions(self):
+        batches = {1: copies(1) + copies(5), 2: copies(7)}
+        report = cost.fence_report([sample()], batches, "layered_tail")
+        self.assertIn("两侧大权重交集 0.000", report)
+        self.assertIn("按需权重交集 2.000", report)
+        with self.assertRaisesRegex(ValueError, "before full"):
+            cost.fence_report([sample()], batches, "layered_full")
+        batches[2] = copies(6)
+        with self.assertRaisesRegex(ValueError, "before weights"):
+            cost.fence_report([sample()], batches, "layered_tail")
+        self.assertIn("两侧大权重交集 1.000", cost.fence_report([sample()], batches, "layered"))
+        batches[2] = copies(9)
+        cost.fence_report([sample()], batches, "layered_full")
+
+    def test_layer_event_configuration_and_confirmation(self):
+        text = (cost.ROOT / "script/test_graph2.sh").read_text(encoding="utf-8")
+        for trial, fence in cost.LAYER_FENCES.items():
+            command = run.service_command(
+                text,
+                "native",
+                Path("lib"),
+                8156,
+                host_cpus=(63, 62),
+                prefetch_experts=2,
+                parallel_demand=True,
+                completed_fastpath=True,
+                parallel_trial=trial,
+            )
+            fields = json.loads(command[command.index("--additional-config") + 1])["expert_offload_config"]
+            self.assertEqual(fields["native_parallel_layer_fence"], fence)
+            self.assertFalse(fields.get("native_parallel_device_ordered", False))
+            self.assertEqual(fields["expert_prefetch_tokens"], 3)
+            layers = list(cost.EXTRA_PREFETCH_LAYERS)
+            log = [
+                f"[MOE-NATIVE] PREFETCH_EXTRA_LAYERS={layers}",
+                "[MOE-NATIVE] PARALLEL_REUSE_PLAN=False PREDICTION_ROWS=3",
+            ]
+            log.extend(f"[MOE-NATIVE] LAYER_FENCE={fence} layer={i}" for i in layers)
+            run.verify_parallel_trial(trial, "\n".join(log))
+            with self.assertRaisesRegex(RuntimeError, "fence"):
+                run.verify_parallel_trial(trial, "\n".join(log[:-1]))
+
+    def test_one_round_fence_sweep(self):
+        with (
+            TemporaryDirectory() as tmp,
+            patch.object(cost, "next_output", return_value=Path(tmp)),
+            patch.object(cost, "wait_port_free"),
+            patch.object(cost.subprocess, "run") as run_mock,
+            patch.object(cost, "analyze") as analyze,
+        ):
+            self.assertEqual(cost.main(["--retest", "--fence-sweep", "--npu", "5", "--numa", "1", "--auto-ports"]), 0)
+            cmd = run_mock.call_args.args[0]
+            self.assertEqual(run_mock.call_count, 1)
+            self.assertEqual(cmd[cmd.index("--npu") + 1], "5")
+            self.assertEqual(tuple(cmd[cmd.index("--variant") + 1 : cmd.index("--output-root")]), cost.FENCE_GROUPS)
+            self.assertEqual(analyze.call_args.args[1], cost.FENCE_GROUPS)
+
     def test_layer_sweep_reverses_all_four_and_reports_interaction(self):
         cases = [service(name, mean) for name, mean in zip(cost.LAYER_GROUPS, (100, 98, 101, 97))]
         with (

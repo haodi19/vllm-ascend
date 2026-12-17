@@ -44,6 +44,23 @@ class LayoutAndConfig(unittest.TestCase):
         )
         config.validate_native_update_config(good)
         config.validate_native_update_config(dict(good, native_parallel_demand=True))
+        fenced = dict(
+            good,
+            native_parallel_demand=True,
+            native_parallel_completed_fastpath=True,
+            native_parallel_layer_fence="weights",
+        )
+        config.validate_native_update_config(fenced)
+        config.validate_native_update_config(dict(fenced, native_parallel_layer_fence="full"))
+        for invalid in (
+            dict(native_prefetch_extra_layers=None),
+            dict(native_parallel_layer_fence="unknown"),
+            dict(native_parallel_completed_fastpath=False),
+            dict(native_parallel_device_ordered=True),
+            dict(native_parallel_stage_copy=True),
+        ):
+            with self.assertRaisesRegex(ValueError, "layer_fence"):
+                config.validate_native_update_config(dict(fenced, **invalid))
         for invalid in ([], [1, 1], [-1], [True], "1", [1.0]):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 config.validate_native_update_config(dict(good, native_prefetch_extra_layers=invalid))

@@ -30,6 +30,8 @@ class ParallelDemand(unittest.TestCase):
         staged=False,
         event=False,
         vote=False,
+        tail=False,
+        split=False,
     ):
         self.policy = lrc.Policy(1, 8, 32, 0.9, 1.0, 0.5, 0.3, 0.01, True)
         self.source = np.arange(8 * 16, dtype=np.uint8).reshape(8, 16)
@@ -38,10 +40,11 @@ class ParallelDemand(unittest.TestCase):
         self.demand_mapping = self.mapping.copy()
         if self.reuse_plan:
             self.demand_mapping.fill(STALE_MAPPING)
+        offsets = (0, 8, 12, 14) if split else (0,)
         self.table = lrc.NativeTransfers(
-            [[row.ctypes.data] for row in self.source],
-            [[row.ctypes.data] for row in self.destination],
-            [16],
+            [[row.ctypes.data + offset for offset in offsets] for row in self.source],
+            [[row.ctypes.data + offset for offset in offsets] for row in self.destination],
+            [8, 4, 2, 2] if split else [16],
             0,
             "",
             True,
@@ -66,8 +69,10 @@ class ParallelDemand(unittest.TestCase):
         extra = (True,) if self.reuse_plan else ()
         if staged:
             extra = (self.reuse_plan, True)
-        if event or vote:
+        if event or vote or tail:
             extra = (self.reuse_plan, staged, event, vote)
+        if tail:
+            extra += (True,)
         self.state = lrc.link_native_parallel_tasks(*self.tasks, hold, self.completed_fastpath, *extra)
         self.errors = []
         self.threads = []
@@ -194,6 +199,22 @@ class CompletedFastPath(ParallelDemand):
             lrc.run_native_update_for_test(task)
         self.assertEqual(self.state.status()["event_waits"], 1)
         self.assert_weights()
+
+    def test_scale_tail_two_experts_then_empty_prefetch(self):
+        self.fixture(prefetch=(4, 5), demand=(5, 6), cap=2, hold=False, event=True, tail=True, split=True)
+        self.assertTrue(self.state.scale_tail)
+        for _ in range(2):
+            for task in self.tasks:
+                lrc.run_native_update_for_test(task)
+            self.mapping[:] = self.demand_mapping
+            self.assert_weights()
+        self.assertEqual(self.state.status()["event_waits"], 1)
+        self.assertEqual(self.state.status()["consumed"], 2)
+
+    def test_invalid_scale_tail(self):
+        for event, split in ((False, True), (True, False)):
+            with self.assertRaisesRegex(ValueError, "scale tail"):
+                self.fixture(event=event, split=split, tail=True)
 
     def test_event_consumed_even_when_demand_has_no_new_copy(self):
         self.fixture(demand=(4,), hold=False, event=True)

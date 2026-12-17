@@ -17,10 +17,14 @@ MARKER = "\nNATIVE_PAIR_PROCESS\n"
 MULTI_ABLATIONS = ("router", "staged", "router_staged", "event")
 # Fixed before the new runs using the earlier cap-2 vs cap-3 multi-row capture.
 EXTRA_PREFETCH_LAYERS = (1, 2, 10, 22, 24, 30, 38, 42)
-LAYER_TRIALS = ("serial_layered", "layered")
+LAYER_FENCES = {"layered_full": "full", "layered_tail": "weights"}
+LAYER_TRIALS = ("serial_layered", "layered", *LAYER_FENCES)
+FENCE_GROUPS = ("parallel2_layered", *(f"parallel2_{m}" for m in LAYER_FENCES))
+FENCE_COMPARISONS = tuple((a, b) for i, a in enumerate(FENCE_GROUPS) for b in FENCE_GROUPS[i + 1 :])
 PARALLEL_TRIALS = {
     "prefetch2_layered": (2, "serial_layered"),
     "parallel2_layered": (2, "layered"),
+    **{f"parallel2_{m}": (2, m) for m in LAYER_FENCES},
     "parallel2_fast_event": (2, "fast_event"),
     "parallel3_vote": (3, "vote"),
     **{f"parallel{cap}_{mode}": (cap, mode) for cap in (1, 2, 3) for mode in ("lean", "multi", "both")},
@@ -71,6 +75,7 @@ TRIAL_COMPARISONS = tuple(
     ("prefetch2_multi", "prefetch2_layered"),
     ("parallel2_multi", "parallel2_layered"),
     ("prefetch2_layered", "parallel2_layered"),
+    *FENCE_COMPARISONS,
     ("parallel2_multi", "parallel3_vote"),
     ("parallel3_multi", "parallel3_vote"),
 )
@@ -249,6 +254,7 @@ def analyze(items):
                     supplied=len(useful),
                     inflight_reused=inflight,
                     event_wait=row.get("parallel_execution", {}).get("meta", {}).get("event_wait"),
+                    scale_tail=row.get("parallel_execution", {}).get("meta", {}).get("scale_tail"),
                     third=int(pe["third"]) if "third" in pe else None,
                     votes=int(pe["votes"]) if "votes" in pe else None,
                     completed_fastpath=row.get("parallel_execution", {}).get("meta", {}).get("completed_fastpath"),

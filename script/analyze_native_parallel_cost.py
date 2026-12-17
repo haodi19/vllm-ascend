@@ -10,7 +10,7 @@ from itertools import combinations
 from pathlib import Path
 from statistics import fmean, pstdev
 
-from analyze_native_pair_process import EXTRA_PREFETCH_LAYERS, LAYER_TRIALS, work_key
+from analyze_native_pair_process import EXTRA_PREFETCH_LAYERS, FENCE_GROUPS, LAYER_FENCES, LAYER_TRIALS, work_key
 from analyze_native_parallel_gain import by_visit, early_submission, expert_metrics, load_case, read, timeline
 from analyze_native_prediction_gain import MIB, effect
 from diagnose_native_synchronize import Activity
@@ -25,6 +25,7 @@ PREDICTION_ROWS = 3
 MODES = {
     "prefetch2_layered": "serial_layered",
     "parallel2_layered": "layered",
+    **{f"parallel2_{mode}": mode for mode in LAYER_FENCES},
     "prefetch2": "serial",
     "parallel2_fast": "fast",
     "parallel2_fast_event": "fast_event",
@@ -109,6 +110,35 @@ def all_transfers(batches):
     )
 
 
+def fence_report(pairs, batches, mode):
+    """Check both device lanes against the event position in the four-part Decode layout."""
+    selected = [p for p in pairs if p["layer"] in EXTRA_PREFETCH_LAYERS]
+    active = [p for p in selected if p["prefetch_loaded"] and p["demand_loaded"]]
+    if not active:
+        raise ValueError("no active two-sided transfers in selected layers")
+    weight_parts = 2
+    weight_overlap, tail_overlap = [], []
+    fence = LAYER_FENCES.get(mode, "off")
+    for pair in active:
+        prefetch = batches[pair["prefetch_call"]]
+        demand = batches[pair["demand_call"]]
+        last_weight = prefetch[-PARTS + weight_parts - 1][1]
+        boundary = prefetch[-1][1] if fence == "full" else last_weight
+        if fence != "off" and demand[0][0] < boundary:
+            raise ValueError(f"demand MEMCPY started before {fence} event at layer {pair['layer']}")
+        demand_weights = Activity([(a, b) for i, (a, b, _) in enumerate(demand) if i % PARTS < weight_parts])
+        weight_overlap.append(
+            float(
+                sum(demand_weights.duration(a, b) for i, (a, b, _) in enumerate(prefetch) if i % PARTS < weight_parts)
+            )
+        )
+        tail_overlap.append(float(sum(demand_weights.duration(a, b) for a, b, _ in prefetch[-PARTS + weight_parts :])))
+    return (
+        f"选中层策略={fence}，双方均加载 {len(active)}/{len(selected)} 对，按双方均加载取均值（含零交集）。"
+        f"两侧大权重交集 {fmean(weight_overlap):.3f} μs，末专家 scale 与按需权重交集 {fmean(tail_overlap):.3f} μs。"
+    )
+
+
 def measure(folder):
     name = folder.name
     mode = MODES[name]
@@ -137,6 +167,7 @@ def measure(folder):
         or offload.get("expert_prefetch_tokens", 1) != rows
         or offload["native_parallel_demand"] != (not serial)
         or offload["native_parallel_completed_fastpath"] != (not serial)
+        or offload.get("native_parallel_layer_fence", "off") != LAYER_FENCES.get(mode, "off")
         or offload.get("native_parallel_device_ordered", False) != ordered
         or offload.get("native_parallel_stage_copy", False) != (mode == "staged")
     ):
@@ -188,6 +219,10 @@ def measure(folder):
         all_transfers(batches),
         *audit,
     ]
+    if name in FENCE_GROUPS and (
+        mode in LAYER_FENCES or any(p["layer"] in extra and p["prefetch_loaded"] and p["demand_loaded"] for p in pairs)
+    ):
+        lines.append(fence_report(pairs, batches, mode))
     if extra:
         active = [p["layer"] for p in pairs if len(p["prefetch_loaded"]) > cap]
         counts = {i: active.count(i) for i in extra}
@@ -199,6 +234,7 @@ def measure(folder):
         "native_parallel_demand",
         "native_parallel_completed_fastpath",
         "native_parallel_device_ordered",
+        "native_parallel_layer_fence",
         "native_parallel_stage_copy",
         "native_prefetch_extra_layers",
         "callback_timing_port",
@@ -271,7 +307,7 @@ def compare(a, b):
             (label, [r for r in common if (r[side]["shared"] > 0) == flag])
             for label, flag in (("有交集", True), ("无交集", False))
         )
-    if a["name"] in LAYER_GROUPS and b["name"] in LAYER_GROUPS:
+    if all(c["name"] in (*LAYER_GROUPS, *FENCE_GROUPS) for c in (a, b)):
         lines.insert(1, "分别按设备交集和目标层拆分同加载配对，两类拆分各自独立。")
         for title, selected in (("选中层", True), ("其余层", False)):
             part = [pair for key, pair in zip(same, common) if (key[0] in EXTRA_PREFETCH_LAYERS) == selected]
@@ -392,13 +428,15 @@ def retest(
     port=DEFAULT_PORT,
     timing_port=DEFAULT_TIMING_PORT,
     layer_sweep=False,
+    fence_sweep=False,
 ):
     npu = NPU if npu is None else npu
     numa = NUMA if numa is None else numa
     host_cpus = CPUS if host_cpus is None else host_cpus
-    names = LAYER_GROUPS if layer_sweep else FAMILIES[1]
+    names = FENCE_GROUPS if fence_sweep else (LAYER_GROUPS if layer_sweep else FAMILIES[1])
     directories = []
-    for index, order in enumerate((names, names[::-1]), 1):
+    orders = (names,) if fence_sweep else (names, names[::-1])
+    for index, order in enumerate(orders, 1):
         directory = root / f"round_{index:02d}"
         command = [
             "numactl",
@@ -451,7 +489,8 @@ def retest(
         log(f"完成第 {index} 轮，原报告 {directory / 'summary.txt'}")
         directories.append(directory)
     rounds = [analyze(directory, names, log) for directory in directories]
-    log(*balanced(rounds))
+    if len(rounds) == 2:
+        log(*balanced(rounds))
 
 
 def analyze_saved(source, log):
@@ -472,7 +511,13 @@ def main(argv=None):
     options.add_argument(
         "--retest", action="store_true", help="run real multi-row model groups in forward and reverse order"
     )
-    parser.add_argument(
+    sweep = parser.add_mutually_exclusive_group()
+    sweep.add_argument(
+        "--fence-sweep",
+        action="store_true",
+        help="one round of direct, full and scale-tail ordering on selected layers",
+    )
+    sweep.add_argument(
         "--layer-sweep", action="store_true", help="compare fixed and layer-specific caps in serial and parallel"
     )
     hardware = parser.add_argument_group("Hardware for --retest")
@@ -484,6 +529,8 @@ def main(argv=None):
     ports.add_argument("--timing-port", type=int, help=f"Profile control port (default: {DEFAULT_TIMING_PORT})")
     ports.add_argument("--auto-ports", action="store_true", help="Select two available ports for both rounds")
     args = parser.parse_args(argv)
+    if args.fence_sweep and not (args.retest or args.source):
+        parser.error("--fence-sweep requires --retest or --source")
     if args.layer_sweep and not (args.retest or args.source):
         parser.error("--layer-sweep requires --retest or --source")
     manual_ports = args.port is not None or args.timing_port is not None
@@ -521,12 +568,16 @@ def main(argv=None):
                 port=port,
                 timing_port=timing_port,
                 layer_sweep=args.layer_sweep,
+                fence_sweep=args.fence_sweep,
             )
         else:
             source = args.source or ROOT / "bench_results/native_h2d_retest_02"
             if (source / "model/token128").is_dir():
                 source = source / "model"
-            if args.layer_sweep and (source / "round_01").is_dir():
+            if args.fence_sweep:
+                directory = source / "round_01" if (source / "round_01").is_dir() else source
+                analyze(directory, FENCE_GROUPS, log)
+            elif args.layer_sweep and (source / "round_01").is_dir():
                 rounds = [analyze(source / f"round_{i:02d}", LAYER_GROUPS, log) for i in (1, 2)]
                 log(*balanced(rounds))
             elif args.layer_sweep:

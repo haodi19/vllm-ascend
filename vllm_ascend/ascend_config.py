@@ -1024,6 +1024,7 @@ class ExpertOffloadConfig:
         "native_parallel_demand": False,  # Native graph: publish demand before prefetch joins; reserve in-flight slots.
         "native_parallel_completed_fastpath": False,  # Parallel native: skip in-flight slot checks if prefetch is done.
         "native_parallel_reuse_plan": False,  # Paired native demand: reuse the current prefetch mapping and residents.
+        "native_parallel_layer_fence": "off",  # Extra layers only: off, full batch, or weights before scales.
         "native_parallel_device_ordered": False,  # Order the two load streams with an ACL event.
         "native_prefetch_extra_layers": None,  # Zero-based MoE layers allowed one extra expert per prefetch.
         "native_parallel_vote_third": False,  # Require two distinct rows for the third uncached expert.

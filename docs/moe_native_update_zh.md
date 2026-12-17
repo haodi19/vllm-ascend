@@ -549,6 +549,25 @@ python -u -B script/analyze_native_parallel_cost.py --retest --layer-sweep --npu
 
 离线复算时使用 `--layer-sweep --source bench_results/native_parallel_cost_XX`，也可指定其中一轮目录。
 
+### 在预取与按需并行时错开大权重搬运
+
+运行以下命令比较三组真实模型，物理卡号可改为当前空闲卡。沿用上面的 NUMA 和绑核设置。只测一轮 token128，每组启动一次服务。
+
+    python -u -B script/analyze_native_parallel_cost.py --retest --fence-sweep --npu 1 --numa 1 --host-cpus 63,62 --auto-ports
+
+三组使用相同的按层预取上限、三行预测、双线程、双流和最终就绪检查。仅对上面指定的 8 层调整设备侧顺序。配置项 native_parallel_layer_fence 默认为 off，要求启用按层上限和并行快速路径才能选择 full 或 weights，不能与全层事件、Host 延后提交或投票策略叠加。
+
+| 组 | 设置 | 选中层的按需流何时可以开始搬运 |
+| --- | --- | --- |
+| parallel2_layered | off | 按需提交后直接搬运 |
+| parallel2_layered_full | full | 预取流完成最后一段 scale 后 |
+| parallel2_layered_tail | weights | 预取流完成最后一个专家的 w13 和 w2 后，可与该专家的 scale 重叠 |
+
+事件只约束按需流。Host 仍可提前规划和排队，不需要等预取同步返回。预取没有加载时不记录事件。按需没有加载时仍消费本轮已记录的事件。两侧搬运均完成后才能发布最终映射。
+
+顶层 summary.txt 按同需求、同实际加载比较，输出选中层两侧大权重的交集、最后一个专家的 scale 与按需权重的交集。用设备时间核对事件边界，按四段拷贝顺序识别权重和 scale。先看两流搬运并集及批间空档是否合计缩短，再看同层总过程和正式 Decode。只减少单流同步时长不足以说明收益。离线分析使用 --fence-sweep --source 指向本次结果根目录或 round_01。
+
+
 <a id="验证状态"></a>
 
 本地 CPU 测试覆盖加载分片顺序、原缓冲地址复用、prefill/eager 非零槽位、布局不匹配拒绝、替换后旧缓冲释放和原生任务执行。NPU 检查已集成到原测试入口；需要在目标服务器上运行后才能确认新版本的模型输出与性能。既有实验数据仍对应当时版本，不回填为本次改动的效果。

@@ -20,7 +20,10 @@ def run(
     stage_copy=False,
     device_ordered=False,
     vote=False,
+    scale_tail=False,
 ):
+    if scale_tail and not device_ordered:
+        raise ValueError("--scale-tail requires --device-ordered")
     if vote and (stage_copy or device_ordered or not completed_fastpath or reuse_plan):
         raise ValueError("--vote requires the direct completed-prefetch fast path")
     if device_ordered and (stage_copy or not completed_fastpath):
@@ -77,10 +80,24 @@ def run(
         device_scores = torch.tensor([[0.2, 0.4], [0.9, 0.8], [0.5, 0.6]], dtype=scores.dtype, device="npu")
     states = [torch.zeros(4, dtype=torch.int64, device="npu") for _ in range(2)]
     torch.npu.synchronize()
+
+    half_scale = scales[0].numel() // 2
+
+    def parts(weight, scale):
+        if scale_tail:
+            return [
+                weight.data_ptr(),
+                weight.data_ptr() + weight.numel() // 2,
+                scale.data_ptr(),
+                scale.data_ptr() + half_scale,
+            ]
+        return [weight.data_ptr(), scale.data_ptr()]
+
+    half = source.shape[1] // 2
     table = native.NativeTransfers(
-        [[source[e].data_ptr(), scales[e].data_ptr()] for e in range(8)],
-        [[destination[s].data_ptr(), target_scales[s].data_ptr()] for s in range(4)],
-        [source.shape[1], 256],
+        [parts(source[e], scales[e]) for e in range(8)],
+        [parts(destination[s], target_scales[s]) for s in range(4)],
+        [half, half, half_scale, half_scale] if scale_tail else [source.shape[1], 256],
         int(loads[0].npu_stream),
         "",
         False,
@@ -110,7 +127,11 @@ def run(
         link_options = [False, True, reuse_plan, False, True]
     if vote:
         link_options = [False, True, False, False, False, True]
+    if scale_tail:
+        link_options.extend([False, True])
     pair = native.link_native_parallel_tasks(*tasks, *link_options)
+    if scale_tail and not pair.scale_tail:
+        raise RuntimeError("missing scale tail ordering")
     if vote and not pair.vote_third:
         raise RuntimeError("missing third-candidate voting")
     if device_ordered and not pair.device_ordered:
@@ -254,6 +275,7 @@ if __name__ == "__main__":
     parser.add_argument("--reuse-plan", action="store_true")
     parser.add_argument("--vote", action="store_true")
     parser.add_argument("--device-ordered", action="store_true")
+    parser.add_argument("--scale-tail", action="store_true")
     parser.add_argument("--stage-copy", action="store_true")
     args = parser.parse_args()
     try:
@@ -265,6 +287,7 @@ if __name__ == "__main__":
             args.stage_copy,
             args.device_ordered,
             args.vote,
+            args.scale_tail,
         )
     except BaseException:
         traceback.print_exc()

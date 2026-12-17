@@ -13,7 +13,9 @@ from analyze_callback_gaps import events
 from analyze_native_pair_process import (
     DECOMPOSITION_TOLERANCE_US,
     EXTRA_PREFETCH_LAYERS,
+    FENCE_COMPARISONS,
     FILENAME,
+    LAYER_FENCES,
     LAYER_TRIALS,
     MULTI_ABLATIONS,
     SCHEMA,
@@ -102,6 +104,13 @@ def load_case(folder, timing_folder, tokens, mode, *, cache_only):
         p.get("event_wait") != str(int(bool(p["prefetch_loaded"]))) for p in pairs
     ):
         raise ValueError("设备等待标记与预取加载不一致")
+    if mode in LAYER_FENCES:
+        for p in pairs:
+            selected = p["layer"] in EXTRA_PREFETCH_LAYERS
+            wait = str(int(bool(p["prefetch_loaded"]))) if selected else None
+            tail = "1" if selected and LAYER_FENCES[mode] == "weights" else None
+            if p.get("event_wait") != wait or p.get("scale_tail") != tail:
+                raise ValueError(f"设备事件位置或层号不符 layer={p['layer']}")
     if mode == "vote":
         vote_report(pairs)
     return dict(pairs=pairs, output=output, timing=timing, excluded=excluded)
@@ -272,7 +281,7 @@ def group_row(name, case):
 
 
 def contrasts(available):
-    work = [("prefetch2_layered", "parallel2_layered")]
+    work = [("prefetch2_layered", "parallel2_layered"), *FENCE_COMPARISONS]
     routes = [("parallel2_multi", "parallel2_layered"), ("prefetch2_multi", "prefetch2_layered")]
     for cap in CAPS:
         serial, serial_multi, fast, lean, multi, both = (case_name(cap, m) for m in MODES)

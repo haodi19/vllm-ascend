@@ -24,7 +24,7 @@ import urllib.request
 from collections import Counter
 from pathlib import Path
 
-from analyze_native_pair_process import EXTRA_PREFETCH_LAYERS, LAYER_TRIALS
+from analyze_native_pair_process import EXTRA_PREFETCH_LAYERS, LAYER_FENCES, LAYER_TRIALS
 from moe_host_affinity import read_host_affinity, resolve_host_cpus
 from moe_host_memory import (
     after_service_memory,
@@ -436,6 +436,13 @@ def verify_parallel_trial(trial, service_log):
     observed = {line.split(marker, 1)[1].strip() for line in service_log.splitlines() if marker in line}
     if observed != ({str(list(EXTRA_PREFETCH_LAYERS))} if trial in LAYER_TRIALS else set()):
         raise RuntimeError("unexpected or missing layer-specific prefetch configuration")
+    prefix = "[MOE-NATIVE] LAYER_FENCE="
+    seen = {line.split(prefix, 1)[1].strip() for line in service_log.splitlines() if prefix in line}
+    expected_layers = (
+        {f"{LAYER_FENCES[trial]} layer={i}" for i in EXTRA_PREFETCH_LAYERS} if trial in LAYER_FENCES else set()
+    )
+    if seen != expected_layers:
+        raise RuntimeError(f"unexpected layer fence records: {sorted(seen)}")
     trial = base_trial(trial)
     reuse = trial in ("lean", "both")
     rows = PREDICTION_ROWS if trial in ("multi", "both", *ROUTER_TRIALS, "staged", "event", "vote") else 1
@@ -524,6 +531,8 @@ def service_command(
         if prefetch_experts != 2:
             raise ValueError("layer-specific prefetch requires base cap 2")
         offload["native_prefetch_extra_layers"] = list(EXTRA_PREFETCH_LAYERS)
+        if parallel_trial in LAYER_FENCES:
+            offload["native_parallel_layer_fence"] = LAYER_FENCES[parallel_trial]
         parallel_trial = base_trial(parallel_trial)
     if parallel_trial == "serial_multi":
         if (
@@ -801,7 +810,8 @@ def main():
                     *(["--completed-fastpath"] if args.parallel_completed_fastpath else []),
                     *(["--reuse-plan"] if args.parallel_trial in ("lean", "both") else []),
                     *(["--vote"] if args.parallel_trial == "vote" else []),
-                    *(["--device-ordered"] if args.parallel_trial in EVENT_TRIALS else []),
+                    *(["--device-ordered"] if args.parallel_trial in (*EVENT_TRIALS, *LAYER_FENCES) else []),
+                    *(["--scale-tail"] if LAYER_FENCES.get(args.parallel_trial) == "weights" else []),
                     *(["--stage-copy"] if args.parallel_trial in STAGED_TRIALS else []),
                 ],
             )

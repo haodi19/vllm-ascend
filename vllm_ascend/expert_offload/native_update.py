@@ -75,6 +75,11 @@ def validate_native_update_config(config):
     ):
         raise ValueError("native_parallel_demand requires native FATE prefetch without input-quant overlap")
     extra = config.get("native_prefetch_extra_layers")
+    fence = config.get("native_parallel_layer_fence", "off")
+    if fence not in ("off", "full", "weights") or (
+        fence != "off" and (not extra or not completed_fastpath or stage_copy or ordered or vote)
+    ):
+        raise ValueError("native_parallel_layer_fence needs extra layers and direct parallel fast path")
     if extra is not None:
         if (
             not isinstance(extra, list)
@@ -262,6 +267,9 @@ class NativeUpdateRuntime:
         self.reuse_plan = getattr(manager.offload_config, "native_parallel_reuse_plan", False)
         self.stage_copy = getattr(manager.offload_config, "native_parallel_stage_copy", False)
         self.device_ordered = getattr(manager.offload_config, "native_parallel_device_ordered", False)
+        self.layer_fence = getattr(manager.offload_config, "native_parallel_layer_fence", "off")
+        if self.layer_fence != "off" and not hasattr(self.native.NativeParallelState, "scale_tail"):
+            raise RuntimeError("rebuild lrc_policy for layer-specific copy ordering")
         self.vote_third = getattr(manager.offload_config, "native_parallel_vote_third", False)
         if (self.device_ordered or self.vote_third) and not hasattr(self.native.NativeParallelState, "vote_third"):
             raise RuntimeError("rebuild lrc_policy for parallel event and voting support")

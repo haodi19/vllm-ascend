@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <chrono>
 #include <thread>
+#include <type_traits>
 #include "native_completion.h"
 #include "native_schedule_probe.h"
 #include "native_task.h"
@@ -85,12 +86,17 @@ class NativeTransfers {
         throw std::runtime_error("native copy expert/slot outside table");
     enqueue_impl(loads);
   }
+  // Decode descriptors start with w13 and w2, followed by scale components.
+  static constexpr size_t kWeightParts = 2;
+  template <class Record = std::nullptr_t>
   void enqueue_impl(const std::vector<std::pair<Id, Id>>& loads,
-                    NativeRanges* ranges = nullptr, const std::string& context = "") {
+                    NativeRanges* ranges = nullptr, const std::string& context = "",
+                    Record record_after_weights = nullptr) {
     {
       NativeRange load_range(ranges, "load_submit", context);
       NativeRange copy_range(ranges, "copy_submit", context);
-      for (auto [slot, eid] : loads) {
+      for (const auto& load : loads) {
+        auto [slot, eid] = load;
         if (slot < 0 || static_cast<size_t>(slot) >= destinations.size() ||
             eid < 0 || static_cast<size_t>(eid) >= sources.size())
           throw std::runtime_error("native copy expert/slot outside table");
@@ -101,6 +107,9 @@ class NativeTransfers {
           else check(copy_(dst, sizes[part], src, sizes[part], kHostToDevice, stream), "aclrtMemcpyAsync(H2D)");
           ++copies;
           bytes += sizes[part];
+          if constexpr (!std::is_same_v<Record, std::nullptr_t>) {
+            if (&load == &loads.back() && part + 1 == kWeightParts) record_after_weights();
+          }
         }
       }
     }
@@ -287,6 +296,7 @@ struct NativeParallelState {
   bool reuse_plan = false;
   bool stage_demand_copy = false;
   bool device_ordered = false, record_issued = false, vote_third = false;
+  bool scale_tail = false;
   static constexpr Id kVoteCap = 3;
   static constexpr int kMinimumRows = 2;
   std::unique_ptr<NativeCopyEvent> copy_event;
@@ -574,8 +584,14 @@ class NativeUpdate {
       // No cache-policy mutex is held while issuing ACL calls or waiting for DMA.
       if (state.device_ordered && prefetch && !work.loads.empty()) {
         if (!state.copy_event) state.copy_event = std::make_unique<NativeCopyEvent>(transfer);
-        transfer->enqueue_impl(work.loads, ranges, context);
-        state.copy_event->record();
+        if (state.scale_tail) {
+          // Only release the other stream after the last large weight. The
+          // remaining scales still belong to this stream and its final fence.
+          transfer->enqueue_impl(work.loads, ranges, context, [&] { state.copy_event->record(); });
+        } else {
+          transfer->enqueue_impl(work.loads, ranges, context);
+          state.copy_event->record();
+        }
         {
           std::lock_guard<std::mutex> lock(state.mutex);
           state.record_issued = true;
@@ -614,6 +630,7 @@ class NativeUpdate {
             "|reused_inflight=" + std::to_string(reused_inflight) +
             "|completed_fastpath=" + std::to_string(completed_fastpath_used) +
             "|demand_loads=" + std::to_string(work.loads.size()) +
+            (state.scale_tail ? "|scale_tail=1" : "") +
             (state.device_ordered ? "|event_wait=" + std::to_string(event_wait) : ""));
       }
       return work;
@@ -756,6 +773,7 @@ inline void bind_native_update(py::module_& m) {
       .def_readonly("stage_demand_copy", &NativeParallelState::stage_demand_copy)
       .def_readonly("vote_third", &NativeParallelState::vote_third)
       .def_readonly("device_ordered", &NativeParallelState::device_ordered)
+      .def_readonly("scale_tail", &NativeParallelState::scale_tail)
       .def("status", [](NativeParallelState& s) {
         std::lock_guard<std::mutex> lock(s.mutex);
         py::dict d;
@@ -774,7 +792,7 @@ inline void bind_native_update(py::module_& m) {
       });
   m.def("link_native_parallel_tasks", [](py::capsule pf, py::capsule demand, bool hold_cpu_test,
                                          bool completed_fastpath, bool reuse_plan, bool stage_demand_copy,
-                                         bool device_ordered, bool vote_third) {
+                                         bool device_ordered, bool vote_third, bool scale_tail) {
     if (device_ordered && (!completed_fastpath || stage_demand_copy))
       throw std::invalid_argument("device ordering requires fast path without Host staging");
     if (stage_demand_copy && !completed_fastpath)
@@ -798,6 +816,8 @@ inline void bind_native_update(py::module_& m) {
         (!p->transfer->cpu && p->transfer->stream == d->transfer->stream) ||
         (hold_cpu_test && (!p->transfer->cpu || !d->transfer->cpu)))
       throw std::invalid_argument("invalid parallel prefetch/demand pair");
+    if (scale_tail && (!device_ordered || p->transfer->sizes.size() <= NativeTransfers::kWeightParts))
+      throw std::invalid_argument("scale tail requires device ordering, two weights and trailing components");
     if (vote_third && (p->cap != NativeParallelState::kVoteCap || !completed_fastpath ||
                        stage_demand_copy || device_ordered))
       throw std::invalid_argument("third-candidate voting requires fast path, cap 3 and direct submission");
@@ -807,13 +827,14 @@ inline void bind_native_update(py::module_& m) {
     state->reuse_plan = reuse_plan;
     state->stage_demand_copy = stage_demand_copy;
     state->device_ordered = device_ordered;
+    state->scale_tail = scale_tail;
     state->vote_third = vote_third;
     p->parallel = d->parallel = state;
     return state;
   }, py::arg("prefetch"), py::arg("demand"), py::arg("hold_cpu_test") = false,
      py::arg("completed_fastpath") = false, py::arg("reuse_plan") = false,
      py::arg("stage_demand_copy") = false, py::arg("device_ordered") = false,
-     py::arg("vote_third") = false);
+     py::arg("vote_third") = false, py::arg("scale_tail") = false);
   m.def("native_update_task", [](std::shared_ptr<Policy> policy, std::shared_ptr<NativeTransfers> table,
                                  Id layer, py::array ids, py::object scores, py::array mapping,
                                  bool prefetch, Id cap, py::object owners) {

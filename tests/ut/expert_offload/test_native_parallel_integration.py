@@ -121,14 +121,25 @@ class ParallelIntegration(unittest.TestCase):
         method = next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == "_publish_task")
         namespace = {}
         exec(compile(ast.Module(body=[method], type_ignores=[]), "publish_task", "exec"), namespace)
-        for fast, reuse, staged, extra in (
-            (False, False, False, ()),
-            (True, False, False, (False, True)),
-            (True, True, False, (False, True, True)),
-            (True, False, True, (False, True, False, True)),
+        for fast, reuse, staged, fence, layer, extra in (
+            (False, False, False, "off", 1, ()),
+            (True, False, False, "off", 1, (False, True)),
+            (True, True, False, "off", 1, (False, True, True)),
+            (True, False, True, "off", 1, (False, True, False, True)),
+            (True, False, False, "full", 1, (False, True, False, False, True, False, False)),
+            (True, False, False, "weights", 1, (False, True, False, False, True, False, True)),
+            (True, False, False, "weights", 3, (False, True)),
         ):
-            with self.subTest(fast=fast, reuse=reuse, staged=staged):
+            with self.subTest(fast=fast, reuse=reuse, staged=staged, fence=fence, layer=layer):
                 native = Mock(parallel_demand=True, completed_fastpath=fast, reuse_plan=reuse, stage_copy=staged)
+                native.layer_fence = fence
+                native.extra_layers = {1}
+                native.native.link_native_parallel_tasks.return_value = SimpleNamespace(
+                    stage_demand_copy=staged,
+                    device_ordered=fence != "off" and layer == 1,
+                    vote_third=False,
+                    scale_tail=fence == "weights" and layer == 1,
+                )
                 native.task.return_value = "demand"
                 dispatcher = Mock(
                     manager=SimpleNamespace(_native_update=native),
@@ -149,7 +160,9 @@ class ParallelIntegration(unittest.TestCase):
                     STATE_BYTES=8,
                 )
                 for _ in range(2):
-                    namespace["_publish_task"](dispatcher, SimpleNamespace(npu_stream=1), None, (None,) * 5 + (False,))
+                    namespace["_publish_task"](
+                        dispatcher, SimpleNamespace(npu_stream=1), None, (None, None, None, layer, None, False)
+                    )
                 native.native.link_native_parallel_tasks.assert_called_once_with("prefetch", "demand", *extra)
                 self.assertIsNone(dispatcher.parallel_prefetch_task)
                 self.assertEqual(len(dispatcher.parallel_pairs), 1)
