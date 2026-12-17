@@ -118,6 +118,9 @@ def measure(folder):
     cap = 3 if name in FAMILIES[2] else 2
     rows = 1 if name in FAMILIES[0] else PREDICTION_ROWS
     saved = read(folder / "native/timing_result.json")
+    npu = saved["physical_npu"]
+    if type(npu) is not int or npu < 0:
+        raise ValueError(f"{name} invalid physical_npu")
     samples = saved["stream_samples"]
     if (
         len(samples) != REQUESTS
@@ -181,7 +184,7 @@ def measure(folder):
         f"预取 {avg['p']:.3f}，按需 {avg['d']:.3f}，交集 {avg['shared']:.3f}，并集 {avg['union']:.3f}，"
         f"两批间隔 {avg['switch']:.3f}，其余设备间隙 {avg['gaps']:.3f}，余项 {avg['outside']:.3f}，"
         f"总过程 {avg['span']:.3f}。",
-        f"{name} NPU={saved['physical_npu']} callback_timing_port={port}（比较控制服务是否开启，允许端口号不同）。",
+        f"{name} NPU={npu} callback_timing_port={port}（比较控制服务是否开启，允许端口号不同）。",
         all_transfers(batches),
         *audit,
     ]
@@ -208,8 +211,9 @@ def measure(folder):
         visits=by_visit(pairs),
         output=case["output"],
         lines=lines,
+        # A resumed group can use any free card. Keep its ID for reporting only.
+        physical_npu=npu,
         settings={
-            "physical_npu": saved["physical_npu"],
             "expert_host_allocator": saved["expert_host_allocator"],
             "callback_timing_enabled": bool(port),
             "model": command[command.index("serve") + 1],
@@ -221,6 +225,16 @@ def measure(folder):
 
 def load_identity(pair):
     return (work_key(pair), tuple(sorted(pair["prefetch_loaded"])), tuple(sorted(pair["demand_loaded"])))
+
+
+def npu_note(*groups):
+    """Mark only the comparisons affected by device changes, in report order."""
+    cards = [tuple(case["physical_npu"] for case in group) for group in groups]
+    if len({card for row in cards for card in row}) == 1:
+        return ""
+    label = "跨卡" if any(len(set(row)) > 1 for row in cards) else "轮间换卡"
+    details = " / ".join("→".join(map(str, row)) for row in cards)
+    return f"【{label} NPU {details}】"
 
 
 def check_compatible(a, b, context="comparison"):
@@ -242,7 +256,7 @@ def compare(a, b):
     if not common:
         raise ValueError("no exact matches")
     direct = {"parallel2_layered", "parallel2_fast", "parallel2_multi", "parallel3_multi"}
-    label = f"{a['name']} → {b['name']}"
+    label = f"{a['name']} → {b['name']}{npu_note((a, b))}"
     change = 100 * (b["mean"] / a["mean"] - 1)
     lines = [
         f"{label} 正式 Decode 变化 {change:+.3f}%，同需求 {len(visits)}，"
@@ -283,7 +297,7 @@ def compare_layers(a, b):
     if not matched:
         raise ValueError("no same-demand layer visits")
     lines = [
-        f"{a['name']} → {b['name']} 正式 Decode 变化 {100 * (b['mean'] / a['mean'] - 1):+.3f}%，"
+        f"{a['name']} → {b['name']}{npu_note((a, b))} 正式 Decode 变化 {100 * (b['mean'] / a['mean'] - 1):+.3f}%，"
         f"同层同序同需求 {len(matched)}/{len(x)},{len(matched)}/{len(y)}，允许实际加载不同。",
         "新增预取按专家 ID 差集统计，使用指本次按需用到。驱逐后重载为当次按需重新加载的被驱逐专家数。",
         "层 | 对数 | 新增预取中使用/新增 | Δ按需加载总数 | Δ命中率(百分点) | 驱逐后重载前/后 | "
@@ -349,12 +363,13 @@ def balanced(rounds):
         lines.append(
             f"{rounds[0][i]['name']} → {rounds[0][j]['name']}  ΔDecode {deltas[0]:+.3f}/{deltas[1]:+.3f} ms，"
             f"合并 {100 * (fmean(new) / fmean(base) - 1):+.3f}%，{direction}"
+            + npu_note(*[(run[i], run[j]) for run in rounds])
         )
     if names == LAYER_GROUPS:
         interaction = [(d["mean"] - c["mean"]) - (b["mean"] - a["mean"]) for a, b, c, d in rounds]
         lines.append(
             f"按层调整后并行相对串行的额外 ΔDecode {interaction[0]:+.3f}/{interaction[1]:+.3f} ms，"
-            f"均值 {fmean(interaction):+.3f} ms。负值表示并行收益扩大。"
+            f"均值 {fmean(interaction):+.3f} ms。负值表示并行收益扩大。" + npu_note(*rounds)
         )
     return lines
 

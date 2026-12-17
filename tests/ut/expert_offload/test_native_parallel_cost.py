@@ -45,7 +45,14 @@ def copies(start):
 
 
 def service(name, mean, pairs=()):
-    return dict(name=name, mean=mean, visits=cost.by_visit(pairs), output="reference", settings={"physical_npu": 3})
+    return dict(
+        name=name,
+        mean=mean,
+        visits=cost.by_visit(pairs),
+        output="reference",
+        physical_npu=3,
+        settings={"model": "test"},
+    )
 
 
 class TestNativeParallelCost(unittest.TestCase):
@@ -163,16 +170,16 @@ class TestNativeParallelCost(unittest.TestCase):
                 port = 18157 if name == "prefetch2_multi" else 18156
                 argv = run.profile_command(argv, folder / "profile", port)
                 (folder / "native/command.json").write_text(json.dumps(argv))
+                result["physical_npu"] = 1 if name == "prefetch2_multi" else 2
                 (folder / "native/timing_result.json").write_text(json.dumps(result))
                 cases.append(cost.measure(folder))
             self.assertEqual(cases[0]["settings"], cases[1]["settings"])
             self.assertEqual(cases[1]["settings"], cases[2]["settings"])
             self.assertEqual(cases[0]["mean"], 2.0)
             self.assertIn("callback_timing_port=18157", " ".join(cases[0]["lines"]))
-            cost.compare(cases[0], cases[1])
+            self.assertIn("跨卡 NPU 1→2", cost.compare(cases[0], cases[1])[0])
             original = cases[0]["settings"]
             for field in (
-                "physical_npu",
                 "offload.host_sync_worker_cpu",
                 "offload.callback_mstx_enabled",
                 "callback_timing_enabled",
@@ -230,6 +237,25 @@ class TestNativeParallelCost(unittest.TestCase):
         b["output"] = "different"
         with self.assertRaisesRegex(ValueError, "mismatch"):
             cost.compare_layers(a, b)
+
+    def test_resumed_round_keeps_same_card_and_mixed_comparisons(self):
+        p = dict(sample(), prefetch_evicted=[7], cost=cost.device_cost(sample(), {1: copies(1), 2: copies(6)}))
+        rounds = [[dict(service(name, 100, [p]), physical_npu=2) for name in cost.LAYER_GROUPS] for _ in range(2)]
+        resumed = rounds[1]
+        resumed[0]["physical_npu"] = 1
+        self.assertIn("跨卡 NPU 1→2", cost.compare_layers(resumed[0], resumed[2])[0])
+        report = cost.balanced(rounds)
+        self.assertIn("跨卡 NPU 2→2 / 1→2", report[1])
+        self.assertNotIn("跨卡", report[2])
+        self.assertIn("跨卡", report[3])
+        self.assertNotIn("跨卡", report[4])
+        self.assertIn("跨卡", report[5])
+        for case in resumed:
+            case["physical_npu"] = 1
+        self.assertIn("轮间换卡", cost.balanced(rounds)[1])
+        resumed[0]["settings"]["model"] = "different"
+        with self.assertRaisesRegex(ValueError, "model"):
+            cost.balanced(rounds)
 
     def test_layer_trial_requires_runtime_confirmation(self):
         marker = f"[MOE-NATIVE] PREFETCH_EXTRA_LAYERS={list(run.EXTRA_PREFETCH_LAYERS)}"
