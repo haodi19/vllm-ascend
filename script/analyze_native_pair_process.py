@@ -18,12 +18,18 @@ MULTI_ABLATIONS = ("router", "staged", "router_staged", "event")
 # Fixed before the new runs using the earlier cap-2 vs cap-3 multi-row capture.
 EXTRA_PREFETCH_LAYERS = (1, 2, 10, 22, 24, 30, 38, 42)
 LAYER_FENCES = {"layered_full": "full", "layered_tail": "weights"}
-HIT_TRIALS = ("serial_layered_hits", "layered_hits")
-HIT_COMPARISONS = (("prefetch2_layered", "prefetch2_layered_hits"), ("parallel2_layered", "parallel2_layered_hits"))
-LAYER_TRIALS = ("serial_layered", "layered", *LAYER_FENCES, *HIT_TRIALS)
+LAYER_HIT_TRIALS = ("serial_layered_hits", "layered_hits")
+HIT_TRIALS = ("serial_hits", *LAYER_HIT_TRIALS)
+HIT_COMPARISONS = (
+    ("baseline", "baseline_hits"),
+    ("prefetch2_layered", "prefetch2_layered_hits"),
+    ("parallel2_layered", "parallel2_layered_hits"),
+)
+LAYER_TRIALS = ("serial_layered", "layered", *LAYER_FENCES, *LAYER_HIT_TRIALS)
 FENCE_GROUPS = ("parallel2_layered", *(f"parallel2_{m}" for m in LAYER_FENCES))
 FENCE_COMPARISONS = tuple((a, b) for i, a in enumerate(FENCE_GROUPS) for b in FENCE_GROUPS[i + 1 :])
 PARALLEL_TRIALS = {
+    "baseline_hits": (1, "serial_hits"),
     "prefetch2_layered": (2, "serial_layered"),
     "prefetch2_layered_hits": (2, "serial_layered_hits"),
     "parallel2_layered_hits": (2, "layered_hits"),

@@ -36,6 +36,8 @@ PARTS = ("relative", "origin", "before_submit", "submit", "before_sync", "sync",
 def case_name(cap, mode):
     if mode == "serial":
         return "baseline" if cap == 1 else f"prefetch{cap}"
+    if mode == "serial_hits":
+        return "baseline_hits"
     if mode == "serial_layered_hits":
         return f"prefetch{cap}_layered_hits"
     if mode == "serial_layered":
@@ -82,7 +84,7 @@ def load_case(folder, timing_folder, tokens, mode, *, cache_only):
         result = read(saved)
         if result.get("output_match") is False or result.get("requests") not in (None, len(result["stream_samples"])):
             raise ValueError("正式计时不完整或输出不一致")
-        if mode in ("lean", "fast_event", *MULTI_MODES) and result.get("parallel_trial") != mode:
+        if mode in ("lean", "fast_event", "serial_hits", *MULTI_MODES) and result.get("parallel_trial") != mode:
             raise ValueError("正式计时未确认本组优化配置")
         timed = result["stream_samples"]
         if not timed or any((s["digest"], s["usage"]) != output for s in timed):
@@ -340,7 +342,9 @@ def render_suite(root, *, tokens=128, baseline_source=None, cache_only=True):
     directory = Path(root) / f"token{tokens}"
     cases, notes = {}, []
     for cap in CAPS:
-        for mode in (*MODES, *MULTI_ABLATIONS, "vote", "fast_event", *LAYER_TRIALS):
+        for mode in (*MODES, *MULTI_ABLATIONS, "vote", "fast_event", "serial_hits", *LAYER_TRIALS):
+            if mode == "serial_hits" and cap != 1:
+                continue
             if mode in LAYER_TRIALS and cap != 2:
                 continue
             if mode == "vote" and cap != 3:

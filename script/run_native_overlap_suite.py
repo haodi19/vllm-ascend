@@ -175,6 +175,11 @@ def summarize(root):
     sections.append(render_suite(root))
     for tokens in (5, 128):
         if any((root / f"token{tokens}" / name).is_dir() for name in PARALLEL_TRIALS):
+            if (root / f"token{tokens}" / "baseline_hits").is_dir():
+                sections.append(
+                    "\nbaseline 与 baseline_hits 均为单行预测、预取上限 1、串行加载。"
+                    "后者在按需搬运时计算命中专家。\n"
+                )
             sections.append("\n_lean 复用规划，_multi 最多用三行预测，_both 同时开启。prefetch 开头为串行。\n")
             if any(
                 name.endswith(("_router", "_staged")) and (root / f"token{tokens}" / name).is_dir()

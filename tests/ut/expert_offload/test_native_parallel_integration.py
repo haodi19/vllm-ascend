@@ -415,6 +415,64 @@ class ParallelIntegration(unittest.TestCase):
         self.assertEqual(active.duration(0, 40), 4)
         self.assertEqual(active.duration(7, 10), 2)
 
+    def test_bound_serial_baseline_hits_changes_only_compute(self):
+        from analyze_native_parallel_gain import case_name, contrasts
+        from run_native_moe_compare import service_command, verify_parallel_trial
+
+        source = (ROOT / "script/test_graph2.sh").read_text(encoding="utf-8")
+        args = SimpleNamespace(npu=0, port=8156, timing_port=18156, host_cpus="31,30", test_script=Path("test.sh"))
+        configs = []
+        for name in ("baseline", "baseline_hits"):
+            cmd = command(args, 128, name, Path("out"))
+            self.assertEqual(cmd[cmd.index("--host-cpus") + 1], "31,30")
+            self.assertEqual(cmd[cmd.index("--prefetch-experts") + 1], "1")
+            self.assertNotIn("--parallel-demand", cmd)
+            self.assertNotIn("--parallel-completed-fastpath", cmd)
+            trial = cmd[cmd.index("--parallel-trial") + 1] if "--parallel-trial" in cmd else None
+            self.assertEqual(trial, "serial_hits" if name.endswith("_hits") else None)
+            service = service_command(
+                source,
+                "native",
+                Path("test.so"),
+                args.port,
+                host_cpus=(31, 30),
+                prefetch_experts=1,
+                parallel_trial=trial,
+                expert_host_allocator="acl_legacy",
+            )
+            cfg = json.loads(service[service.index("--additional-config") + 1])["expert_offload_config"]
+            runtime.validate_native_update_config(cfg)
+            self.assertEqual(cfg["host_sync_worker_cpu"], 31)
+            self.assertEqual(cfg["host_sync_demand_cpu"], -1)
+            self.assertEqual(cfg.get("expert_prefetch_tokens", 1), 1)
+            self.assertFalse(cfg.get("native_prefetch_extra_layers"))
+            self.assertFalse(cfg["native_parallel_demand"])
+            configs.append(cfg)
+        self.assertFalse(configs[0].get("native_overlap_hits", False))
+        self.assertEqual(configs[1], dict(configs[0], native_overlap_hits=True))
+        marker = "[MOE-NATIVE] HIT_OVERLAP_CAPTURED"
+        verify_parallel_trial("serial_hits", marker)
+        for log in (
+            "",
+            marker + "\n[MOE-NATIVE] PARALLEL_DEMAND ready",
+            marker + "\n[MOE-NATIVE] SERIAL_PREDICTION_ROWS=3",
+        ):
+            with self.assertRaises(RuntimeError):
+                verify_parallel_trial("serial_hits", log)
+        for cap, parallel in ((2, False), (1, True)):
+            with self.assertRaisesRegex(ValueError, "baseline_hits"):
+                service_command(
+                    source,
+                    "native",
+                    Path("test.so"),
+                    args.port,
+                    prefetch_experts=cap,
+                    parallel_trial="serial_hits",
+                    parallel_demand=parallel,
+                )
+        self.assertEqual(case_name(1, "serial_hits"), "baseline_hits")
+        self.assertIn(("baseline", "baseline_hits"), contrasts({"baseline", "baseline_hits"})[0])
+
     def test_hit_overlap_is_independent_of_parallel_demand(self):
         from run_native_moe_compare import EXTRA_PREFETCH_LAYERS, service_command, verify_parallel_trial
 

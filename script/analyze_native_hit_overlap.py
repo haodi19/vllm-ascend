@@ -51,7 +51,9 @@ def report(folder):
         raise ValueError("no paired Decode calls")
     timeline = HitTimeline()
     batches = {}
-    read_model_rows(folder, serial=folder.name.startswith("prefetch"), by_call=batches, observe_device=timeline.observe)
+    read_model_rows(
+        folder, serial=not folder.name.startswith("parallel"), by_call=batches, observe_device=timeline.observe
+    )
     active = timeline.inside_handshake()
     if not active.spans:
         raise ValueError("no identifiable GMM inside same-stream publish/wait")
