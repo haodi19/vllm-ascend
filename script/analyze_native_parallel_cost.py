@@ -10,8 +10,9 @@ from itertools import combinations
 from pathlib import Path
 from statistics import fmean, pstdev
 
-from analyze_native_pair_process import work_key
+from analyze_native_pair_process import EXTRA_PREFETCH_LAYERS, LAYER_TRIALS, work_key
 from analyze_native_parallel_gain import by_visit, early_submission, expert_metrics, load_case, read, timeline
+from analyze_native_prediction_gain import MIB, effect
 from diagnose_native_synchronize import Activity
 from measure_native_h2d_overlap import EXPERT_BYTES, PARTS, ROOT, read_model_rows
 from native_group_recovery import read_status
@@ -22,6 +23,8 @@ TOKENS = 128
 REQUESTS = 20
 PREDICTION_ROWS = 3
 MODES = {
+    "prefetch2_layered": "serial_layered",
+    "parallel2_layered": "layered",
     "prefetch2": "serial",
     "parallel2_fast": "fast",
     "parallel2_fast_event": "fast_event",
@@ -38,6 +41,9 @@ FAMILIES = (
     ("prefetch2_multi", "parallel2_multi", "parallel2_event"),
     ("prefetch3_multi", "parallel3_multi", "parallel3_staged", "parallel3_event"),
 )
+LAYER_GROUPS = ("prefetch2_multi", "parallel2_multi", "prefetch2_layered", "parallel2_layered")
+# Same policy, then same execution mode. Avoid changing both factors at once.
+LAYER_COMPARISONS = ((0, 1), (2, 3), (0, 2), (1, 3))
 NUMA = 1
 NPU = 3
 CPUS = "63,62"
@@ -45,7 +51,7 @@ DEFAULT_PORT = 8156
 DEFAULT_TIMING_PORT = 18156
 METRICS = ("submit", "p", "d", "shared", "union", "switch", "gaps", "outside", "span")
 HEADER = (
-    "逐对分析使用同层同访问序号、相同按需专家集合与行数，再要求两阶段的实际加载 ID、字节及命中数均相同。",
+    "串并行比较使用同层同访问序号、相同按需专家集合与行数，再要求两阶段的实际加载 ID、字节及命中数均相同。",
     "整笔设备拷贝按提交顺序和同步范围唯一归属。Host 总过程含零加载。时间单位 μs/对。",
     "并集=预取占用+按需占用−交集。总过程=并集+两批间隔+其余设备间隙+余项。",
     "两批间隔只计预取末笔结束到按需首笔开始的正间隔。余项为 Host 总过程减首末拷贝跨度，含前后处理与时钟误差。",
@@ -106,7 +112,8 @@ def all_transfers(batches):
 def measure(folder):
     name = folder.name
     mode = MODES[name]
-    serial = mode in ("serial", "serial_multi")
+    serial = mode in ("serial", "serial_multi", "serial_layered")
+    extra = EXTRA_PREFETCH_LAYERS if mode in LAYER_TRIALS else ()
     ordered = mode in ("event", "fast_event")
     cap = 3 if name in FAMILIES[2] else 2
     rows = 1 if name in FAMILIES[0] else PREDICTION_ROWS
@@ -122,6 +129,7 @@ def measure(folder):
     offload = json.loads(command[command.index("--additional-config") + 1])["expert_offload_config"]
     if (
         offload["host_update_backend"] != "native"
+        or tuple(offload.get("native_prefetch_extra_layers") or ()) != extra
         or offload["expert_prefetch_num"] != cap
         or offload.get("expert_prefetch_tokens", 1) != rows
         or offload["native_parallel_demand"] != (not serial)
@@ -135,7 +143,9 @@ def measure(folder):
     case = load_case(folder, folder, TOKENS, mode, cache_only=False)
     pairs = case["pairs"]
     if any(
-        not p.get("demand_rows") or p["prefetch_rows"] != min(p["demand_rows"], rows) or len(p["prefetch_loaded"]) > cap
+        not p.get("demand_rows")
+        or p["prefetch_rows"] != min(p["demand_rows"], rows)
+        or len(p["prefetch_loaded"]) > cap + int(p["layer"] in extra)
         for p in pairs
     ):
         raise ValueError("unexpected prediction shape or count")
@@ -170,12 +180,19 @@ def measure(folder):
         all_transfers(batches),
         *audit,
     ]
+    if extra:
+        active = [p["layer"] for p in pairs if len(p["prefetch_loaded"]) > cap]
+        counts = {i: active.count(i) for i in extra}
+        lines.append(f"实际加载第 3 个专家的次数（目标层从 0 编号） {counts}")
+        if not active:
+            lines.append("本次配对中未触发额外加载，无法验证增加预取量的收益。")
     # Keep system settings and request signatures for cross-service checks.
     reserved = {
         "native_parallel_demand",
         "native_parallel_completed_fastpath",
         "native_parallel_device_ordered",
         "native_parallel_stage_copy",
+        "native_prefetch_extra_layers",
         "host_sync_library",
         "host_sync_demand_cpu",
     }
@@ -204,10 +221,11 @@ def compare(a, b):
         raise ValueError("request output, usage or system configuration mismatch")
     x, y = a["visits"], b["visits"]
     visits = x.keys() & y.keys()
-    common = [(x[k]["cost"], y[k]["cost"]) for k in visits if load_identity(x[k]) == load_identity(y[k])]
+    same = [k for k in visits if load_identity(x[k]) == load_identity(y[k])]
+    common = [(x[k]["cost"], y[k]["cost"]) for k in same]
     if not common:
         raise ValueError("no exact matches")
-    direct = {"parallel2_fast", "parallel2_multi", "parallel3_multi"}
+    direct = {"parallel2_layered", "parallel2_fast", "parallel2_multi", "parallel3_multi"}
     label = f"{a['name']} → {b['name']}"
     change = 100 * (b["mean"] / a["mean"] - 1)
     lines = [
@@ -223,6 +241,14 @@ def compare(a, b):
             (label, [r for r in common if (r[side]["shared"] > 0) == flag])
             for label, flag in (("有交集", True), ("无交集", False))
         )
+    if a["name"] in LAYER_GROUPS and b["name"] in LAYER_GROUPS:
+        lines.insert(1, "分别按设备交集和目标层拆分同加载配对，两类拆分各自独立。")
+        for title, selected in (("选中层", True), ("其余层", False)):
+            part = [pair for key, pair in zip(same, common) if (key[0] in EXTRA_PREFETCH_LAYERS) == selected]
+            if part:
+                sections.append((title, part))
+            else:
+                lines.append(f"{title} | 0 | 无同加载访问")
     for title, part in sections:
         if not part:
             continue
@@ -230,6 +256,46 @@ def compare(a, b):
         weight = len(part) / len(common)
         weighted = [deltas[METRICS.index(k)] * weight for k in ("union", "span")]
         lines.append(" | ".join([title, str(len(part)), *(f"{v:+.3f}" for v in deltas + weighted)]))
+    return lines
+
+
+def compare_layers(a, b):
+    """Condition on demand, never on the loads modified by the policy."""
+    if (a["output"], a["settings"]) != (b["output"], b["settings"]):
+        raise ValueError("request output, usage or system configuration mismatch")
+    x, y = a["visits"], b["visits"]
+    matched = [(x[k], y[k], None) for k in x if k in y]
+    if not matched:
+        raise ValueError("no same-demand layer visits")
+    lines = [
+        f"{a['name']} → {b['name']} 正式 Decode 变化 {100 * (b['mean'] / a['mean'] - 1):+.3f}%，"
+        f"同层同序同需求 {len(matched)}/{len(x)},{len(matched)}/{len(y)}，允许实际加载不同。",
+        "新增预取按专家 ID 差集统计，使用指本次按需用到。驱逐后重载为当次按需重新加载的被驱逐专家数。",
+        "层 | 对数 | 新增预取中使用/新增 | Δ按需加载总数 | Δ命中率(百分点) | 驱逐后重载前/后 | "
+        "ΔMiB/对 | Δ并集 | Δ两批间隔 | Δ总过程 | 对总过程变化贡献",
+    ]
+    groups = [("全部", matched)]
+    for title, selected in (("选中层", True), ("其余层", False)):
+        groups.append((title, [r for r in matched if (r[0]["layer"] in EXTRA_PREFETCH_LAYERS) == selected]))
+    groups.extend((str(i), [r for r in matched if r[0]["layer"] == i]) for i in EXTRA_PREFETCH_LAYERS)
+    for title, rows in groups:
+        if not rows:
+            lines.append(f"{title} | 0 | 无匹配访问")
+            continue
+        if any(p.get("prefetch_evicted") is None for left, right, _ in rows for p in (left, right)):
+            raise ValueError("missing eviction evidence")
+        c = effect(rows)
+        n = len(rows)
+        hits = c["saved"] - c["extra"]
+        hit_change = f"{100 * hits / c['requests']:+.3f}" if c["requests"] else "—"
+        union, switch = (
+            fmean(after["cost"][k] - before["cost"][k] for before, after, _ in rows) for k in ("union", "switch")
+        )
+        lines.append(
+            f"{title} | {n} | {c['used']}/{c['added']} | {-hits:+d} | {hit_change} | "
+            f"{c['reloaded_before']}/{c['reloaded_after']} | {c['bytes'] / MIB / n:+.3f} | "
+            f"{union:+.3f} | {switch:+.3f} | {c['span'] / n:+.3f} | {c['span'] / len(matched):+.3f}"
+        )
     return lines
 
 
@@ -241,19 +307,25 @@ def analyze(root, names, log):
         case = measure(root / "token128" / name)
         log(*case["lines"])
         cases.append(case)
-    for a, b in combinations(cases, 2):
-        log(*compare(a, b))
+    if tuple(names) == LAYER_GROUPS:
+        for i, j in LAYER_COMPARISONS:
+            fn = compare_layers if names[i].endswith("_layered") != names[j].endswith("_layered") else compare
+            log(*fn(cases[i], cases[j]))
+    else:
+        for a, b in combinations(cases, 2):
+            log(*compare(a, b))
     return cases
 
 
 def balanced(rounds):
-    if len(rounds) != 2 or any(tuple(c["name"] for c in run) != FAMILIES[1] for run in rounds):
+    names = tuple(c["name"] for c in rounds[0]) if rounds else ()
+    if len(rounds) != 2 or names not in (FAMILIES[1], LAYER_GROUPS) or tuple(c["name"] for c in rounds[1]) != names:
         raise ValueError("need both complete multi-row rounds")
     first = rounds[0][0]
     if any((c["output"], c["settings"]) != (first["output"], first["settings"]) for run in rounds for c in run):
         raise ValueError("cross-round signatures or settings differ")
     lines = ["正反两轮按服务等权，正数表示变慢。两轮只检查方向与顺序漂移，不能证明长期稳定性。"]
-    for i, j in combinations(range(len(rounds[0])), 2):
+    for i, j in LAYER_COMPARISONS if names == LAYER_GROUPS else combinations(range(len(names)), 2):
         base = [run[i]["mean"] for run in rounds]
         new = [run[j]["mean"] for run in rounds]
         deltas = [v - u for u, v in zip(base, new)]
@@ -261,6 +333,12 @@ def balanced(rounds):
         lines.append(
             f"{rounds[0][i]['name']} → {rounds[0][j]['name']}  ΔDecode {deltas[0]:+.3f}/{deltas[1]:+.3f} ms，"
             f"合并 {100 * (fmean(new) / fmean(base) - 1):+.3f}%，{direction}"
+        )
+    if names == LAYER_GROUPS:
+        interaction = [(d["mean"] - c["mean"]) - (b["mean"] - a["mean"]) for a, b, c, d in rounds]
+        lines.append(
+            f"按层调整后并行相对串行的额外 ΔDecode {interaction[0]:+.3f}/{interaction[1]:+.3f} ms，"
+            f"均值 {fmean(interaction):+.3f} ms。负值表示并行收益扩大。"
         )
     return lines
 
@@ -273,11 +351,21 @@ def choose_ports():
         return service.getsockname()[1], timing.getsockname()[1]
 
 
-def retest(root, log, *, npu=None, numa=None, host_cpus=None, port=DEFAULT_PORT, timing_port=DEFAULT_TIMING_PORT):
+def retest(
+    root,
+    log,
+    *,
+    npu=None,
+    numa=None,
+    host_cpus=None,
+    port=DEFAULT_PORT,
+    timing_port=DEFAULT_TIMING_PORT,
+    layer_sweep=False,
+):
     npu = NPU if npu is None else npu
     numa = NUMA if numa is None else numa
     host_cpus = CPUS if host_cpus is None else host_cpus
-    names = FAMILIES[1]
+    names = LAYER_GROUPS if layer_sweep else FAMILIES[1]
     directories = []
     for index, order in enumerate((names, names[::-1]), 1):
         directory = root / f"round_{index:02d}"
@@ -310,7 +398,7 @@ def retest(root, log, *, npu=None, numa=None, host_cpus=None, port=DEFAULT_PORT,
             f"真实模型第 {index} 轮 NPU={npu} NUMA={numa} CPU={host_cpus} "
             f"port={port} timing_port={timing_port} 顺序={order} 日志={path}"
         )
-        # Fail before launching all three groups on the same busy port. The
+        # Fail before launching a round on a busy port. The
         # service runner still checks again immediately before each launch.
         for option, selected in (("--port", port), ("--timing-port", timing_port)):
             try:
@@ -335,12 +423,26 @@ def retest(root, log, *, npu=None, numa=None, host_cpus=None, port=DEFAULT_PORT,
     log(*balanced(rounds))
 
 
+def analyze_saved(source, log):
+    found = False
+    for family in FAMILIES:
+        names = [name for name in family if (source / "token128" / name).is_dir()]
+        if len(names) >= 2:
+            found = True
+            analyze(source, names, log)
+    if not found:
+        raise ValueError(f"no comparable real profiles in {source}")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     options = parser.add_mutually_exclusive_group()
     options.add_argument("--source", type=Path, help="existing run containing token128/ or model/token128/")
     options.add_argument(
-        "--retest", action="store_true", help="run three real multi-row model groups twice in reverse order"
+        "--retest", action="store_true", help="run real multi-row model groups in forward and reverse order"
+    )
+    parser.add_argument(
+        "--layer-sweep", action="store_true", help="compare fixed and layer-specific caps in serial and parallel"
     )
     hardware = parser.add_argument_group("Hardware for --retest")
     hardware.add_argument("--npu", type=int, help=f"Physical NPU ID (default: {NPU})")
@@ -351,6 +453,8 @@ def main(argv=None):
     ports.add_argument("--timing-port", type=int, help=f"Profile control port (default: {DEFAULT_TIMING_PORT})")
     ports.add_argument("--auto-ports", action="store_true", help="Select two available ports for both rounds")
     args = parser.parse_args(argv)
+    if args.layer_sweep and not (args.retest or args.source):
+        parser.error("--layer-sweep requires --retest or --source")
     manual_ports = args.port is not None or args.timing_port is not None
     hardware_set = any(v is not None for v in (args.npu, args.numa, args.host_cpus))
     if not args.retest and (manual_ports or args.auto_ports or hardware_set):
@@ -378,20 +482,26 @@ def main(argv=None):
             if args.auto_ports:
                 port, timing_port = choose_ports()
             retest(
-                root, log, npu=args.npu, numa=args.numa, host_cpus=args.host_cpus, port=port, timing_port=timing_port
+                root,
+                log,
+                npu=args.npu,
+                numa=args.numa,
+                host_cpus=args.host_cpus,
+                port=port,
+                timing_port=timing_port,
+                layer_sweep=args.layer_sweep,
             )
         else:
             source = args.source or ROOT / "bench_results/native_h2d_retest_02"
             if (source / "model/token128").is_dir():
                 source = source / "model"
-            found = False
-            for family in FAMILIES:
-                names = [name for name in family if (source / "token128" / name).is_dir()]
-                if len(names) >= 2:
-                    found = True
-                    analyze(source, names, log)
-            if not found:
-                raise ValueError(f"no comparable real profiles in {source}")
+            if args.layer_sweep and (source / "round_01").is_dir():
+                rounds = [analyze(source / f"round_{i:02d}", LAYER_GROUPS, log) for i in (1, 2)]
+                log(*balanced(rounds))
+            elif args.layer_sweep:
+                analyze(source, LAYER_GROUPS, log)
+            else:
+                analyze_saved(source, log)
     except (
         ValueError,
         OSError,

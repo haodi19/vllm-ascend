@@ -30,6 +30,54 @@ except ImportError:
 
 
 class LayoutAndConfig(unittest.TestCase):
+    def test_layered_config_and_capture_caps(self):
+        good = dict(
+            host_update_backend="native",
+            host_sync_backend="mte",
+            cache_policy_backend="cpp",
+            cache_policy_enabled=True,
+            expert_prefetch_enabled=True,
+            expert_prefetch_num=2,
+            expert_prefetch_tokens=3,
+            native_prefetch_extra_layers=[1, 42],
+            host_sync_diagnose_prefetch_wait_at_join=True,
+        )
+        config.validate_native_update_config(good)
+        config.validate_native_update_config(dict(good, native_parallel_demand=True))
+        for invalid in ([], [1, 1], [-1], [True], "1", [1.0]):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                config.validate_native_update_config(dict(good, native_prefetch_extra_layers=invalid))
+        for extra in (
+            dict(expert_prefetch_num=3),
+            dict(expert_prefetch_tokens=1),
+            dict(host_update_backend="python"),
+            dict(native_reference_serial=True),
+        ):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                config.validate_native_update_config(dict(good, **extra))
+        manager = SimpleNamespace(
+            offload_config=SimpleNamespace(**good), moe_layers=[None] * 42, topk=8, prefetch_topk=2, cache_policy=Mock()
+        )
+        with (
+            patch.object(config.importlib, "import_module", return_value=Mock()),
+            self.assertRaisesRegex(ValueError, "layer count"),
+        ):
+            config.NativeUpdateRuntime(manager, None)
+        runtime = config.NativeUpdateRuntime.__new__(config.NativeUpdateRuntime)
+        runtime.manager = manager
+        runtime.native = Mock()
+        runtime.extra_layers = frozenset(good["native_prefetch_extra_layers"])
+        runtime.tables = [None] * 43
+        runtime.demand_tables = [None] * 43
+        runtime._validate_decode_targets = Mock()
+        ids = Mock()
+        ids.device.type = "cpu"
+        for parallel in (False, True):
+            runtime.parallel_demand = parallel
+            for index, prefetch, cap in ((1, True, 3), (2, True, 2), (42, True, 3), (1, False, 2)):
+                runtime.task((ids, None, None, index, None, prefetch))
+                self.assertEqual(runtime.native.native_update_task.call_args.args[7], cap)
+
     def test_reference_serial_is_opt_in_and_rejects_parallel_modes(self):
         good = dict(
             host_update_backend="native",
@@ -659,6 +707,34 @@ class NativeExecution(unittest.TestCase):
                 np.testing.assert_array_equal(self.destination[self.mapping[eid]], self.source[eid])
             self.assertEqual(len(set(self.mapping[self.mapping >= 0])), 4)
         self.assertEqual(self.policy.step(0), 4)
+
+    def test_layer_policy_uses_real_native_tasks_and_preserves_demand_weights(self):
+        for parallel in (False, True):
+            for selected in (False, True):
+                self.fixture()
+                self.destination[:] = self.source[:4]
+                runtime = config.NativeUpdateRuntime.__new__(config.NativeUpdateRuntime)
+                runtime.manager = SimpleNamespace(prefetch_topk=2, cache_policy=SimpleNamespace(_native=self.policy))
+                runtime.native = lrc
+                runtime.extra_layers = frozenset([0] if selected else [])
+                runtime.parallel_demand = parallel
+                runtime.tables = [self.table]
+                runtime.demand_tables = [self.table.fork_stream(0)]
+                runtime._validate_decode_targets = Mock()
+                ids = Mock()
+                ids.device.type = "cpu"
+                ids.numpy.return_value = np.array([[4, 5], [6, 4], [5, 6]], dtype=np.int64)
+                mapping = self.mapping.copy() if parallel else self.mapping
+                prefetch = runtime.task((ids, self.mapping, None, 0, None, True))
+                demand = runtime.task((ids, mapping, None, 0, None, False))
+                if parallel:
+                    lrc.link_native_parallel_tasks(prefetch, demand, False, True)
+                lrc.run_native_update_for_test(prefetch)
+                self.assertEqual(sum(self.mapping[4:] >= 0), 3 if selected else 2)
+                lrc.run_native_update_for_test(demand)
+                for eid in (4, 5, 6):
+                    self.assertGreaterEqual(mapping[eid], 0)
+                    np.testing.assert_array_equal(self.destination[mapping[eid]], self.source[eid])
 
     def test_prefetch_cap_and_no_observation(self):
         self.fixture()

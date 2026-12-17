@@ -74,6 +74,25 @@ def validate_native_update_config(config):
         or config.get("expert_predictor", "fate") != "fate"
     ):
         raise ValueError("native_parallel_demand requires native FATE prefetch without input-quant overlap")
+    extra = config.get("native_prefetch_extra_layers")
+    if extra is not None:
+        if (
+            not isinstance(extra, list)
+            or not extra
+            or any(type(i) is not int or i < 0 for i in extra)
+            or len(set(extra)) != len(extra)
+        ):
+            raise ValueError("native_prefetch_extra_layers requires unique nonnegative target indices")
+        if (
+            mode != "native"
+            or reference
+            or vote
+            or not config.get("expert_prefetch_enabled")
+            or config.get("expert_predictor", "fate") != "fate"
+            or config.get("expert_prefetch_num") != 2
+            or config.get("expert_prefetch_tokens", 1) < 2
+        ):
+            raise ValueError("layer-specific prefetch requires native multi-row FATE with base cap 2")
     if mode == "python":
         return
     required = {
@@ -224,6 +243,11 @@ class NativeUpdateRuntime:
         if not hasattr(self.native, "native_update_task"):
             raise RuntimeError("rebuild csrc/lrc_policy for native weight updates")
         self.manager = manager
+        self.extra_layers = frozenset(getattr(manager.offload_config, "native_prefetch_extra_layers", None) or ())
+        if self.extra_layers:
+            if max(self.extra_layers) >= len(manager.moe_layers) or manager.topk <= manager.prefetch_topk:
+                raise ValueError("layer-specific prefetch exceeds the model's layer count or routing top-k")
+            print(f"[MOE-NATIVE] PREFETCH_EXTRA_LAYERS={sorted(self.extra_layers)}", flush=True)
         self.expert_weight = expert_weight
         self.owners = []
         self.tables = []
@@ -563,7 +587,8 @@ class NativeUpdateRuntime:
             scores.numpy() if scores is not None else None,
             mapping,
             prefetch,
-            self.manager.prefetch_topk,
+            # The task index identifies the destination layer. Freeze its cap at capture time.
+            self.manager.prefetch_topk + int(prefetch and index in self.extra_layers),
             # Keep manager, staging tensors, source and destination storage alive
             # until Session.close() retires the registered capsules with the GIL.
             (self, ids, scores, mapping),

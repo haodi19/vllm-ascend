@@ -10,11 +10,20 @@ from pathlib import Path
 from statistics import fmean
 
 from analyze_callback_gaps import events
-from analyze_native_pair_process import DECOMPOSITION_TOLERANCE_US, FILENAME, MULTI_ABLATIONS, SCHEMA, analyze, work_key
+from analyze_native_pair_process import (
+    DECOMPOSITION_TOLERANCE_US,
+    EXTRA_PREFETCH_LAYERS,
+    FILENAME,
+    LAYER_TRIALS,
+    MULTI_ABLATIONS,
+    SCHEMA,
+    analyze,
+    work_key,
+)
 
 CAPS = (1, 2, 3)
 MODES = ("serial", "serial_multi", "fast", "lean", "multi", "both")
-MULTI_MODES = ("vote", "multi", "both", "serial_multi", *MULTI_ABLATIONS)
+MULTI_MODES = (*LAYER_TRIALS, "vote", "multi", "both", "serial_multi", *MULTI_ABLATIONS)
 MULTI_ROWS = 3
 MIB = 1024**2
 MARKER = "NATIVE_PARALLEL_GAIN"
@@ -24,6 +33,8 @@ PARTS = ("relative", "origin", "before_submit", "submit", "before_sync", "sync",
 def case_name(cap, mode):
     if mode == "serial":
         return "baseline" if cap == 1 else f"prefetch{cap}"
+    if mode == "serial_layered":
+        return f"prefetch{cap}_layered"
     if mode == "serial_multi":
         return f"prefetch{cap}_multi"
     return f"parallel{cap}_{mode}"
@@ -84,7 +95,7 @@ def load_case(folder, timing_folder, tokens, mode, *, cache_only):
         raise ValueError(f"Host 记录不完整 {count}/{counters['count']} {excluded}")
     if len({p["pid"] for p in pairs}) != 1:
         raise ValueError("多进程 profile 无法按单卡访问顺序比较")
-    parallel = mode not in ("serial", "serial_multi")
+    parallel = mode not in ("serial", "serial_multi", "serial_layered")
     if any((p.get("completed_fastpath") in ("0", "1")) != parallel for p in pairs):
         raise ValueError("并行执行标记与组名不符或不完整")
     if mode in ("event", "fast_event") and any(
@@ -261,7 +272,8 @@ def group_row(name, case):
 
 
 def contrasts(available):
-    work, routes = [], []
+    work = [("prefetch2_layered", "parallel2_layered")]
+    routes = [("parallel2_multi", "parallel2_layered"), ("prefetch2_multi", "prefetch2_layered")]
     for cap in CAPS:
         serial, serial_multi, fast, lean, multi, both = (case_name(cap, m) for m in MODES)
         work.extend([(serial, fast), (serial_multi, multi), (fast, lean), (multi, both)])
@@ -316,7 +328,9 @@ def render_suite(root, *, tokens=128, baseline_source=None, cache_only=True):
     directory = Path(root) / f"token{tokens}"
     cases, notes = {}, []
     for cap in CAPS:
-        for mode in (*MODES, *MULTI_ABLATIONS, "vote", "fast_event"):
+        for mode in (*MODES, *MULTI_ABLATIONS, "vote", "fast_event", *LAYER_TRIALS):
+            if mode in LAYER_TRIALS and cap != 2:
+                continue
             if mode == "vote" and cap != 3:
                 continue
             name = case_name(cap, mode)
@@ -329,7 +343,8 @@ def render_suite(root, *, tokens=128, baseline_source=None, cache_only=True):
             try:
                 case = load_case(folder, original, tokens, mode, cache_only=cache_only)
                 pairs = case["pairs"]
-                if any(len(p["prefetch_loaded"]) > cap for p in pairs):
+                extra = EXTRA_PREFETCH_LAYERS if mode in LAYER_TRIALS else ()
+                if any(len(p["prefetch_loaded"]) > cap + int(p["layer"] in extra) for p in pairs):
                     raise ValueError("实测预取加载超过组名上限")
                 limit = MULTI_ROWS if mode in MULTI_MODES else 1
                 if any(

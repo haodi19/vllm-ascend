@@ -24,6 +24,7 @@ import urllib.request
 from collections import Counter
 from pathlib import Path
 
+from analyze_native_pair_process import EXTRA_PREFETCH_LAYERS, LAYER_TRIALS
 from moe_host_affinity import read_host_affinity, resolve_host_cpus
 from moe_host_memory import (
     after_service_memory,
@@ -53,6 +54,7 @@ ROUTER_TRIALS = ("router", "router_staged")
 STAGED_TRIALS = ("staged", "router_staged")
 EVENT_TRIALS = ("event", "fast_event")
 PARALLEL_TRIAL_MODES = (
+    *LAYER_TRIALS,
     "fast_event",
     "lean",
     "multi",
@@ -423,7 +425,18 @@ def stop_process_group(proc):
     proc.wait(timeout=10)
 
 
+def base_trial(trial):
+    if trial in LAYER_TRIALS:
+        return "serial_multi" if trial == "serial_layered" else "multi"
+    return trial
+
+
 def verify_parallel_trial(trial, service_log):
+    marker = "[MOE-NATIVE] PREFETCH_EXTRA_LAYERS="
+    observed = {line.split(marker, 1)[1].strip() for line in service_log.splitlines() if marker in line}
+    if observed != ({str(list(EXTRA_PREFETCH_LAYERS))} if trial in LAYER_TRIALS else set()):
+        raise RuntimeError("unexpected or missing layer-specific prefetch configuration")
+    trial = base_trial(trial)
     reuse = trial in ("lean", "both")
     rows = PREDICTION_ROWS if trial in ("multi", "both", *ROUTER_TRIALS, "staged", "event", "vote") else 1
     expected = f"[MOE-NATIVE] PARALLEL_REUSE_PLAN={reuse} PREDICTION_ROWS={rows}"
@@ -507,6 +520,11 @@ def service_command(
             raise ValueError("parallel demand requires native prefetch without input quantization overlap")
     if completed_fastpath and (not parallel_demand or case != "native" or reference_serial):
         raise ValueError("completed-prefetch fast path requires non-reference parallel native")
+    if parallel_trial in LAYER_TRIALS:
+        if prefetch_experts != 2:
+            raise ValueError("layer-specific prefetch requires base cap 2")
+        offload["native_prefetch_extra_layers"] = list(EXTRA_PREFETCH_LAYERS)
+        parallel_trial = base_trial(parallel_trial)
     if parallel_trial == "serial_multi":
         if (
             case != "native"
@@ -621,7 +639,7 @@ def main():
         not args.parallel_demand or args.case != "native" or args.profile_only_from or args.reference_serial_pair
     ):
         parser.error("--parallel-completed-fastpath requires a fresh --case native --parallel-demand run")
-    if args.parallel_trial == "serial_multi":
+    if args.parallel_trial in ("serial_multi", "serial_layered"):
         if args.case != "native" or args.parallel_demand or args.profile_only_from or args.reference_serial_pair:
             parser.error("serial_multi requires a fresh --case native serial run")
     elif args.parallel_trial and not args.parallel_completed_fastpath:

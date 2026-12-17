@@ -114,6 +114,11 @@ class TestNativeParallelCost(unittest.TestCase):
         self.assertIn("同加载 2/3", lines[0])
         self.assertIn("对并集变化贡献", lines[1])
         self.assertEqual([line.split(" | ")[-1] for line in lines[-3:]], ["+1.500", "+0.500", "+1.000"])
+        fixed = service("prefetch2_multi", 101, [q, dict(q, layer=3)])
+        direct = service("parallel2_multi", 100, [p, dict(z, layer=3)])
+        rows = cost.compare(fixed, direct)
+        self.assertIn("选中层 | 1 |", rows[-2])
+        self.assertIn("其余层 | 1 |", rows[-1])
         b["output"] = "different"
         with self.assertRaisesRegex(ValueError, "mismatch"):
             cost.compare(a, b)
@@ -138,7 +143,7 @@ class TestNativeParallelCost(unittest.TestCase):
             patch.object(cost, "read_model_rows", side_effect=extract),
         ):
             cases = []
-            for name in cost.FAMILIES[1]:
+            for name in (*cost.FAMILIES[1], *cost.LAYER_GROUPS[2:]):
                 parallel = name.startswith("parallel")
                 folder = Path(tmp) / name
                 (folder / "native").mkdir(parents=True)
@@ -160,9 +165,70 @@ class TestNativeParallelCost(unittest.TestCase):
             self.assertEqual(cases[0]["settings"], cases[1]["settings"])
             self.assertEqual(cases[1]["settings"], cases[2]["settings"])
             self.assertEqual(cases[0]["mean"], 2.0)
+            for case in cases[3:]:
+                self.assertEqual(case["settings"], cases[0]["settings"])
+            p["layer"] = 3
+            p["prefetch_loaded"] = [1, 2, 3]
+            with self.assertRaisesRegex(ValueError, "shape"):
+                cost.measure(folder)
+            p["prefetch_loaded"] = [1]
             p["prefetch_rows"] = 1
             with self.assertRaisesRegex(ValueError, "shape"):
                 cost.measure(folder)
+
+    def test_layer_policy_keeps_changed_loads_and_counts_reload(self):
+        before = dict(sample(), prefetch_evicted=[9], cost=dict(union=6, switch=2))
+        after = dict(
+            before,
+            prefetch_loaded=[5, 9],
+            prefetch_evicted=[1, 2],
+            demand_loaded=[],
+            prefetch_bytes=2 * cost.EXPERT_BYTES,
+            demand_bytes=0,
+            cost=dict(union=7, switch=0),
+            span_us=15,
+        )
+        a = service("parallel2_multi", 100, [before, before])
+        b = service("parallel2_layered", 99, [after, dict(after, requested=[7])])
+        with self.assertRaisesRegex(ValueError, "no exact"):
+            cost.compare(a, b)
+        lines = cost.compare_layers(a, b)
+        self.assertIn("选中层 | 1 | 1/1 | -1 | +50.000 | 1/0 | +0.000 | +1.000 | -2.000 | -1.000 | -1.000", lines)
+        after["prefetch_evicted"] = None
+        with self.assertRaisesRegex(ValueError, "eviction"):
+            cost.compare_layers(a, b)
+        b["output"] = "different"
+        with self.assertRaisesRegex(ValueError, "mismatch"):
+            cost.compare_layers(a, b)
+
+    def test_layer_trial_requires_runtime_confirmation(self):
+        marker = f"[MOE-NATIVE] PREFETCH_EXTRA_LAYERS={list(run.EXTRA_PREFETCH_LAYERS)}"
+        for mode, base in (
+            ("serial_layered", "SERIAL_PREDICTION_ROWS=3"),
+            ("layered", "PARALLEL_REUSE_PLAN=False PREDICTION_ROWS=3"),
+        ):
+            log = f"[MOE-NATIVE] {base}"
+            run.verify_parallel_trial(mode, marker + "\n" + log)
+            for wrong in (log, marker.replace("42", "41") + "\n" + log):
+                with self.assertRaisesRegex(RuntimeError, "layer-specific"):
+                    run.verify_parallel_trial(mode, wrong)
+
+    def test_layer_sweep_reverses_all_four_and_reports_interaction(self):
+        cases = [service(name, mean) for name, mean in zip(cost.LAYER_GROUPS, (100, 98, 101, 97))]
+        with (
+            TemporaryDirectory() as tmp,
+            patch.object(cost, "next_output", return_value=Path(tmp)),
+            patch.object(cost, "wait_port_free"),
+            patch.object(cost.subprocess, "run") as execute,
+            patch.object(cost, "analyze", return_value=cases),
+        ):
+            self.assertEqual(cost.main(["--retest", "--layer-sweep", "--npu", "1", "--numa", "1", "--auto-ports"]), 0)
+            self.assertEqual(execute.call_count, 2)
+            for call, names in zip(execute.call_args_list, (cost.LAYER_GROUPS, cost.LAYER_GROUPS[::-1])):
+                cmd = call.args[0]
+                self.assertEqual(tuple(cmd[cmd.index("--variant") + 1 : cmd.index("--output-root")]), names)
+            summary = (Path(tmp) / "summary.txt").read_text(encoding="utf-8")
+            self.assertIn("额外 ΔDecode -2.000/-2.000 ms", summary)
 
     def test_retest_cli_hardware_applies_to_both_rounds(self):
         names = cost.FAMILIES[1]

@@ -15,7 +15,12 @@ SCHEMA = 4
 FILENAME = "pair_process.json"
 MARKER = "\nNATIVE_PAIR_PROCESS\n"
 MULTI_ABLATIONS = ("router", "staged", "router_staged", "event")
+# Fixed before the new runs using the earlier cap-2 vs cap-3 multi-row capture.
+EXTRA_PREFETCH_LAYERS = (1, 2, 10, 22, 24, 30, 38, 42)
+LAYER_TRIALS = ("serial_layered", "layered")
 PARALLEL_TRIALS = {
+    "prefetch2_layered": (2, "serial_layered"),
+    "parallel2_layered": (2, "layered"),
     "parallel2_fast_event": (2, "fast_event"),
     "parallel3_vote": (3, "vote"),
     **{f"parallel{cap}_{mode}": (cap, mode) for cap in (1, 2, 3) for mode in ("lean", "multi", "both")},
@@ -63,6 +68,9 @@ TRIAL_COMPARISONS = tuple(
     )
 ) + (
     ("parallel2_fast", "parallel2_fast_event"),
+    ("prefetch2_multi", "prefetch2_layered"),
+    ("parallel2_multi", "parallel2_layered"),
+    ("prefetch2_layered", "parallel2_layered"),
     ("parallel2_multi", "parallel3_vote"),
     ("parallel3_multi", "parallel3_vote"),
 )
@@ -284,7 +292,9 @@ def host_cost(record):
         gate = record.get("prefetch_copy_gate")
         if gate:
             if not (
-                parallel and reactive and gate["tid"] == host["tid"]
+                parallel
+                and reactive
+                and gate["tid"] == host["tid"]
                 and host["start"] <= gate["start"] <= gate["end"] <= submit["start"]
             ):
                 raise ValueError("invalid demand copy gate")
