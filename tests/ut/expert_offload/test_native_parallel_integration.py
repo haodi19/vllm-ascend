@@ -374,6 +374,83 @@ class ParallelIntegration(unittest.TestCase):
                     self.assertEqual(log, expected)
                     self.assertEqual(demand.parallel_prefetch_task, "prefetch_task" if index else None)
 
+        def publish(*args, before_wait):
+            log.append("publish")
+            before_wait()
+            log.append("wait")
+
+        demand.launch = publish
+        instance.reuse_plan = False
+        for index in (1, 0):
+            log.clear()
+            instance.update_parallel(
+                index,
+                Buffer("ids"),
+                Buffer("scores"),
+                Buffer("final_map_h2d"),
+                before_weight_wait=lambda: log.append("compute_hits"),
+            )
+            prefix = ["gate_and_prefetch_wait"] if index else []
+            prefix += ["demand_ids", "demand_scores"]
+            prefix += ["publish", "main_join"] if index else ["old_map_d2h", "publish"]
+            self.assertEqual(log, prefix + ["compute_hits", "wait", "final_map_h2d"])
+
+    def test_hit_activity_requires_local_publish_and_wait(self):
+        from analyze_native_hit_overlap import HitTimeline
+
+        timeline = HitTimeline()
+        for start, name in (
+            (1, "GroupedMatmul"),
+            (4, "host_sync_publish_0"),
+            (6, "aclnnGroupedMatmul"),
+            (9, "gmm_swiglu"),
+            (12, "host_sync_wait_0"),
+            (15, "GroupedMatmul"),
+            (20, "host_sync_publish"),
+            (22, "GroupedMatmul"),
+        ):
+            timeline.observe("main", name, {"ts": start, "dur": 2})
+        timeline.observe("other", "GroupedMatmul", {"ts": 8, "dur": 1})
+        active = timeline.inside_handshake()
+        self.assertEqual(active.duration(0, 40), 4)
+        self.assertEqual(active.duration(7, 10), 2)
+
+    def test_hit_overlap_is_independent_of_parallel_demand(self):
+        from run_native_moe_compare import EXTRA_PREFETCH_LAYERS, service_command, verify_parallel_trial
+
+        source = (ROOT / "script/test_graph2.sh").read_text(encoding="utf-8")
+        args = SimpleNamespace(npu=0, port=8156, timing_port=18156, host_cpus="31,30", test_script=Path("test.sh"))
+        for parallel in (False, True):
+            base = "parallel2_layered" if parallel else "prefetch2_layered"
+            configs = []
+            for suffix in ("", "_hits"):
+                cmd = command(args, 128, base + suffix, Path("out"))
+                self.assertEqual("--parallel-demand" in cmd, parallel)
+                trial = cmd[cmd.index("--parallel-trial") + 1]
+                service = service_command(
+                    source,
+                    "native",
+                    Path("test.so"),
+                    args.port,
+                    prefetch_experts=2,
+                    parallel_trial=trial,
+                    parallel_demand=parallel,
+                    completed_fastpath=parallel,
+                )
+                cfg = json.loads(service[service.index("--additional-config") + 1])["expert_offload_config"]
+                runtime.validate_native_update_config(cfg)
+                configs.append(cfg)
+                mode = "PARALLEL_REUSE_PLAN=False PREDICTION_ROWS=3" if parallel else "SERIAL_PREDICTION_ROWS=3"
+                log = f"[MOE-NATIVE] PREFETCH_EXTRA_LAYERS={list(EXTRA_PREFETCH_LAYERS)}\n[MOE-NATIVE] {mode}"
+                marker = "\n[MOE-NATIVE] HIT_OVERLAP_CAPTURED"
+                verify_parallel_trial(trial, log + (marker if suffix else ""))
+                with self.assertRaisesRegex(RuntimeError, "resident"):
+                    verify_parallel_trial(trial, log + ("" if suffix else marker))
+            self.assertEqual(configs[1], dict(configs[0], native_overlap_hits=True))
+            for conflict in (dict(native_overlap_input_quant=True), dict(native_overlap_hits="yes")):
+                with self.assertRaises(ValueError):
+                    runtime.validate_native_update_config({**configs[1], **conflict})
+
     def test_pairing_retains_negative_gaps(self):
         rows = [
             dict(kind="prefetch", layer=1, start=Decimal(0), end=Decimal(100)),

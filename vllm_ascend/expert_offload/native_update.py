@@ -30,6 +30,9 @@ def validate_native_update_config(config):
     overlap = config.get("native_overlap_input_quant", False)
     if type(overlap) is not bool or (overlap and mode != "native"):
         raise ValueError("native_overlap_input_quant must be boolean and requires native")
+    hits = config.get("native_overlap_hits", False)
+    if type(hits) is not bool or (hits and (mode != "native" or overlap or config.get("native_reference_serial"))):
+        raise ValueError("native_overlap_hits requires native without input overlap or reference mode")
     parallel = config.get("native_parallel_demand", False)
     completed_fastpath = config.get("native_parallel_completed_fastpath", False)
     if type(completed_fastpath) is not bool or (completed_fastpath and (not parallel or mode != "native")):
@@ -602,11 +605,12 @@ class NativeUpdateRuntime:
             (self, ids, scores, mapping),
         )
 
-    def update_parallel(self, index, ids, scores, device_mapping):
+    def update_parallel(self, index, ids, scores, device_mapping, *, before_weight_wait=None):
         """Capture demand publication at routing readiness, before prefetch join.
 
         The prefetch stream still waits behind the compute gate to avoid polling
-        monopolizing device resources. Only demand's final mapping reaches NPU.
+        monopolizing device resources. Hit-first computation additionally needs
+        the post-prefetch mapping before the final demand mapping arrives.
         """
         manager = self.manager
         stream = self.torch.npu.current_stream()
@@ -618,7 +622,7 @@ class NativeUpdateRuntime:
             token = record[0]
             slot = prefetch.deferred_waits[token][1]
             paired_task = prefetch.native_tasks[slot]
-        done = prefetch.finish_prefetch_at_join(stream, index, parallel_demand=True)
+        done = prefetch.finish_prefetch_at_join(stream, index, parallel_demand=before_weight_wait is None)
         if (done is None) != (paired_task is None):
             raise RuntimeError("parallel demand lost its prefetch dependency")
         with manager._prefetch_state_lock:
@@ -633,13 +637,21 @@ class NativeUpdateRuntime:
             scores_host.copy_(scores.to(dtype=self.torch.float32), non_blocking=True)
         # Paired demand overwrites every entry from this replay's prefetch
         # snapshot under the pair mutex. Unpaired layers still need the D2H.
-        if paired_task is None or not getattr(self, "reuse_plan", False):
+        # Never read device_mapping concurrently with the prefetch H2D.
+        if paired_task is None or (before_weight_wait is None and not getattr(self, "reuse_plan", False)):
             manager.log2phy_h.copy_(device_mapping, non_blocking=True)
         args = (ids_host, manager.log2phy_np, manager.moe_layers[index], index, scores_host, False)
         demand.parallel_prefetch_task = paired_task
-        demand.launch(stream, None, args)
-        # Host completion includes the in-flight prefetch dependency. Join the
-        # device tail as well before reusing shared prefetch staging next layer.
-        if done is not None:
-            stream.wait_event(done)
+        if before_weight_wait is None:
+            demand.launch(stream, None, args)
+            if done is not None:
+                stream.wait_event(done)
+        else:
+            def compute_hits():
+                # Publish demand first. Only the GMM reads prefetched weights.
+                if done is not None:
+                    stream.wait_event(done)
+                before_weight_wait()
+
+            demand.launch(stream, None, args, before_wait=compute_hits)
         device_mapping.copy_(manager.log2phy_h, non_blocking=True)

@@ -7,6 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from analyze_native_hit_overlap import report as hit_report
 from analyze_native_pair_process import (
     PARALLEL_TRIALS,
     SERIAL_PARALLEL_COMPARISONS,
@@ -307,6 +308,16 @@ def main():
                     print(f"PAIR_PROCESS_UNAVAILABLE token{tokens}/{variant}: {exc}", flush=True)
             summarize(root)
         failed |= not summarize(root)
+        for tokens, variant, output in jobs:
+            if not variant.endswith("_hits"):
+                continue
+            try:
+                line = hit_report(output)
+            except (OSError, ValueError, KeyError) as exc:
+                line = f"HIT_DEVICE_UNAVAILABLE {variant}: {exc}"
+            print(line, flush=True)
+            with (root / "summary.txt").open("a", encoding="utf-8") as report:
+                report.write(f"\ntoken{tokens} {line}\n")
         if 128 in args.tokens:
             failed |= not append_event_diagnosis(root, args.variant)
         if 128 in args.tokens and any("query" in name for name in args.variant):

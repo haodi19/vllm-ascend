@@ -16,6 +16,7 @@
 #
 
 from collections.abc import Callable
+from functools import partial
 from typing import Any
 
 import numpy as np
@@ -570,6 +571,7 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         before_weight_wait = None
         use_prefill_pool = False
         prefill_slot = -1
+        hit_update = None
         num_tokens = topk_ids.size(0)
         if getattr(layer, 'enable_expert_offload', False):
             from vllm_ascend.expert_offload import ExpertOffloadManager
@@ -593,6 +595,15 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
                     routed_scaling_factor=routed_scaling_factor,
                     is_hash_routed=tid2eid is not None,
                 )
+            elif (
+                getattr(mgr.offload_config, "native_overlap_hits", False)
+                and log2phy is not None
+                and _EXTRA_CTX.capturing
+                and num_tokens <= mgr.offload_threshold
+            ):
+                # Native excludes substitution and pruning. Keep the original
+                # router scores for LRC even when combine uses a lower dtype.
+                hit_update = partial(mgr.update_weights, layer, topk_ids, log2phy, topk_weights, hidden_states=x)
             else:
                 mgr.update_weights(
                     layer,
@@ -725,7 +736,13 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         if before_weight_wait is not None and len(prepared_input) != 1:
             raise RuntimeError("native input overlap was requested but not captured")
         moe_input, moe_scale = prepared_input[0] if prepared_input else (x, pertoken_scale)
-        final_hidden_states = moe_comm_method.fused_experts(
+        compute = moe_comm_method.fused_experts
+        if hit_update is not None:
+            compute = partial(
+                moe_comm_method.fused_experts_hit_first,
+                update=hit_update,
+            )
+        final_hidden_states = compute(
             fused_experts_input=build_fused_experts_input(
                 hidden_states=moe_input,
                 topk_weights=topk_weights,

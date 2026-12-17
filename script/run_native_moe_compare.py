@@ -24,7 +24,7 @@ import urllib.request
 from collections import Counter
 from pathlib import Path
 
-from analyze_native_pair_process import EXTRA_PREFETCH_LAYERS, LAYER_FENCES, LAYER_TRIALS
+from analyze_native_pair_process import EXTRA_PREFETCH_LAYERS, HIT_TRIALS, LAYER_FENCES, LAYER_TRIALS
 from moe_host_affinity import read_host_affinity, resolve_host_cpus
 from moe_host_memory import (
     after_service_memory,
@@ -427,7 +427,7 @@ def stop_process_group(proc):
 
 def base_trial(trial):
     if trial in LAYER_TRIALS:
-        return "serial_multi" if trial == "serial_layered" else "multi"
+        return "serial_multi" if trial.startswith("serial_") else "multi"
     return trial
 
 
@@ -443,6 +443,8 @@ def verify_parallel_trial(trial, service_log):
     )
     if seen != expected_layers:
         raise RuntimeError(f"unexpected layer fence records: {sorted(seen)}")
+    if ("[MOE-NATIVE] HIT_OVERLAP_CAPTURED" in service_log) != (trial in HIT_TRIALS):
+        raise RuntimeError("resident expert computation capture does not match the selected trial")
     trial = base_trial(trial)
     reuse = trial in ("lean", "both")
     rows = PREDICTION_ROWS if trial in ("multi", "both", *ROUTER_TRIALS, "staged", "event", "vote") else 1
@@ -533,6 +535,8 @@ def service_command(
         offload["native_prefetch_extra_layers"] = list(EXTRA_PREFETCH_LAYERS)
         if parallel_trial in LAYER_FENCES:
             offload["native_parallel_layer_fence"] = LAYER_FENCES[parallel_trial]
+        if parallel_trial in HIT_TRIALS:
+            offload["native_overlap_hits"] = True
         parallel_trial = base_trial(parallel_trial)
     if parallel_trial == "serial_multi":
         if (
@@ -648,7 +652,7 @@ def main():
         not args.parallel_demand or args.case != "native" or args.profile_only_from or args.reference_serial_pair
     ):
         parser.error("--parallel-completed-fastpath requires a fresh --case native --parallel-demand run")
-    if args.parallel_trial in ("serial_multi", "serial_layered"):
+    if base_trial(args.parallel_trial) == "serial_multi":
         if args.case != "native" or args.parallel_demand or args.profile_only_from or args.reference_serial_pair:
             parser.error("serial_multi requires a fresh --case native serial run")
     elif args.parallel_trial and not args.parallel_completed_fastpath:

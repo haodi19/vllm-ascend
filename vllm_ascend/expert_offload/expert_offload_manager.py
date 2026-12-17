@@ -1910,7 +1910,12 @@ class ExpertOffloadManager:
         if (native is not None and getattr(native, "parallel_demand", False)
                 and _EXTRA_CTX.capturing and log2phy is not None
                 and topk_ids.size(0) <= self.offload_threshold):
-            native.update_parallel(layer_idx, topk_ids, topk_weights, log2phy)
+            if before_weight_wait is None:
+                native.update_parallel(layer_idx, topk_ids, topk_weights, log2phy)
+            else:
+                native.update_parallel(
+                    layer_idx, topk_ids, topk_weights, log2phy, before_weight_wait=before_weight_wait
+                )
             return 0
         dispatcher = getattr(self, '_host_dispatcher', None)
         if (dispatcher is not None

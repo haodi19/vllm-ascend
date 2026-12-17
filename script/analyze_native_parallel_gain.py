@@ -15,6 +15,7 @@ from analyze_native_pair_process import (
     EXTRA_PREFETCH_LAYERS,
     FENCE_COMPARISONS,
     FILENAME,
+    HIT_COMPARISONS,
     LAYER_FENCES,
     LAYER_TRIALS,
     MULTI_ABLATIONS,
@@ -35,6 +36,8 @@ PARTS = ("relative", "origin", "before_submit", "submit", "before_sync", "sync",
 def case_name(cap, mode):
     if mode == "serial":
         return "baseline" if cap == 1 else f"prefetch{cap}"
+    if mode == "serial_layered_hits":
+        return f"prefetch{cap}_layered_hits"
     if mode == "serial_layered":
         return f"prefetch{cap}_layered"
     if mode == "serial_multi":
@@ -97,7 +100,7 @@ def load_case(folder, timing_folder, tokens, mode, *, cache_only):
         raise ValueError(f"Host 记录不完整 {count}/{counters['count']} {excluded}")
     if len({p["pid"] for p in pairs}) != 1:
         raise ValueError("多进程 profile 无法按单卡访问顺序比较")
-    parallel = mode not in ("serial", "serial_multi", "serial_layered")
+    parallel = not mode.startswith("serial")
     if any((p.get("completed_fastpath") in ("0", "1")) != parallel for p in pairs):
         raise ValueError("并行执行标记与组名不符或不完整")
     if mode in ("event", "fast_event") and any(
@@ -281,7 +284,7 @@ def group_row(name, case):
 
 
 def contrasts(available):
-    work = [("prefetch2_layered", "parallel2_layered"), *FENCE_COMPARISONS]
+    work = [("prefetch2_layered", "parallel2_layered"), *FENCE_COMPARISONS, *HIT_COMPARISONS]
     routes = [("parallel2_multi", "parallel2_layered"), ("prefetch2_multi", "prefetch2_layered")]
     for cap in CAPS:
         serial, serial_multi, fast, lean, multi, both = (case_name(cap, m) for m in MODES)

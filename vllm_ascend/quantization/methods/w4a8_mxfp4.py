@@ -17,6 +17,7 @@
 
 
 from collections.abc import Callable
+from functools import partial
 from typing import Any
 
 import torch
@@ -26,7 +27,7 @@ from vllm.distributed import get_ep_group
 from vllm.forward_context import get_forward_context
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.ascend_forward_context import MoECommType
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 from vllm_ascend.device.mxfp_compat import (
     FLOAT8_E8M0FNU_DTYPE,
     ensure_mxfp4_linear_available,
@@ -237,6 +238,7 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         # multi-card prefill loads this rank's EP shard into the prefill pool.
         use_prefill_pool = False
         prefill_slot = -1
+        hit_update = None
         num_tokens = topk_ids.size(0)
         enable_expert_offload = getattr(layer, "enable_expert_offload", False)
         forward_context = get_forward_context()
@@ -261,6 +263,16 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
                     is_hash_routed=tid2eid is not None,
                 )
                 prefill_regime = forward_context.moe_comm_type != MoECommType.MC2
+            elif (
+                getattr(mgr.offload_config, "native_overlap_hits", False)
+                and log2phy is not None
+                and _EXTRA_CTX.capturing
+                and num_tokens <= mgr.offload_threshold
+            ):
+                # Native excludes substitution and pruning. Keep the original
+                # router scores for LRC even when combine uses a lower dtype.
+                hit_update = partial(mgr.update_weights, layer, topk_ids, log2phy, topk_weights, hidden_states=x)
+                prefill_regime = False
             else:
                 mgr.update_weights(
                     layer,
@@ -341,13 +353,24 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             w1_scale = layer.w13_weight_scale
             w2_scale = layer.w2_weight_scale
 
-        # Trigger next-layer expert prefetch only after the GMM kernel has been
-        # submitted, so the recorded compute event covers the current layer.
-        if enable_expert_offload and not use_prefill_pool and num_tokens <= mgr.offload_threshold:
+        # MXFP schedules next-layer prefetch immediately after demand readiness.
+        if (
+            hit_update is None
+            and enable_expert_offload
+            and not use_prefill_pool
+            and num_tokens <= mgr.offload_threshold
+        ):
             mgr.trigger_next_layer_prefetch(layer, x)
 
         try:
-            final_hidden_states = moe_comm_method.fused_experts(
+            compute = moe_comm_method.fused_experts
+            if hit_update is not None:
+                compute = partial(
+                    moe_comm_method.fused_experts_hit_first,
+                    update=hit_update,
+                    after_wait=partial(mgr.trigger_next_layer_prefetch, layer, x),
+                )
+            final_hidden_states = compute(
                 fused_experts_input=build_fused_experts_input(
                     hidden_states=x,
                     topk_weights=topk_weights,

@@ -137,7 +137,7 @@ def select_decode_rows(rows, windows, margin, role, *, by_call=None):
     return selected, info
 
 
-def copies(trace, keys, *, callbacks=None, audit=None, by_call=None):
+def copies(trace, keys, *, callbacks=None, audit=None, by_call=None, observe_device=None):
     tasks = defaultdict(list)
     records = defaultdict(dict)
     if callbacks is not None:
@@ -163,6 +163,8 @@ def copies(trace, keys, *, callbacks=None, audit=None, by_call=None):
             if stage in records[call]:
                 raise ValueError(f"duplicate {stage} for call={call}")
             records[call][stage] = (*interval(e), data, key[1])
+        if callbacks is not None and observe_device is not None and key[0] in pids:
+            observe_device(key, name, e)
         if key not in keys or "MEMCPY" not in name.upper():
             continue
         if "MEMCPY_ASYNC" not in name.upper():
@@ -220,7 +222,7 @@ def bounds(rows, peer):
     return active, common, exclusive_bytes, exclusive_us, lower, upper
 
 
-def read_model_rows(folder, *, serial=False, by_call=None):
+def read_model_rows(folder, *, serial=False, by_call=None, observe_device=None):
     trace = aligned_trace_path(one_trace(folder / "profile"))
     markers = []
     counts, names, callbacks, _ = read_offload_header(trace, loading_streams=markers)
@@ -232,7 +234,9 @@ def read_model_rows(folder, *, serial=False, by_call=None):
     if len(keys) != len(roles) or len({k[0] for k in keys}) != 1:
         raise ValueError(f"expected {len(roles)} distinct loading stream(s) on one NPU")
     audit = []
-    rows = copies(trace, keys, callbacks=callbacks, audit=audit, by_call=by_call)
+    rows = copies(
+        trace, keys, callbacks=callbacks, audit=audit, by_call=by_call, observe_device=observe_device
+    )
     return rows, audit
 
 

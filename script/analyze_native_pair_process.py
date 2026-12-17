@@ -18,11 +18,15 @@ MULTI_ABLATIONS = ("router", "staged", "router_staged", "event")
 # Fixed before the new runs using the earlier cap-2 vs cap-3 multi-row capture.
 EXTRA_PREFETCH_LAYERS = (1, 2, 10, 22, 24, 30, 38, 42)
 LAYER_FENCES = {"layered_full": "full", "layered_tail": "weights"}
-LAYER_TRIALS = ("serial_layered", "layered", *LAYER_FENCES)
+HIT_TRIALS = ("serial_layered_hits", "layered_hits")
+HIT_COMPARISONS = (("prefetch2_layered", "prefetch2_layered_hits"), ("parallel2_layered", "parallel2_layered_hits"))
+LAYER_TRIALS = ("serial_layered", "layered", *LAYER_FENCES, *HIT_TRIALS)
 FENCE_GROUPS = ("parallel2_layered", *(f"parallel2_{m}" for m in LAYER_FENCES))
 FENCE_COMPARISONS = tuple((a, b) for i, a in enumerate(FENCE_GROUPS) for b in FENCE_GROUPS[i + 1 :])
 PARALLEL_TRIALS = {
     "prefetch2_layered": (2, "serial_layered"),
+    "prefetch2_layered_hits": (2, "serial_layered_hits"),
+    "parallel2_layered_hits": (2, "layered_hits"),
     "parallel2_layered": (2, "layered"),
     **{f"parallel2_{m}": (2, m) for m in LAYER_FENCES},
     "parallel2_fast_event": (2, "fast_event"),
@@ -76,6 +80,7 @@ TRIAL_COMPARISONS = tuple(
     ("parallel2_multi", "parallel2_layered"),
     ("prefetch2_layered", "parallel2_layered"),
     *FENCE_COMPARISONS,
+    *HIT_COMPARISONS,
     ("parallel2_multi", "parallel3_vote"),
     ("parallel3_multi", "parallel3_vote"),
 )

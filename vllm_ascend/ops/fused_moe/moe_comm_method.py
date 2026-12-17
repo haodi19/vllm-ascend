@@ -16,7 +16,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 from vllm.logger import logger
@@ -27,6 +27,7 @@ from vllm_ascend.ascend_forward_context import _EXTRA_CTX, _MEGA_MOE_SUPPORTED, 
 from vllm_ascend.distributed.parallel_state import get_mc2_group
 from vllm_ascend.ops.activation import SituActivationConfig
 from vllm_ascend.ops.fused_moe import comm_utils
+from vllm_ascend.ops.fused_moe.hit_overlap import split_expert_compute
 from vllm_ascend.ops.fused_moe.moe_mlp import unified_apply_mlp
 from vllm_ascend.ops.fused_moe.moe_runtime_args import (
     MoEFusedExpertsInput,
@@ -239,6 +240,46 @@ class AllGatherCommImpl(MoECommMethod):
     use `torch_npu.npu_moe_token_unpermute` instead.
     This is a workaround and should be removed after the issue is fixed.
     """
+
+    def fused_experts_hit_first(self, *, fused_experts_input, update, after_wait=None):
+        inputs = fused_experts_input
+        slots = inputs.routing.num_local_experts
+        dispatch_routing = replace(inputs.routing, num_local_experts=slots + 1, log2phy=None)
+        before_dispatch_evt = torch.npu.current_stream().record_event()
+
+        def run_stage(ids):
+            dispatch = build_token_dispatch_input(fused_experts_input=inputs, topk_ids=ids)
+            out = self.token_dispatcher.token_dispatch(
+                token_dispatch_input=replace(dispatch, routing=dispatch_routing)
+            )
+            if out.group_list_type != 1 or out.group_list.numel() != slots + 1:
+                raise RuntimeError("hit overlap requires one count per slot and a trailing bucket")
+            # Keep a static token buffer, but pass only the real slot counts
+            # to both GMMs. A zero count never redirects a dummy row to slot 0.
+            out = replace(out, group_list=out.group_list[:slots])
+            mlp = build_mlp_compute_input(
+                fused_experts_input=inputs, token_dispatch_output=out, use_fusion_ops=self.use_fusion_ops
+            )
+            hidden, event = self._apply_mlp(mlp)
+            return hidden, out, event
+
+        ordered, metadata, counts, event = split_expert_compute(
+            inputs, update=update, after_wait=after_wait, map_ids=_map_logical_ids_to_phy, run_stage=run_stage
+        )
+        before_combine_evt = torch.npu.current_stream().record_event()
+        routed_out = self.token_dispatcher.token_combine(hidden_states=ordered, combine_metadata=metadata)
+        logger.info_once("[MOE-NATIVE] HIT_OVERLAP_CAPTURED")
+        return FusedExpertsResult(
+            routed_out=routed_out,
+            before_dispatch_evt=before_dispatch_evt,
+            before_gmm2_evt=event,
+            before_combine_evt=before_combine_evt,
+            group_list_type=1,
+            expert_tokens=counts,
+            swiglu_limit=inputs.swiglu_limit,
+            swiglu_alpha=inputs.swiglu_alpha,
+            swiglu_beta=inputs.swiglu_beta,
+        )
 
     def _get_token_dispatcher(self):
         return TokenDispatcherWithAllGather(
