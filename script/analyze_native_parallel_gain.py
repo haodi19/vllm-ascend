@@ -20,6 +20,9 @@ from analyze_native_pair_process import (
     LAYER_FENCES,
     LAYER_TRIALS,
     MULTI_ABLATIONS,
+    MULTI_HIT_COMPARISONS,
+    MULTI_HIT_TRIALS,
+    PARALLEL_TRIALS,
     SCHEMA,
     analyze,
     work_key,
@@ -27,7 +30,7 @@ from analyze_native_pair_process import (
 
 CAPS = (1, 2, 3)
 MODES = ("serial", "serial_multi", "fast", "lean", "multi", "both")
-MULTI_MODES = (*LAYER_TRIALS, "vote", "multi", "both", "serial_multi", *MULTI_ABLATIONS)
+MULTI_MODES = (*LAYER_TRIALS, *MULTI_HIT_TRIALS, "vote", "multi", "both", "serial_multi", *MULTI_ABLATIONS)
 MULTI_ROWS = 3
 MIB = 1024**2
 MARKER = "NATIVE_PARALLEL_GAIN"
@@ -39,7 +42,7 @@ def case_name(cap, mode):
         return "baseline" if cap == 1 else f"prefetch{cap}"
     if mode in BASE_HIT_TRIALS:
         return mode.replace("serial_", "baseline_")
-    if mode in LAYER_TRIALS and mode.startswith("serial_"):
+    if (mode in LAYER_TRIALS or mode in MULTI_HIT_TRIALS) and mode.startswith("serial_"):
         return f"prefetch{cap}_{mode.removeprefix('serial_')}"
     if mode == "serial_multi":
         return f"prefetch{cap}_multi"
@@ -238,6 +241,28 @@ def route_comparison(before, after):
     return len(keys), old, new, delta
 
 
+def changed_prefetch(label, before, after):
+    """Compare actual copies, not candidate ranks. Earlier cache changes may affect these sets."""
+    a, b = by_visit(before), by_visit(after)
+    keys = a.keys() & b.keys()
+    changed = added = removed = new_used = old_used = demand_delta = 0
+    for key in keys:
+        old, new = a[key], b[key]
+        need = set(old["requested"])
+        x, y = set(old["prefetch_loaded"]), set(new["prefetch_loaded"])
+        changed += x != y
+        added += len(y - x)
+        removed += len(x - y)
+        new_used += len((y - x) & need)
+        old_used += len((x - y) & need)
+        demand_delta += len(new["demand_loaded"]) - len(old["demand_loaded"])
+    return (
+        f"PREFETCH_CHANGE {label} 同需求 {len(keys)} 对，实搬集合变化 {changed} 对，"
+        f"新增 {added} 个中本次按需使用 {new_used}，减少 {removed} 个中本次按需需要 {old_used}，"
+        f"按需加载总数变化 {demand_delta:+d}。含前序缓存变化。"
+    )
+
+
 def early_submission(p):
     """Host entered load_submit before prefetch synchronization returned, with work on both sides."""
     if not p["prefetch_loaded"] or not p["demand_loaded"]:
@@ -287,6 +312,8 @@ def group_row(name, case):
 def contrasts(available):
     work = [("prefetch2_layered", "parallel2_layered"), *FENCE_COMPARISONS, *HIT_COMPARISONS]
     routes = [("parallel2_multi", "parallel2_layered"), ("prefetch2_multi", "prefetch2_layered")]
+    routes.extend(MULTI_HIT_COMPARISONS)
+    routes.append(("prefetch1_multi_combo_hits", "prefetch2_multi_combo_hits"))
     for cap in CAPS:
         serial, serial_multi, fast, lean, multi, both = (case_name(cap, m) for m in MODES)
         work.extend([(serial, fast), (serial_multi, multi), (fast, lean), (multi, both)])
@@ -340,8 +367,11 @@ def render_suite(root, *, tokens=128, baseline_source=None, cache_only=True):
     """Return a compact report. Embedded callers never scan a trace unless explicitly requested."""
     directory = Path(root) / f"token{tokens}"
     cases, notes = {}, []
+    hit_modes = (*BASE_HIT_TRIALS, *LAYER_TRIALS, *MULTI_HIT_TRIALS)
     for cap in CAPS:
-        for mode in (*MODES, *MULTI_ABLATIONS, "vote", "fast_event", *BASE_HIT_TRIALS, *LAYER_TRIALS):
+        for mode in (*MODES, *MULTI_ABLATIONS, "vote", "fast_event", *hit_modes):
+            if mode in MULTI_HIT_TRIALS and case_name(cap, mode) not in PARALLEL_TRIALS:
+                continue
             if mode in BASE_HIT_TRIALS and cap != 1:
                 continue
             if mode in LAYER_TRIALS and cap != 2:
@@ -398,6 +428,7 @@ def render_suite(root, *, tokens=128, baseline_source=None, cache_only=True):
             "下表为后组减前组，时间单位 μs。覆盖率按前组/后组列出。总过程从较早 Host 开始至较晚 Host 结束。",
         ]
     )
+    changes = []
     work, routes = contrasts(cases)
     for targets, comparison, headers in (
         (
@@ -433,9 +464,11 @@ def render_suite(root, *, tokens=128, baseline_source=None, cache_only=True):
                 if a["output"] != b["output"]:
                     raise ValueError("输出内容或 token 数不一致")
                 lines.append(comparison_row(label, comparison, a["pairs"], b["pairs"]))
+                if comparison is route_comparison and second.endswith("_combo_hits"):
+                    changes.append(changed_prefetch(label, a["pairs"], b["pairs"]))
             except (ValueError, KeyError, TypeError, ArithmeticError) as exc:
                 lines.append(f"UNAVAILABLE {label} {exc}")
-    return "\n".join(lines)
+    return "\n".join([*lines, *changes])
 
 
 def main():

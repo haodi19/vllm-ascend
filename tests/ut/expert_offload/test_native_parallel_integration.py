@@ -55,6 +55,21 @@ class ParallelIntegration(unittest.TestCase):
         )
         original = predict(manager, 0, hidden)
         torch.testing.assert_close(original, tuple(hidden.softmax(dim=-1).topk(2)))
+        # One high peak wins under max, repeated strong scores win under sum.
+        namespace["logger"] = SimpleNamespace(info_once=lambda *_: None)
+        manager._sum_prefetch_scores = True
+        rows = torch.tensor([[4.0, 1.0, 0.0], [0.0, 3.0, 1.0], [0.0, 3.0, 1.0]])
+        weights, same_ids = predict(manager, 0, rows)
+        probs = rows.softmax(dim=-1)
+        self.assertEqual(probs.max(dim=0).values.argmax().item(), 0)
+        torch.testing.assert_close(same_ids, probs.topk(2).indices)
+        torch.testing.assert_close(weights, probs.sum(dim=0)[same_ids])
+        self.assertEqual(same_ids.flatten()[weights.argmax()].item(), 1)
+        torch.testing.assert_close(predict(manager, 0, rows[:1]), tuple(probs[:1].topk(2)))
+        context.capturing = False
+        torch.testing.assert_close(predict(manager, 0, hidden), original)
+        context.capturing = True
+        manager._sum_prefetch_scores = False
         for method, scores in (
             ("sqrtsoftplus", F.softplus(hidden).sqrt()),
             ("sigmoid", hidden.sigmoid()),
@@ -71,6 +86,7 @@ class ParallelIntegration(unittest.TestCase):
         gate.e_score_correction_bias = None
         with self.assertRaisesRegex(ValueError, "bias"):
             predict(manager, 0, hidden)
+        manager._sum_prefetch_scores = True
         gate.tid2eid = torch.tensor([[1, 2], [0, 2]])
         weights, experts = predict(manager, 0, hidden[:2])
         torch.testing.assert_close(experts, gate.tid2eid)
@@ -420,6 +436,92 @@ class ParallelIntegration(unittest.TestCase):
         timeline.observe("main", "host_sync_publish", {"ts": 29, "dur": 1})
         timeline.observe("main", "gmm", {"ts": 31, "dur": 2})
         self.assertEqual(window_metrics(timeline, Activity([]))["following"], 1)
+
+    def test_multi_hit_trials_preserve_cap_and_check_ranking(self):
+        from analyze_native_parallel_gain import case_name, contrasts
+        from run_native_moe_compare import service_command, verify_parallel_trial
+
+        args = SimpleNamespace(npu=0, port=8156, timing_port=18156, host_cpus="31,30", test_script=Path("test.sh"))
+        source = (ROOT / "script/test_graph2.sh").read_text(encoding="utf-8")
+        groups = (
+            "prefetch1_multi_combo_hits",
+            "prefetch2_multi_combo_hits",
+            "parallel2_multi_combo_hits",
+            "prefetch2_sum_combo_hits",
+            "parallel2_sum_combo_hits",
+        )
+        work, routes = contrasts(groups)
+        self.assertIn((groups[0], groups[1]), routes)
+        self.assertNotIn((groups[0], groups[1]), work)
+        for indices in ((1, 2), (3, 4), (1, 3), (2, 4)):
+            comparison = tuple(groups[i] for i in indices)
+            self.assertIn(comparison, work)
+            self.assertIn(comparison, routes)
+        for name in groups:
+            parallel = name.startswith("parallel")
+            summed = "_sum_" in name
+            cmd = command(args, 128, name, Path("out"))
+            cap = int(cmd[cmd.index("--prefetch-experts") + 1])
+            trial = cmd[cmd.index("--parallel-trial") + 1]
+            self.assertEqual(case_name(cap, trial), name)
+            self.assertEqual("--parallel-demand" in cmd, parallel)
+            self.assertEqual("--parallel-completed-fastpath" in cmd, parallel)
+            service = service_command(
+                source,
+                "native",
+                Path("test.so"),
+                args.port,
+                host_cpus=(31, 30),
+                prefetch_experts=cap,
+                parallel_trial=trial,
+                parallel_demand=parallel,
+                completed_fastpath=parallel,
+                expert_host_allocator="acl_legacy",
+            )
+            cfg = json.loads(service[service.index("--additional-config") + 1])["expert_offload_config"]
+            runtime.validate_native_update_config(cfg)
+            self.assertEqual(cfg["expert_prefetch_tokens"], 3)
+            self.assertEqual(cfg["expert_prefetch_num"], cap)
+            self.assertFalse(cfg.get("native_prefetch_extra_layers"))
+            self.assertTrue(cfg["native_hit_prepare_merge"] and cfg["native_hit_early_prediction"])
+            self.assertEqual(cfg.get("native_prefetch_sum_scores", False), summed)
+            markers = [
+                "HIT_OVERLAP_CAPTURED",
+                "HIT_MERGE_CAPTURED",
+                "HIT_EARLY_PREDICTION_CAPTURED",
+                "PARALLEL_REUSE_PLAN=False PREDICTION_ROWS=3" if parallel else "SERIAL_PREDICTION_ROWS=3",
+            ]
+            log = "".join(f"[MOE-NATIVE] {m}\n" for m in markers)
+            extra = "[MOE-NATIVE] SUM_PREFETCH_SCORES_CAPTURED\n"
+            verify_parallel_trial(trial, log + (extra if summed else ""))
+            with self.assertRaisesRegex(RuntimeError, "ranking"):
+                verify_parallel_trial(trial, log + ("" if summed else extra))
+            with self.assertRaisesRegex(ValueError, "sum_scores"):
+                runtime.validate_native_update_config(
+                    dict(cfg, native_prefetch_sum_scores=True, expert_prefetch_tokens=1)
+                )
+
+    def test_changed_prefetch_reports_uses_only_for_matching_demands(self):
+        from analyze_native_parallel_gain import changed_prefetch
+
+        old = dict(layer=1, requested=[2, 4], prefetch_loaded=[1, 2], demand_loaded=[4])
+        new = dict(old, prefetch_loaded=[2, 4], demand_loaded=[])
+        text = changed_prefetch("compare", [old, old], [new, dict(new, requested=[3])])
+        self.assertIn("同需求 1 对，实搬集合变化 1 对", text)
+        self.assertIn("新增 1 个中本次按需使用 1，减少 1 个中本次按需需要 0", text)
+        self.assertIn("按需加载总数变化 -1", text)
+
+    def test_demand_wait_accounts_only_uniquely_contained_device_copies(self):
+        from analyze_native_hit_overlap import demand_wait
+
+        timeline = SimpleNamespace(hit_windows=lambda: [(1, [], 5, 20, 24), (15, [], 22, 30, 32)])
+        pairs = [{"demand_call": n} for n in range(4)]
+        batches = {0: [(3, 7, 0), (10, 14, 0)], 1: [(16, 17, 0)], 2: [(29, 31, 0)]}
+        report = demand_wait(timeline, pairs, batches)
+        self.assertIn("唯一匹配 1/4，零加载 1，未唯一匹配 2", report)
+        self.assertIn("wait 15.000，其中按需拷贝 6.000，末笔按需拷贝后 6.000，其余 3.000", report)
+        batches[3] = [(4, 6, 0)]
+        self.assertIn("无可用窗口", demand_wait(timeline, pairs, batches))
 
     def test_hit_schedule_variants_require_matching_capture(self):
         from analyze_native_parallel_gain import case_name, contrasts

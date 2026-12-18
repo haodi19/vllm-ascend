@@ -81,6 +81,47 @@ def window_metrics(timeline, demand):
     )
 
 
+def demand_wait(timeline, pairs, batches):
+    """Device-only accounting. Do not use ordinal pairing across captures or infer zero-load windows."""
+    windows = sorted(timeline.hit_windows())
+    matches = defaultdict(list)
+    zero = unmatched = 0
+    for pair in pairs:
+        rows = batches.get(pair["demand_call"], [])
+        if not rows:
+            zero += 1
+            continue
+        first = min(a for a, _, _ in rows)
+        last = max(b for _, b, _ in rows)
+        candidates = [i for i, (start, _, _, end, _) in enumerate(windows) if start <= first and last <= end]
+        if len(candidates) != 1:
+            unmatched += 1
+            continue
+        matches[candidates[0]].append((rows, last))
+
+    wait = busy = tail = Decimal(0)
+    counted = 0
+    for i, group in matches.items():
+        if len(group) != 1:
+            unmatched += len(group)
+            continue
+        _, _, start, end, _ = windows[i]
+        rows, last = group[0]
+        active = Activity([(a, b) for a, b, _ in rows])
+        busy += active.duration(start, end)
+        tail += end - max(last, start)
+        wait += end - start
+        counted += 1
+    coverage = f"唯一匹配 {counted}/{len(pairs)}，零加载 {zero}，未唯一匹配 {unmatched}"
+    if not counted:
+        return coverage + "，无可用窗口"
+    return (
+        f"{coverage}。均值 μs，wait {wait / counted:.3f}，其中按需拷贝 {busy / counted:.3f}，"
+        f"末笔按需拷贝后 {tail / counted:.3f}，其余 {(wait - busy - tail) / counted:.3f}。"
+        "仅统计 wait 内部，尾段可能仍有预取或其他工作。"
+    )
+
+
 def report(folder):
     pairs = read_pairs(folder, cache_only=True)["pairs"]
     if not pairs:
@@ -118,5 +159,6 @@ def report(folder):
         f"HIT_WINDOW {folder.name} 全部含 GMM 的同流窗口 n={metrics['windows']}，均值 μs。"
         f"publish 结束至 wait 开始 {metrics['before']:.3f}，其中最后一个 GMM 后 {metrics['tail']:.3f}"
         f"（与已配对按需 H2D 交集 {metrics['shared']:.3f}），wait 算子 {metrics['wait']:.3f}。"
-        f"后续同流可识别 n={metrics['following']}，{following}。窗口含其他算子与空闲。"
+        f"后续同流可识别 n={metrics['following']}，{following}。窗口含其他算子与空闲。\n"
+        f"HIT_WAIT {folder.name} {demand_wait(timeline, pairs, batches)}"
     )

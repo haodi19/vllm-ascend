@@ -64,6 +64,17 @@ def validate_native_update_config(config):
         router_scores and (not completed_fastpath or config.get("expert_prefetch_tokens", 1) < 2)
     ):
         raise ValueError("native_prefetch_router_scores requires parallel native multi-row prediction")
+    sum_scores = config.get("native_prefetch_sum_scores", False)
+    if type(sum_scores) is not bool or (
+        sum_scores
+        and (
+            not config.get("native_hit_early_prediction")
+            or config.get("expert_prefetch_tokens", 1) < 2
+            or router_scores
+            or vote
+        )
+    ):
+        raise ValueError("native_prefetch_sum_scores requires early multi-row FATE prediction without router or voting")
     if demand_cpu >= 0 and (not parallel or mode != "native"):
         raise ValueError("host_sync_demand_cpu requires parallel native demand")
     if demand_cpu >= 0 and demand_cpu == worker_cpu:

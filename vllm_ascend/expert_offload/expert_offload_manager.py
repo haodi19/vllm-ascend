@@ -168,6 +168,7 @@ class ExpertOffloadManager:
         self.prefetch_topk = max(1, min(self.topk, self.expert_prefetch_num))
         # How many tokens to predict from
         self.prefetch_tokens = max(1, self.offload_config.expert_prefetch_tokens)
+        self._sum_prefetch_scores = getattr(self.offload_config, "native_prefetch_sum_scores", False)
         self._prediction_scoring = None
         self._reported_prediction_scoring = False
         if getattr(self.offload_config, "native_prefetch_router_scores", False):
@@ -3700,6 +3701,13 @@ class ExpertOffloadManager:
             return selected.values, selected.indices
         probs = router_logits.softmax(dim=-1)
         topk_weights, topk_ids = probs.topk(self.topk, dim=-1)
+        if getattr(self, "_sum_prefetch_scores", False) and _EXTRA_CTX.capturing and n_tok > 1:
+            # Retain each row's candidate IDs for slot protection. Native planning
+            # takes the max per ID, so give each occurrence the same aggregate
+            # score. No extra D2H payload or changes to actual demand routing.
+            totals = probs.sum(dim=0)
+            topk_weights = totals.index_select(0, topk_ids.reshape(-1)).reshape_as(topk_weights)
+            logger.info_once("[MOE-NATIVE] SUM_PREFETCH_SCORES_CAPTURED")
         return topk_weights, topk_ids
 
     def hit_prefetch_hooks(self, layer, hidden_states):

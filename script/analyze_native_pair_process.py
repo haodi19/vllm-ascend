@@ -21,10 +21,24 @@ LAYER_FENCES = {"layered_full": "full", "layered_tail": "weights"}
 LAYER_COMBO_TRIALS = ("serial_layered_combo_hits", "layered_combo_hits")
 LAYER_HIT_TRIALS = ("serial_layered_hits", "layered_hits", *LAYER_COMBO_TRIALS)
 BASE_HIT_TRIALS = ("serial_hits", "serial_merge_hits", "serial_early_hits", "serial_combo_hits")
-HIT_TRIALS = (*BASE_HIT_TRIALS, *LAYER_HIT_TRIALS)
-MERGE_TRIALS = ("serial_merge_hits", "serial_combo_hits", *LAYER_COMBO_TRIALS)
-EARLY_TRIALS = ("serial_early_hits", "serial_combo_hits", *LAYER_COMBO_TRIALS)
+SUM_HIT_TRIALS = ("serial_sum_combo_hits", "sum_combo_hits")
+MULTI_HIT_TRIALS = ("serial_multi_combo_hits", "multi_combo_hits", *SUM_HIT_TRIALS)
+HIT_TRIALS = (*BASE_HIT_TRIALS, *LAYER_HIT_TRIALS, *MULTI_HIT_TRIALS)
+MERGE_TRIALS = ("serial_merge_hits", "serial_combo_hits", *LAYER_COMBO_TRIALS, *MULTI_HIT_TRIALS)
+EARLY_TRIALS = ("serial_early_hits", "serial_combo_hits", *LAYER_COMBO_TRIALS, *MULTI_HIT_TRIALS)
+MULTI_HIT_COMPARISONS = (
+    ("baseline_combo_hits", "prefetch1_multi_combo_hits"),
+    ("prefetch2_multi", "prefetch2_multi_combo_hits"),
+    ("parallel2_multi", "parallel2_multi_combo_hits"),
+    ("prefetch2_multi_combo_hits", "parallel2_multi_combo_hits"),
+    ("prefetch2_sum_combo_hits", "parallel2_sum_combo_hits"),
+    ("prefetch2_multi_combo_hits", "prefetch2_sum_combo_hits"),
+    ("parallel2_multi_combo_hits", "parallel2_sum_combo_hits"),
+    ("prefetch2_multi_combo_hits", "prefetch2_layered_combo_hits"),
+    ("parallel2_multi_combo_hits", "parallel2_layered_combo_hits"),
+)
 HIT_COMPARISONS = (
+    *MULTI_HIT_COMPARISONS,
     ("baseline", "baseline_hits"),
     ("prefetch2_layered", "prefetch2_layered_hits"),
     ("parallel2_layered", "parallel2_layered_hits"),
@@ -43,6 +57,11 @@ LAYER_TRIALS = ("serial_layered", "layered", *LAYER_FENCES, *LAYER_HIT_TRIALS)
 FENCE_GROUPS = ("parallel2_layered", *(f"parallel2_{m}" for m in LAYER_FENCES))
 FENCE_COMPARISONS = tuple((a, b) for i, a in enumerate(FENCE_GROUPS) for b in FENCE_GROUPS[i + 1 :])
 PARALLEL_TRIALS = {
+    "prefetch1_multi_combo_hits": (1, "serial_multi_combo_hits"),
+    "prefetch2_multi_combo_hits": (2, "serial_multi_combo_hits"),
+    "parallel2_multi_combo_hits": (2, "multi_combo_hits"),
+    "prefetch2_sum_combo_hits": (2, "serial_sum_combo_hits"),
+    "parallel2_sum_combo_hits": (2, "sum_combo_hits"),
     **{mode.replace("serial_", "baseline_"): (1, mode) for mode in BASE_HIT_TRIALS},
     "prefetch2_layered_combo_hits": (2, "serial_layered_combo_hits"),
     "parallel2_layered_combo_hits": (2, "layered_combo_hits"),

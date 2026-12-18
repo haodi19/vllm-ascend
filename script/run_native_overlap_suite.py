@@ -189,6 +189,11 @@ def summarize(root):
                     "_merge_hits 提前整理命中结果，_early_hits 提前计算并暂存下一层预测，"
                     "_combo_hits 两项同时开启。三者均保留命中先算及原预取下发时机。\n"
                 )
+            if any("_sum_combo_hits" in name and (root / f"token{tokens}" / name).is_dir() for name in PARALLEL_TRIALS):
+                sections.append(
+                    "_sum_combo_hits 与 _multi_combo_hits 同样最多预测三行。前者按各行概率之和排序，"
+                    "后者按最高分排序。哈希层仍按原表预测。\n"
+                )
             sections.append("\n_lean 复用规划，_multi 最多用三行预测，_both 同时开启。prefetch 开头为串行。\n")
             if any(
                 name.endswith(("_router", "_staged")) and (root / f"token{tokens}" / name).is_dir()

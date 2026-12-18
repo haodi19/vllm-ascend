@@ -32,6 +32,8 @@ from analyze_native_pair_process import (
     LAYER_FENCES,
     LAYER_TRIALS,
     MERGE_TRIALS,
+    MULTI_HIT_TRIALS,
+    SUM_HIT_TRIALS,
 )
 from moe_host_affinity import read_host_affinity, resolve_host_cpus
 from moe_host_memory import (
@@ -63,6 +65,7 @@ STAGED_TRIALS = ("staged", "router_staged")
 EVENT_TRIALS = ("event", "fast_event")
 PARALLEL_TRIAL_MODES = (
     *BASE_HIT_TRIALS,
+    *MULTI_HIT_TRIALS,
     *LAYER_TRIALS,
     "fast_event",
     "lean",
@@ -437,7 +440,7 @@ def stop_process_group(proc):
 def base_trial(trial):
     if trial in BASE_HIT_TRIALS:
         return "serial_hits"
-    if trial in LAYER_TRIALS:
+    if trial in LAYER_TRIALS or trial in MULTI_HIT_TRIALS:
         return "serial_multi" if trial.startswith("serial_") else "multi"
     return trial
 
@@ -454,6 +457,8 @@ def verify_parallel_trial(trial, service_log):
     )
     if seen != expected_layers:
         raise RuntimeError(f"unexpected layer fence records: {sorted(seen)}")
+    if ("[MOE-NATIVE] SUM_PREFETCH_SCORES_CAPTURED" in service_log) != (trial in SUM_HIT_TRIALS):
+        raise RuntimeError("multi-row ranking does not match the selected trial")
     if ("[MOE-NATIVE] HIT_OVERLAP_CAPTURED" in service_log) != (trial in HIT_TRIALS):
         raise RuntimeError("resident expert computation capture does not match the selected trial")
     if ("[MOE-NATIVE] HIT_MERGE_CAPTURED" in service_log) != (trial in MERGE_TRIALS):
@@ -554,6 +559,14 @@ def service_command(
         offload["native_hit_prepare_merge"] = True
     if parallel_trial in EARLY_TRIALS:
         offload["native_hit_early_prediction"] = True
+    if parallel_trial in MULTI_HIT_TRIALS:
+        allowed_caps = (1, 2) if parallel_trial == "serial_multi_combo_hits" else (2,)
+        if prefetch_experts not in allowed_caps or offload.get("native_prefetch_extra_layers"):
+            raise ValueError("unexpected prefetch cap or extra layers for fixed-budget hit overlap")
+        offload["native_overlap_hits"] = True
+        if parallel_trial in SUM_HIT_TRIALS:
+            offload["native_prefetch_sum_scores"] = True
+        parallel_trial = base_trial(parallel_trial)
     if parallel_trial in LAYER_TRIALS:
         if prefetch_experts != 2:
             raise ValueError("layer-specific prefetch requires base cap 2")
