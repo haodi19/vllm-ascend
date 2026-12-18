@@ -1018,6 +1018,8 @@ class ExpertOffloadConfig:
         "host_sync_backend": "callback",
         # Experimental GIL-free MTE graph callbacks; default preserves Python.
         "native_overlap_hits": False,  # Decode graph: compute resident routes during demand H2D.
+        "native_hit_prepare_merge": False,  # Prepare resident rows and miss indices before demand wait.
+        "native_hit_early_prediction": False,  # Stage next-layer routing only, preserving H2D publication order.
         "native_overlap_input_quant": False,  # W4A8 decode: input quantization overlaps demand H2D.
         # Opt-in original shared-scale serial task, without expert evidence markers.
         "native_reference_serial": False,

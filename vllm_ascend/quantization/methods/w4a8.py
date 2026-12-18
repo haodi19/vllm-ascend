@@ -738,9 +738,12 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         moe_input, moe_scale = prepared_input[0] if prepared_input else (x, pertoken_scale)
         compute = moe_comm_method.fused_experts
         if hit_update is not None:
+            prepare, publish = mgr.hit_prefetch_hooks(layer, x)
             compute = partial(
                 moe_comm_method.fused_experts_hit_first,
                 update=hit_update,
+                prepare_merge=getattr(mgr.offload_config, "native_hit_prepare_merge", False),
+                before_wait_tail=prepare,
             )
         final_hidden_states = compute(
             fused_experts_input=build_fused_experts_input(
@@ -778,7 +781,10 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         if (getattr(layer, 'enable_expert_offload', False)
                 and not use_prefill_pool
                 and num_tokens <= mgr.offload_threshold):
-            mgr.trigger_next_layer_prefetch(layer, x)
+            if hit_update is not None:
+                publish()
+            else:
+                mgr.trigger_next_layer_prefetch(layer, x)
         # Restore decode-path expert count after prefill override.
         if use_prefill_pool:
             layer.moe_config.num_local_experts = _saved_nle

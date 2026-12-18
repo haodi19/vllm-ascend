@@ -396,7 +396,7 @@ class ParallelIntegration(unittest.TestCase):
             self.assertEqual(log, prefix + ["compute_hits", "wait", "final_map_h2d"])
 
     def test_hit_activity_requires_local_publish_and_wait(self):
-        from analyze_native_hit_overlap import HitTimeline
+        from analyze_native_hit_overlap import Activity, HitTimeline, window_metrics
 
         timeline = HitTimeline()
         for start, name in (
@@ -414,6 +414,71 @@ class ParallelIntegration(unittest.TestCase):
         active = timeline.inside_handshake()
         self.assertEqual(active.duration(0, 40), 4)
         self.assertEqual(active.duration(7, 10), 2)
+        metrics = window_metrics(timeline, Activity([(10, 14)]))
+        self.assertEqual(metrics, dict(windows=1, before=6, tail=1, shared=1, wait=2, following=1, after=1, total=9))
+        timeline.observe("main", "host_sync_wait", {"ts": 26, "dur": 2})
+        timeline.observe("main", "host_sync_publish", {"ts": 29, "dur": 1})
+        timeline.observe("main", "gmm", {"ts": 31, "dur": 2})
+        self.assertEqual(window_metrics(timeline, Activity([]))["following"], 1)
+
+    def test_hit_schedule_variants_require_matching_capture(self):
+        from analyze_native_parallel_gain import case_name, contrasts
+        from run_native_moe_compare import EXTRA_PREFETCH_LAYERS, service_command, verify_parallel_trial
+
+        source = (ROOT / "script/test_graph2.sh").read_text(encoding="utf-8")
+        args = SimpleNamespace(npu=0, port=8156, timing_port=18156, host_cpus="31,30", test_script=Path("test.sh"))
+        for base in ("baseline", "prefetch2_layered", "parallel2_layered"):
+            parallel = base.startswith("parallel")
+            cap = 1 if base == "baseline" else 2
+            for option in ("merge", "early", "combo") if cap == 1 else ("combo",):
+                name = f"{base}_{option}_hits"
+                cmd = command(args, 128, name, Path("out"))
+                self.assertEqual("--parallel-demand" in cmd, parallel)
+                self.assertEqual("--parallel-completed-fastpath" in cmd, parallel)
+                self.assertEqual(int(cmd[cmd.index("--prefetch-experts") + 1]), cap)
+                trial = cmd[cmd.index("--parallel-trial") + 1]
+                self.assertEqual(case_name(cap, trial), name)
+                self.assertIn((base + "_hits", name), contrasts({base + "_hits", name})[0])
+                service = service_command(
+                    source,
+                    "native",
+                    Path("test.so"),
+                    args.port,
+                    host_cpus=(31, 30),
+                    prefetch_experts=cap,
+                    parallel_trial=trial,
+                    parallel_demand=parallel,
+                    completed_fastpath=parallel,
+                    expert_host_allocator="acl_legacy",
+                )
+                cfg = json.loads(service[service.index("--additional-config") + 1])["expert_offload_config"]
+                runtime.validate_native_update_config(cfg)
+                self.assertTrue(cfg["native_overlap_hits"])
+                self.assertEqual(cfg.get("native_hit_prepare_merge", False), option != "early")
+                self.assertEqual(cfg.get("native_hit_early_prediction", False), option != "merge")
+                self.assertEqual(cfg["host_sync_demand_cpu"], 30 if parallel else -1)
+                self.assertEqual(cfg.get("expert_prefetch_tokens", 1), 1 if cap == 1 else 3)
+                markers = ["HIT_OVERLAP_CAPTURED"]
+                if cap == 2:
+                    markers.append(f"PREFETCH_EXTRA_LAYERS={list(EXTRA_PREFETCH_LAYERS)}")
+                    markers.append(
+                        "PARALLEL_REUSE_PLAN=False PREDICTION_ROWS=3" if parallel else "SERIAL_PREDICTION_ROWS=3"
+                    )
+                if option != "early":
+                    markers.append("HIT_MERGE_CAPTURED")
+                if option != "merge":
+                    markers.append("HIT_EARLY_PREDICTION_CAPTURED")
+                log = "\n".join(f"[MOE-NATIVE] {m}" for m in markers)
+                verify_parallel_trial(trial, log)
+                with self.assertRaises(RuntimeError):
+                    verify_parallel_trial(trial, log.rsplit("\n", 1)[0])
+                with self.assertRaises(ValueError):
+                    runtime.validate_native_update_config(dict(cfg, native_overlap_hits=False))
+                with self.assertRaises(ValueError):
+                    runtime.validate_native_update_config(dict(cfg, native_hit_prepare_merge=1))
+                if option != "merge":
+                    with self.assertRaisesRegex(ValueError, "FATE"):
+                        runtime.validate_native_update_config(dict(cfg, expert_predictor="trained"))
 
     def test_bound_serial_baseline_hits_changes_only_compute(self):
         from analyze_native_parallel_gain import case_name, contrasts

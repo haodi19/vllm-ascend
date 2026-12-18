@@ -33,6 +33,14 @@ def validate_native_update_config(config):
     hits = config.get("native_overlap_hits", False)
     if type(hits) is not bool or (hits and (mode != "native" or overlap or config.get("native_reference_serial"))):
         raise ValueError("native_overlap_hits requires native without input overlap or reference mode")
+    for key in ("native_hit_prepare_merge", "native_hit_early_prediction"):
+        enabled = config.get(key, False)
+        if type(enabled) is not bool or (enabled and not hits):
+            raise ValueError(f"{key} must be boolean and requires native_overlap_hits")
+    if config.get("native_hit_early_prediction") and (
+        not config.get("expert_prefetch_enabled") or config.get("expert_predictor", "fate") != "fate"
+    ):
+        raise ValueError("native_hit_early_prediction requires FATE prefetch")
     parallel = config.get("native_parallel_demand", False)
     completed_fastpath = config.get("native_parallel_completed_fastpath", False)
     if type(completed_fastpath) is not bool or (completed_fastpath and (not parallel or mode != "native")):
@@ -262,6 +270,7 @@ class NativeUpdateRuntime:
         self.full_submit = manager.offload_config.host_update_backend in ("native_full", "native_pipeline")
         self.pipeline = None
         self.parallel_demand = getattr(manager.offload_config, "native_parallel_demand", False)
+        self.early_prediction = getattr(manager.offload_config, "native_hit_early_prediction", False)
         self.completed_fastpath = getattr(manager.offload_config, "native_parallel_completed_fastpath", False)
         if self.completed_fastpath and not hasattr(
             getattr(self.native, "NativeParallelState", None), "completed_fastpath"
@@ -324,6 +333,11 @@ class NativeUpdateRuntime:
             "timeout_ms=30000; applies to graph weight transfers only",
             flush=True,
         )
+        if self.parallel_demand or self.early_prediction:
+            # Next-layer D2H can run while the demand worker reads its inputs.
+            # Only IDs and scores need separation. The mappings already have separate buffers.
+            self.prefetch_ids = self.torch.empty_like(manager.topk_ids_h, pin_memory=True)
+            self.prefetch_scores = self.torch.empty_like(manager.topk_weights_h, pin_memory=True)
         if self.parallel_demand:
             if not hasattr(self.native, "link_native_parallel_tasks"):
                 raise RuntimeError("rebuild lrc_policy for parallel demand")
@@ -331,10 +345,6 @@ class NativeUpdateRuntime:
             self.demand_stream.synchronize()
             pointer = int(self.demand_stream.npu_stream)
             self.demand_tables = [table.fork_stream(pointer) for table in self.tables]
-            # Prefetch and demand previously reused the same IDs/scores. Retain
-            # separate pinned inputs until both device completion gates pass.
-            self.prefetch_ids = self.torch.empty_like(manager.topk_ids_h, pin_memory=True)
-            self.prefetch_scores = self.torch.empty_like(manager.topk_weights_h, pin_memory=True)
             print(
                 "[MOE-NATIVE] PARALLEL_DEMAND ready; independent workers/streams; reserved in-flight slots", flush=True
             )

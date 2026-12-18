@@ -24,7 +24,15 @@ import urllib.request
 from collections import Counter
 from pathlib import Path
 
-from analyze_native_pair_process import EXTRA_PREFETCH_LAYERS, HIT_TRIALS, LAYER_FENCES, LAYER_TRIALS
+from analyze_native_pair_process import (
+    BASE_HIT_TRIALS,
+    EARLY_TRIALS,
+    EXTRA_PREFETCH_LAYERS,
+    HIT_TRIALS,
+    LAYER_FENCES,
+    LAYER_TRIALS,
+    MERGE_TRIALS,
+)
 from moe_host_affinity import read_host_affinity, resolve_host_cpus
 from moe_host_memory import (
     after_service_memory,
@@ -54,7 +62,7 @@ ROUTER_TRIALS = ("router", "router_staged")
 STAGED_TRIALS = ("staged", "router_staged")
 EVENT_TRIALS = ("event", "fast_event")
 PARALLEL_TRIAL_MODES = (
-    "serial_hits",
+    *BASE_HIT_TRIALS,
     *LAYER_TRIALS,
     "fast_event",
     "lean",
@@ -427,6 +435,8 @@ def stop_process_group(proc):
 
 
 def base_trial(trial):
+    if trial in BASE_HIT_TRIALS:
+        return "serial_hits"
     if trial in LAYER_TRIALS:
         return "serial_multi" if trial.startswith("serial_") else "multi"
     return trial
@@ -446,7 +456,11 @@ def verify_parallel_trial(trial, service_log):
         raise RuntimeError(f"unexpected layer fence records: {sorted(seen)}")
     if ("[MOE-NATIVE] HIT_OVERLAP_CAPTURED" in service_log) != (trial in HIT_TRIALS):
         raise RuntimeError("resident expert computation capture does not match the selected trial")
-    if trial == "serial_hits":
+    if ("[MOE-NATIVE] HIT_MERGE_CAPTURED" in service_log) != (trial in MERGE_TRIALS):
+        raise RuntimeError("resident merge preparation does not match the selected trial")
+    if ("[MOE-NATIVE] HIT_EARLY_PREDICTION_CAPTURED" in service_log) != (trial in EARLY_TRIALS):
+        raise RuntimeError("early prediction does not match the selected trial")
+    if trial in BASE_HIT_TRIALS:
         # Single-row serial runs emit neither multi-row nor parallel markers.
         incompatible = ("[MOE-NATIVE] PARALLEL_DEMAND", "[MOE-NATIVE] SERIAL_PREDICTION_ROWS=")
         if any(flag in service_log for flag in incompatible):
@@ -536,6 +550,10 @@ def service_command(
             raise ValueError("parallel demand requires native prefetch without input quantization overlap")
     if completed_fastpath and (not parallel_demand or case != "native" or reference_serial):
         raise ValueError("completed-prefetch fast path requires non-reference parallel native")
+    if parallel_trial in MERGE_TRIALS:
+        offload["native_hit_prepare_merge"] = True
+    if parallel_trial in EARLY_TRIALS:
+        offload["native_hit_early_prediction"] = True
     if parallel_trial in LAYER_TRIALS:
         if prefetch_experts != 2:
             raise ValueError("layer-specific prefetch requires base cap 2")
@@ -545,7 +563,7 @@ def service_command(
         if parallel_trial in HIT_TRIALS:
             offload["native_overlap_hits"] = True
         parallel_trial = base_trial(parallel_trial)
-    if parallel_trial == "serial_hits":
+    if parallel_trial in BASE_HIT_TRIALS:
         if (
             case != "native"
             or prefetch_experts != 1

@@ -81,7 +81,9 @@ def methods():
         [2, -1, 1, 0, -1, -1],
     ],
 )
-def test_split_capture(initial):
+@pytest.mark.parametrize("prepare_merge", [False, True])
+@pytest.mark.parametrize("early", [False, True])
+def test_split_capture(initial, prepare_merge, early):
     mapping = torch.tensor(initial)
     ids = torch.tensor([[1, 2, 0], [2, 1, 1]])
     weights = torch.tensor([[0.1, 0.2, 0.7], [0.25, 0.125, 0.625]])
@@ -132,12 +134,109 @@ def test_split_capture(initial):
         _apply_mlp=mlp,
         token_dispatcher=SimpleNamespace(token_dispatch=dispatch, token_combine=combine),
     )
-    out = methods()(comm, fused_experts_input=inputs, update=update, after_wait=lambda: log.append("prefetch"))
+    out = methods()(
+        comm,
+        fused_experts_input=inputs,
+        update=update,
+        after_wait=lambda: log.append("prefetch"),
+        prepare_merge=prepare_merge,
+        before_wait_tail=(lambda: log.append("prediction")) if early else None,
+    )
     expected = (x[:, None, :] * (ids[:, :, None] + 1) * weights[:, :, None]).sum(1)
     assert torch.equal(out.routed_out, expected)
     assert sorted(seen) == sorted(ids.flatten().tolist())
     assert torch.equal(out.expert_tokens, torch.tensor([3, 2, 1]))
-    assert log == ["publish", "gmm", "wait", "prefetch", "gmm", "combine"]
+    assert log == ["publish", "gmm"] + (["prediction"] if early else []) + ["wait", "prefetch", "gmm", "combine"]
+
+
+@pytest.mark.parametrize("prepare_merge", [True, False])
+def test_padded_ids_are_never_routed_to_real_slots(prepare_merge):
+    inputs = Inputs(torch.tensor([[0, -1, 1, 20, 2]]), Routing(torch.tensor([1, -1, -1]), 2))
+    seen = []
+
+    def update(*, before_weight_wait):
+        before_weight_wait()
+        inputs.routing.log2phy[1] = 0
+
+    def stage(ids):
+        seen.append(ids.tolist())
+        order = ids.flatten().argsort(stable=True)
+        values = torch.tensor([[10.0 if len(seen) == 1 else 20.0], *[[torch.nan]] * 4])
+        metadata = Metadata(order.argsort().int(), torch.ones(5))
+        return values, Dispatch(torch.bincount(ids.flatten())[:2], metadata, values), None
+
+    mapper = methods().__globals__["_map_logical_ids_to_phy"]
+    result, _, _, _ = split.split_expert_compute(
+        inputs, update=update, after_wait=None, map_ids=mapper, run_stage=stage, prepare_merge=prepare_merge
+    )
+    assert seen == [[[1, 2, 2, 2, 2]], [[2, 2, 0, 2, 2]]]
+    assert result.flatten().tolist() == [10, 0, 20, 0, 0]
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+def test_early_prediction_isolated_until_publication(parallel):
+    source = OPS.parents[1] / "expert_offload/expert_offload_manager.py"
+    tree = ast.parse(source.read_text(encoding="utf-8"))
+    names = {"hit_prefetch_hooks", "trigger_next_layer_prefetch", "_stage_predicted_topk"}
+    nodes = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name in names]
+    scope = dict(
+        torch=torch,
+        _EXTRA_CTX=SimpleNamespace(capturing=True),
+        logger=SimpleNamespace(info_once=lambda msg: None),
+    )
+    exec(compile(ast.Module(nodes, type_ignores=[]), str(source), "exec"), scope)
+    log = []
+    native = SimpleNamespace(
+        early_prediction=True,
+        parallel_demand=parallel,
+        pipeline=None,
+        prefetch_ids=torch.zeros(1, 2, dtype=torch.int32),
+        prefetch_scores=torch.zeros(1, 2),
+    )
+    mapping = torch.full((3,), -1)
+    layer = object()
+    next_layer = SimpleNamespace(log2phy=torch.tensor([1, 0, -1]))
+    manager = SimpleNamespace(
+        _native_update=native,
+        _skip_prefill=False,
+        enable_multi_card=False,
+        expert_predictor=None,
+        offload_config=SimpleNamespace(
+            native_hit_early_prediction=True,
+            expert_prefetch_enabled=True,
+            host_sync_diagnose_prefetch_wait_at_join=True,
+        ),
+        _host_dispatcher=SimpleNamespace(assert_prefetch_join_complete=lambda: log.append("joined")),
+        topk_ids_h=torch.full_like(native.prefetch_ids, 7),
+        topk_weights_h=torch.full_like(native.prefetch_scores, 8),
+        _prefetch_log2phy_h=mapping,
+        _prefetch_log2phy_np=mapping.numpy(),
+        moe_layers=[layer, next_layer],
+        predict_next_layer_experts_npu=lambda idx, x: (torch.tensor([[0.25, 0.75]]), torch.tensor([[2, 1]])),
+        _publish_staged_prefetch=log.append,
+    )
+    for name in names:
+        setattr(manager, name, scope[name].__get__(manager))
+    prepare, publish = manager.hit_prefetch_hooks(layer, None)
+    with pytest.raises(RuntimeError, match="missing staged"):
+        publish()
+    prepare()
+    assert log == ["joined"]
+    assert manager.topk_ids_h.tolist() == [[7, 7]]
+    assert manager.topk_weights_h.tolist() == [[8, 8]]
+    with pytest.raises(RuntimeError, match="duplicate"):
+        prepare()
+    publish()
+    ids, scores, staged, _, target, index, _ = log[-1]
+    assert ids.tolist() == [[2, 1]] and scores.tolist() == [[0.25, 0.75]]
+    assert torch.equal(staged, next_layer.log2phy) and target is next_layer and index == 1
+    prepare, publish = manager.hit_prefetch_hooks(next_layer, None)
+    prepare()
+    publish()
+    assert len(log) == 3 and log[-1] == "joined"
+    native.early_prediction = False
+    with pytest.raises(RuntimeError, match="separate staging"):
+        manager.hit_prefetch_hooks(layer, None)
 
 
 def test_missing_hook_and_incompatible_mapping_fail():

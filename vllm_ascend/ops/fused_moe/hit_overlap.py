@@ -6,7 +6,7 @@ from dataclasses import replace
 import torch
 
 
-def split_expert_compute(inputs, *, update, after_wait, map_ids, run_stage):
+def split_expert_compute(inputs, *, update, after_wait, map_ids, run_stage, prepare_merge=False, before_wait_tail=None):
     """Run resident rows between demand publication and wait, then gather in original top-k order.
 
     Native demand planning protects every requested resident slot. The CPU sees
@@ -28,16 +28,51 @@ def split_expert_compute(inputs, *, update, after_wait, map_ids, run_stage):
     hit_stage = []
 
     def compute_hits():
-        old = map_ids(inputs.topk_ids, routing.log2phy, slots)
+        if prepare_merge:
+            ids = inputs.topk_ids
+            valid = (ids >= 0) & (ids < routing.log2phy.numel())
+            address = ids.clamp(min=0, max=routing.log2phy.numel() - 1).long()
+            physical = routing.log2phy[address]
+            hit = valid & (physical >= 0)
+            old = torch.where(hit, physical, slots)
+        else:
+            old = map_ids(inputs.topk_ids, routing.log2phy, slots)
+            hit = old < slots
         # Missing routes sort last, into a dispatch-only bucket with no weight.
-        hit_stage.append((old < slots, run_stage(old)))
+        resident, first, first_event = run_stage(old)
+        prepared = None
+        if prepare_merge:
+            # Restore resident rows while H2D runs. Dummy rows can contain NaNs.
+            # Keep static shapes even when all or none of the routes hit.
+            idx = first.combine_metadata.expanded_row_idx.reshape(-1).abs()
+            if resident.size(0) != hit.numel():
+                raise RuntimeError("hit overlap needs fixed-size AllGather dispatch")
+            resident = torch.where(hit.reshape(-1, 1), torch.index_select(resident, 0, idx.long()), 0)
+            identity = torch.arange(hit.numel(), device=idx.device, dtype=idx.dtype)
+            prepared = (address, valid & ~hit, identity)
+        hit_stage.append((hit, (resident, first, first_event), prepared))
+        if before_wait_tail is not None:
+            before_wait_tail()
 
     update(before_weight_wait=compute_hits)
     if len(hit_stage) != 1:
         raise RuntimeError("expected exactly one resident computation before demand wait")
-    hit, (resident, first, _) = hit_stage[0]
+    hit, (resident, first, _), prepared = hit_stage[0]
     if after_wait is not None:
         after_wait()
+    if prepared is not None:
+        address, needs_load, identity = prepared
+        # The final mapping must be read only after demand writeback.
+        final = routing.log2phy[address]
+        use_miss = needs_load & (final >= 0)
+        missing, second, event = run_stage(torch.where(use_miss, final, slots))
+        if missing.size(0) != hit.numel():
+            raise RuntimeError("hit overlap needs fixed-size AllGather dispatch")
+        idx = second.combine_metadata.expanded_row_idx.reshape(-1).abs()
+        ordered = torch.where(use_miss.reshape(-1, 1), torch.index_select(missing, 0, idx.long()), resident)
+        metadata = replace(second.combine_metadata, expanded_row_idx=identity)
+        return ordered, metadata, first.group_list + second.group_list, event
+
     final = map_ids(inputs.topk_ids, routing.log2phy, slots)
     missing, second, event = run_stage(torch.where(hit, slots, final))
 

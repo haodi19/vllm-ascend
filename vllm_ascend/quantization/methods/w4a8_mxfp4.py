@@ -365,10 +365,13 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         try:
             compute = moe_comm_method.fused_experts
             if hit_update is not None:
+                prepare, publish = mgr.hit_prefetch_hooks(layer, x)
                 compute = partial(
                     moe_comm_method.fused_experts_hit_first,
                     update=hit_update,
-                    after_wait=partial(mgr.trigger_next_layer_prefetch, layer, x),
+                    prepare_merge=getattr(mgr.offload_config, "native_hit_prepare_merge", False),
+                    before_wait_tail=prepare,
+                    after_wait=publish,
                 )
             final_hidden_states = compute(
                 fused_experts_input=build_fused_experts_input(

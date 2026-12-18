@@ -180,6 +180,15 @@ def summarize(root):
                     "\nbaseline 与 baseline_hits 均为单行预测、预取上限 1、串行加载。"
                     "后者在按需搬运时计算命中专家。\n"
                 )
+            if any(
+                name.endswith(("_merge_hits", "_early_hits", "_combo_hits"))
+                and (root / f"token{tokens}" / name).is_dir()
+                for name in PARALLEL_TRIALS
+            ):
+                sections.append(
+                    "_merge_hits 提前整理命中结果，_early_hits 提前计算并暂存下一层预测，"
+                    "_combo_hits 两项同时开启。三者均保留命中先算及原预取下发时机。\n"
+                )
             sections.append("\n_lean 复用规划，_multi 最多用三行预测，_both 同时开启。prefetch 开头为串行。\n")
             if any(
                 name.endswith(("_router", "_staged")) and (root / f"token{tokens}" / name).is_dir()

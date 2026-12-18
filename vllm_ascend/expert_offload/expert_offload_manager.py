@@ -3702,9 +3702,38 @@ class ExpertOffloadManager:
         topk_weights, topk_ids = probs.topk(self.topk, dim=-1)
         return topk_weights, topk_ids
 
-    def trigger_next_layer_prefetch(self, layer,
-                        hidden_states: torch.Tensor | None = None) -> None:
-        """Trigger next-layer expert prefetch after the GMM kernel submits.
+    def hit_prefetch_hooks(self, layer, hidden_states):
+        """Capture next-layer prediction behind the current prefetch join, without early H2D."""
+        if not getattr(self.offload_config, "native_hit_early_prediction", False):
+            return None, lambda: self.trigger_next_layer_prefetch(layer, hidden_states)
+        native = getattr(self, "_native_update", None)
+        if not _EXTRA_CTX.capturing or not getattr(native, "early_prediction", False) or self.enable_multi_card:
+            raise RuntimeError("early prediction requires single-card native capture and separate staging buffers")
+
+        # Local to this capture and layer. Never carry pending work across replays.
+        pending = []
+
+        def prepare():
+            if pending:
+                raise RuntimeError("duplicate next-layer prediction")
+            staged = self.trigger_next_layer_prefetch(layer, hidden_states, stage_only=True)
+            pending.append(staged)
+            if staged is not None:
+                logger.info_once("[MOE-NATIVE] HIT_EARLY_PREDICTION_CAPTURED")
+
+        def publish():
+            if not pending:
+                raise RuntimeError("missing staged next-layer prediction")
+            staged = pending.pop()
+            if staged is not None:
+                self._publish_staged_prefetch(staged)
+
+        return prepare, publish
+
+    def trigger_next_layer_prefetch(
+        self, layer, hidden_states: torch.Tensor | None = None, *, stage_only: bool = False
+    ) -> tuple | None:
+        """Stage next-layer routing and normally publish it at the caller's original position.
 
         Graph-compatible (mirrors the reactive update_weights path — NO stream
         switch, which would break NPU capture_end): record ready_to_load_event
@@ -3747,9 +3776,11 @@ class ExpertOffloadManager:
                 and self.offload_config.host_sync_diagnose_prefetch_wait_at_join):
             dispatcher.assert_prefetch_join_complete()
         staged = self._stage_predicted_topk(layer_idx, hidden_states)
-        if staged is None:
-            return
+        if stage_only or staged is None:
+            return staged
+        self._publish_staged_prefetch(staged)
 
+    def _publish_staged_prefetch(self, staged):
         ready_to_load_event = torch_npu.npu.Event()
         torch_npu.npu.current_stream().record_event(ready_to_load_event)
         self._dispatch_prefetch(staged, ready_to_load_event)
@@ -3852,9 +3883,11 @@ class ExpertOffloadManager:
         # informed, with multiplicity carrying the weight.
         k_ids = topk_ids.size(1)
         native = getattr(self, "_native_update", None)
-        parallel = native is not None and getattr(native, "parallel_demand", False) and _EXTRA_CTX.capturing
-        ids_buffer = native.prefetch_ids if parallel else self.topk_ids_h
-        scores_buffer = native.prefetch_scores if parallel else self.topk_weights_h
+        separate = _EXTRA_CTX.capturing and (
+            getattr(native, "parallel_demand", False) or getattr(native, "early_prediction", False)
+        )
+        ids_buffer = native.prefetch_ids if separate else self.topk_ids_h
+        scores_buffer = native.prefetch_scores if separate else self.topk_weights_h
         topk_ids_h = ids_buffer[:num_tokens, :k_ids]
         topk_ids_h.copy_(topk_ids.to(torch.int32), non_blocking=_EXTRA_CTX.capturing)
         # staged whenever the predictor produced weights, was gated on
