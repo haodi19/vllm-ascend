@@ -193,7 +193,7 @@ def summarize(root):
             if any((root / f"token{tokens}" / f"parallel2_{mode}").is_dir() for mode in PREFIX_TRIALS):
                 sections.append(
                     "按需加载 M 个专家时，prefix4 前移 min(4, max(M-2, 0)) 个，tail2 前移 max(M-2, 0) 个。"
-                    "M 超过 6 时才有差异，预取上限均为 2。\n"
+                    "adaptive 在 M 为 2 至 6 时比 tail2 多前移一个，其余与 tail2 一致。预取上限均为 2。\n"
                 )
             if any("_sum_combo_hits" in name and (root / f"token{tokens}" / name).is_dir() for name in PARALLEL_TRIALS):
                 sections.append(

@@ -23,11 +23,12 @@ def run(
     scale_tail=False,
     hit_prefix4=False,
     hit_tail2=False,
+    hit_adaptive=False,
 ):
-    if hit_prefix4 and hit_tail2:
+    if sum((hit_prefix4, hit_tail2, hit_adaptive)) > 1:
         raise ValueError("select only one demand prefix policy")
-    prefix = hit_prefix4 or hit_tail2
-    capacity = 8 if hit_tail2 else 4
+    prefix = hit_prefix4 or hit_tail2 or hit_adaptive
+    capacity = 8 if hit_tail2 or hit_adaptive else 4
     experts = 2 * capacity
     storage_rows = capacity + int(prefix)
     if prefix and (not completed_fastpath or reuse_plan or vote or stage_copy or device_ordered):
@@ -83,7 +84,7 @@ def run(
         c = (b + 1) % len(source)
         return [pf, [b, c], [a, c]]
 
-    initial_demand = list(range(capacity)) if hit_tail2 else [0, 1, 6, 7]
+    initial_demand = list(range(capacity)) if hit_tail2 or hit_adaptive else [0, 1, 6, 7]
     device_ids = [torch.tensor(candidates([4, 5]), device="npu"), torch.tensor([initial_demand], device="npu")]
     ids = [torch.empty(t.shape, dtype=torch.int64, pin_memory=True) for t in device_ids]
     # The second row can change which misses win the two-slot budget.
@@ -159,6 +160,8 @@ def run(
         )
         if hit_tail2:
             options["hit_prefix"] += ("tail2",)
+        elif hit_adaptive:
+            options["hit_prefix"] += ("adaptive",)
         torch.npu.synchronize()
     pair = native.link_native_parallel_tasks(*tasks, *link_options, **options)
     if scale_tail and not pair.scale_tail:
@@ -262,8 +265,19 @@ def run(
             low, high = list(range(capacity)), list(range(capacity, experts))
             patterns = [(low[:2], low), (low[:2], high), (high[:2], high)]
         moved_counts = set()
+        if hit_adaptive:
+            # The previous eight distinct requested experts fill the whole cache.
+            # Prefetch only resident IDs so we can force both sides of the cutoff.
+            patterns = []
+            resident = list(range(capacity))
+            for misses in (0, 2, 6, 7, 8, 3, 4, 5, 1, 2, 6, 8):
+                absent = sorted(set(range(experts)) - set(resident))
+                demand = sorted(resident[: capacity - misses] + absent[:misses])
+                patterns.append((resident[:2], demand))
+                resident = demand
+            observed_misses = set()
     for generation in range(2, 14):
-        pf, demand = patterns[generation % len(patterns)]
+        pf, demand = patterns[generation - 2 if hit_adaptive else generation % len(patterns)]
         if reuse_plan:
             maps[1].fill_(STALE_MAPPING)
         device_ids[0].copy_(torch.tensor(candidates(pf), device="npu"))
@@ -292,6 +306,9 @@ def run(
         if prefix:
             missing = sorted(e for e in demand if maps[0][e] < 0)
             shifted = max(0, len(missing) - 2)
+            if hit_adaptive:
+                observed_misses.add(len(missing))
+                shifted = (0, 0, 1, 2, 3, 4, 5, 5, 6)[len(missing)]
             moved_counts.add(shifted)
             expected = maps[1].clone()
             expected[missing[shifted:]] = -1
@@ -307,6 +324,8 @@ def run(
             torch.testing.assert_close(destination[slot].cpu(), source[expert], rtol=0, atol=0)
             torch.testing.assert_close(target_scales[slot].cpu(), scales[expert], rtol=0, atol=0)
     graph.reset()
+    if hit_adaptive and observed_misses != set(range(capacity + 1)):
+        raise RuntimeError("adaptive graph did not exercise the full miss-count range")
     if prefix and not {0, capacity - 2} <= moved_counts:
         raise RuntimeError("prefix graph missed empty or nonempty replay")
     if device_ordered and pair.status()["event_waits"] < 2:
@@ -339,6 +358,7 @@ if __name__ == "__main__":
     parser.add_argument("--stage-copy", action="store_true")
     parser.add_argument("--hit-prefix4", action="store_true")
     parser.add_argument("--hit-tail2", action="store_true")
+    parser.add_argument("--hit-adaptive", action="store_true")
     args = parser.parse_args()
     try:
         run(
@@ -352,6 +372,7 @@ if __name__ == "__main__":
             args.scale_tail,
             args.hit_prefix4,
             args.hit_tail2,
+            args.hit_adaptive,
         )
     except BaseException:
         traceback.print_exc()

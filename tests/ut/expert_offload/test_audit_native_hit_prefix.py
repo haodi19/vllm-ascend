@@ -48,6 +48,7 @@ def test_device_sum_and_comparison(capsys):
         result = audit.samples(*data, 1)
         row = next(iter(result.values()))[0]
         assert sum(row[:5]) == row[5] == 33
+        assert row[-2] == row[3] + row[4] == 8
         assert row[-1] == (9 if enabled else 0)
         results.append(result)
     audit.compare(*results)
@@ -140,3 +141,18 @@ def test_tail_screen_overlap_and_late_ready():
         audit.tail_window((0, 1), 2, [(0, 1)] * 7)
     with pytest.raises(ValueError, match="no eligible"):
         audit.screen_tail1([])
+
+
+def test_adaptive_audit_buckets_and_validation(capsys):
+    data = audit.scan(capture(True), {"3"}, True)
+    with pytest.raises(ValueError, match="prefix count"):
+        audit.samples(*data, 1, adaptive=True)
+    rows = {}
+    for n in (1, 2, 3, 6, 7, 8):
+        ids = ",".join(map(str, range(n)))
+        rows[1, 3, ids, ids] = [(1.0,) * len(audit.COLUMNS)]
+    audit.compare(rows, rows, adaptive=True)
+    output = capsys.readouterr().out
+    assert "改变策略（按需2至6个） 共同权重=3" in output
+    assert "策略相同（按需1个或超过6个） 共同权重=3" in output
+    assert "按需6个 共同权重=1" in output

@@ -12,8 +12,8 @@ from statistics import fmean, median, stdev
 
 from analyze_callback_gaps import events, fields
 from analyze_native_dma_overlap import calibration
-from analyze_native_hit_overlap import PREFIX_CAP, HitTimeline, prefix_size, stage_summary
-from analyze_native_pair_process import PREFIX_TRIAL, TAIL2_TRIAL
+from analyze_native_hit_overlap import ADAPTIVE_MAX, PREFIX_CAP, HitTimeline, prefix_size, stage_summary
+from analyze_native_pair_process import ADAPTIVE_TRIAL, PREFIX_TRIAL, TAIL2_TRIAL
 from check_moe_cover_window import TAIL_RESERVE, stage_costs, tail_index
 from diagnose_native_long_bubbles import interval
 from export_moe_aligned_profile import aligned_trace_path
@@ -35,6 +35,7 @@ COLUMNS = (
     "最终等待",
     "末次按需拷贝结束减最终等待入口",
     "进入最终等待时按需拷贝未结束占比（%）",
+    "末拷贝至第二轮结束（含同步）",
     "前移就绪等待",
 )
 
@@ -225,6 +226,7 @@ def measure(window, cost, ready, batch):
         float(end - wait),
         float(batch[-1][1] - wait),
         100.0 if batch[-1][1] > wait else 0.0,
+        tail + post,
         float(ready[1] - ready[0]) if ready else 0.0,
     )
 
@@ -233,6 +235,7 @@ def measure(window, cost, ready, batch):
 MARGINAL_GMM_US = 10.9
 NOTIFY_DELAYS_US = (0, 2, 5, 10)
 TAIL2_GROUP = f"parallel2_{TAIL2_TRIAL}"
+ADAPTIVE_GROUP = f"parallel2_{ADAPTIVE_TRIAL}"
 
 
 @dataclass(frozen=True)
@@ -286,7 +289,7 @@ def screen_tail1(windows):
             )
 
 
-def samples(timeline, lane, records, margin, *, gaps=None, signals=(), tail2=False, screen=None):
+def samples(timeline, lane, records, margin, *, gaps=None, signals=(), tail2=False, adaptive=False, screen=None):
     windows = sorted(timeline.hit_windows())
     tails = tail_index(timeline.tasks)
     starts = [a for a, _ in lane]
@@ -338,7 +341,7 @@ def samples(timeline, lane, records, margin, *, gaps=None, signals=(), tail2=Fal
         if meta["call"] in used:
             raise ValueError("ambiguous device association")
         used.add(meta["call"])
-        k = prefix_size(n, tail2=tail2) if ready else 0
+        k = prefix_size(n, tail2=tail2, adaptive=adaptive) if ready else 0
         if int(meta.get("shifted", -1 if ready else 0)) != k:
             raise ValueError("prefix count disagrees with demand loads")
         if k and batch[k * PARTS - 1][1] > ready[1]:
@@ -356,14 +359,20 @@ def samples(timeline, lane, records, margin, *, gaps=None, signals=(), tail2=Fal
     return selected
 
 
-def compare(before, after, *, tail2=False):
+def compare(before, after, *, tail2=False, adaptive=False):
     groups = defaultdict(list)
     for key in before.keys() & after.keys():
         left, right = before[key], after[key]
         n = len(key[-1].split(","))
         entry = (min(len(left), len(right)), [fmean(x) for x in zip(*left)], [fmean(x) for x in zip(*right)])
         groups["全部"].append(entry)
-        if tail2:
+        if adaptive:
+            if 2 <= n <= ADAPTIVE_MAX:
+                groups["改变策略（按需2至6个）"].append(entry)
+                groups[f"按需{n}个"].append(entry)
+            else:
+                groups["策略相同（按需1个或超过6个）"].append(entry)
+        elif tail2:
             label = "改变策略（按需超过6个）" if n > PREFIX_CAP + TAIL_RESERVE else "策略相同（按需1至6个）"
             groups[label].append(entry)
         else:
@@ -384,10 +393,13 @@ def main():
     parser.add_argument("root", type=Path, nargs="?", default=Path("bench_results/native_hit_prefix_01"))
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--screen-tail1", action="store_true", help="只读 tail2 设备时间线，估算多前移一个专家")
+    modes.add_argument("--adaptive", action="store_true", help="比较 tail2 和按需加载2至6个时多前移一个的策略")
     modes.add_argument("--tail2", action="store_true", help="比较前移上限4与动态保留2个专家，按策略是否变化分组")
     modes.add_argument("--gaps", action="store_true", help="只看按需拷贝间隙分布及前移就绪信号位置")
     args = parser.parse_args()
     groups = (GROUPS[1], f"parallel2_{TAIL2_TRIAL}") if args.tail2 else GROUPS
+    if args.adaptive:
+        groups = (TAIL2_GROUP, ADAPTIVE_GROUP)
     folders = [args.root / "token128" / name for name in groups]
     print("仅离线诊断，不修复或验收残缺采集。HIT_STAGES 为设备可识别窗口，含未配对。")
     if args.screen_tail1:
@@ -416,14 +428,16 @@ def main():
             samples(*data, margin, gaps=gaps, signals=signals)
             results.append(gaps)
         else:
-            results.append(samples(*data, margin, tail2=folder.name == f"parallel2_{TAIL2_TRIAL}"))
+            results.append(
+                samples(*data, margin, tail2=folder.name == TAIL2_GROUP, adaptive=folder.name == ADAPTIVE_GROUP)
+            )
         del data
     print("单位 μs。非零按需按层、行数、需求及按需加载 ID 分层，以较小样本数加权。未控制预取 ID 和机器状态。")
     if args.gaps:
         compare_gaps(*results)
         return
     print("前五项之和为发布结束到第二轮结束，其后为辅助指标，不能重复相加。")
-    compare(*results, tail2=args.tail2)
+    compare(*results, tail2=args.tail2, adaptive=args.adaptive)
 
 
 if __name__ == "__main__":

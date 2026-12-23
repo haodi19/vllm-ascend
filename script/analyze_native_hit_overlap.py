@@ -5,7 +5,7 @@ from collections import defaultdict
 from decimal import Decimal
 from statistics import fmean
 
-from analyze_native_pair_process import PREFIX_TRIALS, TAIL2_TRIAL
+from analyze_native_pair_process import ADAPTIVE_TRIAL, PREFIX_TRIALS, TAIL2_TRIAL
 from analyze_native_parallel_gain import read_pairs
 from check_moe_cover_window import TAIL_RESERVE, stage_costs, tail_index
 from diagnose_mte_wait_timeline import HANDSHAKE
@@ -160,16 +160,21 @@ def stage_summary(timeline):
 PREFIX_CAP = 4
 
 
-def prefix_size(n, *, tail2=False):
+ADAPTIVE_MAX = 6
+
+
+def prefix_size(n, *, tail2=False, adaptive=False):
+    if adaptive:
+        return n - 1 if 2 <= n <= ADAPTIVE_MAX else max(0, n - TAIL_RESERVE)
     available = max(0, n - TAIL_RESERVE)
     return available if tail2 else min(PREFIX_CAP, available)
 
 
-def prefix_summary(pairs, timeline, batches, *, tail2=False):
+def prefix_summary(pairs, timeline, batches, *, tail2=False, adaptive=False):
     """Verify the actual demand plan and the device-side prefix barrier separately."""
     moved = []
     for pair in pairs:
-        count = prefix_size(len(pair["demand_loaded"]), tail2=tail2)
+        count = prefix_size(len(pair["demand_loaded"]), tail2=tail2, adaptive=adaptive)
         if pair.get("shifted") != count:
             raise ValueError("missing or inconsistent native prefix plan")
         moved.append(count)
@@ -183,7 +188,10 @@ def prefix_summary(pairs, timeline, batches, *, tail2=False):
     costs = defaultdict(list)
     tails = tail_index(timeline.tasks)
     for pair, count in zip(pairs, moved):
-        if not count:
+        loads = len(pair["demand_loaded"])
+        # The tail2 control has no moved field for two misses. Include
+        # its window in timing only, never as verified prefix work.
+        if not count and not (tail2 and loads == 2):
             continue
         rows = sorted(batches.get(pair["demand_call"], []))
         if len(rows) != PARTS * len(pair["demand_loaded"]):
@@ -196,15 +204,16 @@ def prefix_summary(pairs, timeline, batches, *, tail2=False):
         if len(match) != 1:
             continue
         start, _, final_wait, end, _ = match[0]
-        if rows[count * PARTS - 1][1] > timeline.prefix_waits[(start, final_wait)][1]:
+        if count and rows[count * PARTS - 1][1] > timeline.prefix_waits[(start, final_wait)][1]:
             raise ValueError("prefix wait returned before the last prefix field completed")
-        changed = len(pair["demand_loaded"]) > PREFIX_CAP + TAIL_RESERVE
-        if changed:
-            slack.append(float(rows[-1][1] - final_wait))
+        label = "超过6" if loads > ADAPTIVE_MAX else ("2" if loads == 2 else "3至6")
+        margin = float(rows[-1][1] - final_wait)
+        if loads > ADAPTIVE_MAX:
+            slack.append(margin)
         cost = stage_costs(match[0], tails)
         if cost is not None:
-            costs[changed].append((*cost, float(end - start) + cost[2]))
-        verified += 1
+            costs[label].append((*cost, float(end - start) + cost[2], margin))
+        verified += int(count > 0)
     eligible = sum(n > 0 for n in moved)
     if verified != eligible:
         raise ValueError(f"unmatched prefix readiness: {verified}/{eligible}")
@@ -216,13 +225,14 @@ def prefix_summary(pairs, timeline, batches, *, tail2=False):
             f"进入最终等待时按需搬运仍未结束 {sum(t > 0 for t in slack)}/{len(slack)}，"
             f"末笔拷贝结束减最终等待入口均值 {fmean(slack):.3f} μs。\n"
         )
-    for changed, group in sorted(costs.items()):
-        first, second, post, span = map(fmean, zip(*group))
-        label = "超过6" if changed else "3至6"
+    for label, group in sorted(costs.items()):
+        first, second, post, span, mean_margin = map(fmean, zip(*group))
+        covered = sum(row[-1] >= 0 for row in group)
         detail += (
             f"HIT_SPLIT 实际按需加载{label}个，完整双阶段 n={len(group)}，均值 μs，"
             f"首轮 GMM {first:.3f}，第二轮 GMM {second:.3f}，最终等待返回至第二轮结束 {post:.3f}，"
-            f"发布结束至第二轮结束 {span:.3f}。各组独立统计。\n"
+            f"发布结束至第二轮结束 {span:.3f}，进入最终等待时搬运尚未结束或同时结束 {covered}/{len(group)}，"
+            f"余量均值 {mean_margin:.3f}。各组独立统计。\n"
         )
     return (
         f"HIT_PREFIX 前移 {sum(moved)} 个专家，涉及 {eligible}/{len(pairs)} 对，"
@@ -256,7 +266,9 @@ def report(folder):
         count += int(common > 0)
         shared += common
         total += sum((b - a for a, b, _ in rows), Decimal(0))
-    prefix = prefix_summary(pairs, timeline, batches, tail2=trial == TAIL2_TRIAL) if timeline.prefix else ""
+    prefix = ""
+    if timeline.prefix:
+        prefix = prefix_summary(pairs, timeline, batches, tail2=trial == TAIL2_TRIAL, adaptive=trial == ADAPTIVE_TRIAL)
     fraction = f"{shared / total:.2%}" if total else "无按需搬运"
     following = (
         f"wait 结束至下一笔 GMM 开始 {metrics['after']:.3f}，publish 结束至该 GMM 开始 {metrics['total']:.3f}"

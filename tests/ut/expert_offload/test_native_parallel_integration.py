@@ -417,7 +417,10 @@ class ParallelIntegration(unittest.TestCase):
             prefix += ["publish", "main_join"] if index else ["old_map_d2h", "publish"]
             self.assertEqual(log, prefix + ["compute_hits", "wait", "final_map_h2d"])
 
-        for instance.hit_prefix4, instance.hit_tail2 in ((True, False), (False, True)):
+        for mode in ("prefix4", "tail2", "adaptive"):
+            instance.hit_prefix4 = mode == "prefix4"
+            instance.hit_tail2 = mode == "tail2"
+            instance.hit_adaptive = mode == "adaptive"
             demand.next_slot = 3
             demand.wait_hit_prefix = lambda stream, slot, mapping: log.append(f"prefix_{slot}")
             for index in (1, 0):
@@ -433,6 +436,34 @@ class ParallelIntegration(unittest.TestCase):
                 self.assertEqual(
                     log[log.index("publish") :], ["publish", *join, "compute_hits", "wait", "final_map_h2d"]
                 )
+
+    def test_adaptive_two_misses_and_control(self):
+        from analyze_native_hit_overlap import HitTimeline, prefix_size, prefix_summary
+
+        self.assertEqual([prefix_size(n, adaptive=True) for n in range(9)], [0, 0, 1, 2, 3, 4, 5, 5, 6])
+        timeline = HitTimeline(prefix=True)
+        for ts, name in (
+            (1, "host_sync_publish"),
+            (6, "host_sync_wait"),
+            (9, "gmm"),
+            (12, "gmm"),
+            (15, "host_sync_wait"),
+            (18, "gmm"),
+            (21, "gmm"),
+        ):
+            timeline.observe("main", name, {"ts": ts, "dur": 2})
+        control = dict(demand_call=3, shifted=0, demand_loaded=[1, 2])
+        trial = dict(control, shifted=1)
+        copies = {3: [(i, i + 1, 0) for i in range(4, 12)]}
+        before = prefix_summary([control], timeline, copies, tail2=True)
+        after = prefix_summary([trial], timeline, copies, adaptive=True)
+        self.assertIn("HIT_SPLIT 实际按需加载2个", before)
+        self.assertIn("时序核对 0/0", before)
+        self.assertIn("时序核对 1/1", after)
+        with self.assertRaisesRegex(ValueError, "plan"):
+            prefix_summary([control], timeline, copies, adaptive=True)
+        with self.assertRaisesRegex(ValueError, "last prefix"):
+            prefix_summary([trial], timeline, {3: [(i, i + 1, 0) for i in range(5, 13)]}, adaptive=True)
 
     def test_tail2_checks_all_prefix_fields_and_exposed_work(self):
         from analyze_native_hit_overlap import HitTimeline, prefix_size, prefix_summary
@@ -526,11 +557,12 @@ class ParallelIntegration(unittest.TestCase):
             "parallel2_sum_combo_hits",
             "parallel2_multi_prefix4_combo_hits",
             "parallel2_multi_tail2_combo_hits",
+            "parallel2_multi_adaptive_combo_hits",
         )
         work, routes = contrasts(groups)
         self.assertIn((groups[0], groups[1]), routes)
         self.assertNotIn((groups[0], groups[1]), work)
-        for indices in ((1, 2), (3, 4), (1, 3), (2, 4), (2, 5), (2, 6), (5, 6)):
+        for indices in ((1, 2), (3, 4), (1, 3), (2, 4), (2, 5), (2, 6), (5, 6), (6, 7)):
             comparison = tuple(groups[i] for i in indices)
             self.assertIn(comparison, work)
             self.assertIn(comparison, routes)
@@ -571,7 +603,8 @@ class ParallelIntegration(unittest.TestCase):
             log = "".join(f"[MOE-NATIVE] {m}\n" for m in markers)
             self.assertEqual(cfg.get("native_hit_prefix4", False), "prefix4" in name)
             self.assertEqual(cfg.get("native_hit_tail2", False), "tail2" in name)
-            if "prefix4" in name or "tail2" in name:
+            self.assertEqual(cfg.get("native_hit_adaptive", False), "adaptive" in name)
+            if "prefix4" in name or "tail2" in name or "adaptive" in name:
                 with self.assertRaisesRegex(RuntimeError, "prefix"):
                     verify_parallel_trial(trial, log)
                 for bad in (
@@ -580,11 +613,15 @@ class ParallelIntegration(unittest.TestCase):
                     {"native_parallel_reuse_plan": True},
                     {"native_hit_prefix4": 1},
                     {"native_hit_tail2": 1},
+                    {"native_hit_adaptive": 1},
+                    {"native_hit_adaptive": True, "native_hit_tail2": True},
                     {"native_hit_prefix4": True, "native_hit_tail2": True},
                 ):
                     with self.assertRaisesRegex(ValueError, "prefix4"):
                         runtime.validate_native_update_config({**cfg, **bad})
                 marker = "HIT_TAIL2" if "tail2" in name else "HIT_PREFIX4"
+                if "adaptive" in name:
+                    marker = "HIT_ADAPTIVE"
                 log += f"[MOE-NATIVE] {marker}_CAPTURED\n"
             extra = "[MOE-NATIVE] SUM_PREFETCH_SCORES_CAPTURED\n"
             verify_parallel_trial(trial, log + (extra if summed else ""))

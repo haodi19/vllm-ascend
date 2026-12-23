@@ -327,11 +327,17 @@ struct NativeParallelState {
 struct NativeHitPrefix {
   static constexpr size_t kLimit = 4;
   static constexpr size_t kRetain = 2;
-  bool tail2 = false;
+  // Offline replay of the two-expert tail found positive mean savings
+  // for moving one more expert only in the 2..6 actual-miss buckets.
+  static constexpr size_t kAdaptiveMax = 6;
+  enum class Policy { Prefix4, Tail2, Adaptive };
+  Policy policy = Policy::Prefix4;
 
   size_t prefix_size(size_t misses) const {
+    if (policy == Policy::Adaptive && misses >= kRetain && misses <= kAdaptiveMax)
+      return misses - 1;
     const size_t available = misses > kRetain ? misses - kRetain : 0;
-    return tail2 ? available : std::min(kLimit, available);
+    return policy == Policy::Prefix4 ? std::min(kLimit, available) : available;
   }
   py::array owner;
   NativeArray visible;
@@ -913,9 +919,13 @@ inline void bind_native_update(py::module_& m) {
         throw std::invalid_argument("demand prefix requires direct fast path and four expert fields");
       // Legacy four-field tuples retain the cap of four. Never silently
       // accept a different policy on either side of a captured graph.
-      if (config.size() == 5 && (!py::isinstance<py::str>(config[4]) ||
-                                 config[4].cast<std::string>() != "tail2"))
-        throw std::invalid_argument("unknown demand prefix policy");
+      auto policy = NativeHitPrefix::Policy::Prefix4;
+      if (config.size() == 5) {
+        const auto mode = py::isinstance<py::str>(config[4]) ? config[4].cast<std::string>() : "";
+        if (mode == "tail2") policy = NativeHitPrefix::Policy::Tail2;
+        else if (mode == "adaptive") policy = NativeHitPrefix::Policy::Adaptive;
+        else throw std::invalid_argument("unknown demand prefix policy");
+      }
       auto map = config[0].cast<py::array>();
       if (!map.writeable() || !(map.flags() & py::array::c_style) ||
           !map.dtype().is(d->map_owner.dtype()) || map.ndim() != 1 || map.shape(0) != d->mapping.shape[0] ||
@@ -924,7 +934,7 @@ inline void bind_native_update(py::module_& m) {
       d->prefix = std::make_unique<NativeHitPrefix>(
           map, config[1].cast<uintptr_t>(), config[2].cast<uintptr_t>(),
           d->transfer->cpu, config[3].cast<std::string>());
-      d->prefix->tail2 = config.size() == 5;
+      d->prefix->policy = policy;
     }
     p->parallel = d->parallel = state;
     return state;

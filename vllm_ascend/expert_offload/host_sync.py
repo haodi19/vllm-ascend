@@ -436,7 +436,10 @@ class MteHostDispatcher:
         self.pipeline = getattr(native, "pipeline", None)
         self.pipeline_indices = {}
         self.hit_tail2 = demand_worker and getattr(native, "hit_tail2", False) is True
-        self.hit_prefix = self.hit_tail2 or (demand_worker and getattr(native, "hit_prefix4", False))
+        self.hit_adaptive = demand_worker and getattr(native, "hit_adaptive", False) is True
+        self.hit_prefix = (
+            self.hit_adaptive or self.hit_tail2 or (demand_worker and getattr(native, "hit_prefix4", False))
+        )
         if self.hit_prefix:
             self.prefix_library = str(library_path)
             self.prefix_ready = torch.zeros_like(self.states)
@@ -781,11 +784,15 @@ class MteHostDispatcher:
                         self.prefix_ready[slot].data_ptr(),
                         self.prefix_library,
                     )
-                    if self.hit_tail2:
+                    if self.hit_adaptive:
+                        options["hit_prefix"] += ("adaptive",)
+                    elif self.hit_tail2:
                         options["hit_prefix"] += ("tail2",)
                 pair = native.native.link_native_parallel_tasks(self.parallel_prefetch_task, task, *extra, **options)
                 if options and not self.parallel_pairs:
                     mode = "HIT_TAIL2" if self.hit_tail2 else "HIT_PREFIX4"
+                    if self.hit_adaptive:
+                        mode = "HIT_ADAPTIVE"
                     print(f"[MOE-NATIVE] {mode}_CAPTURED", flush=True)
                 if gated:
                     if pair.scale_tail != (fence == "weights"):

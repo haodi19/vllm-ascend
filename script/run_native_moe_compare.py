@@ -25,6 +25,7 @@ from collections import Counter
 from pathlib import Path
 
 from analyze_native_pair_process import (
+    ADAPTIVE_TRIAL,
     BASE_HIT_TRIALS,
     EARLY_TRIALS,
     EXTRA_PREFETCH_LAYERS,
@@ -448,6 +449,8 @@ def base_trial(trial):
 
 
 def verify_parallel_trial(trial, service_log):
+    if ("[MOE-NATIVE] HIT_ADAPTIVE_CAPTURED" in service_log) != (trial == ADAPTIVE_TRIAL):
+        raise RuntimeError("adaptive prefix capture does not match selected trial")
     if ("[MOE-NATIVE] HIT_TAIL2_CAPTURED" in service_log) != (trial == TAIL2_TRIAL):
         raise RuntimeError("demand tail2 prefix capture does not match selected trial")
     if ("[MOE-NATIVE] HIT_PREFIX4_CAPTURED" in service_log) != (trial == PREFIX_TRIAL):
@@ -574,6 +577,8 @@ def service_command(
             offload["native_hit_prefix4"] = True
         elif parallel_trial == TAIL2_TRIAL:
             offload["native_hit_tail2"] = True
+        elif parallel_trial == ADAPTIVE_TRIAL:
+            offload["native_hit_adaptive"] = True
         if parallel_trial in SUM_HIT_TRIALS:
             offload["native_prefetch_sum_scores"] = True
         parallel_trial = base_trial(parallel_trial)
@@ -877,6 +882,7 @@ def main():
                     *(["--vote"] if args.parallel_trial == "vote" else []),
                     *(["--hit-prefix4"] if args.parallel_trial == PREFIX_TRIAL else []),
                     *(["--hit-tail2"] if args.parallel_trial == TAIL2_TRIAL else []),
+                    *(["--hit-adaptive"] if args.parallel_trial == ADAPTIVE_TRIAL else []),
                     *(["--device-ordered"] if args.parallel_trial in (*EVENT_TRIALS, *LAYER_FENCES) else []),
                     *(["--scale-tail"] if LAYER_FENCES.get(args.parallel_trial) == "weights" else []),
                     *(["--stage-copy"] if args.parallel_trial in STAGED_TRIALS else []),

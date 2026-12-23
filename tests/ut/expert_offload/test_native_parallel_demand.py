@@ -399,6 +399,9 @@ class DemandPrefix(unittest.TestCase):
     def test_tail2_and_generation(self):
         self.check_prefix(("tail2",))
 
+    def test_adaptive_tail_and_generation(self):
+        self.check_prefix(("adaptive",))
+
     def check_prefix(self, policy_args):
         policy = lrc.Policy(1, 16, 32, 0.9, 1.0, 0.5, 0.3, 0.01, True)
         source = np.arange(16 * 16, dtype=np.uint8).reshape(16, 16)
@@ -439,7 +442,10 @@ class DemandPrefix(unittest.TestCase):
             ids[0] = np.arange(n, n + 8)
             for task in tasks:
                 lrc.run_native_update_for_test(task)
-            moved = max(0, n - 2) if policy_args else min(4, max(0, n - 2))
+            if policy_args == ("adaptive",):
+                moved = (0, 0, 1, 2, 3, 4, 5, 5, 6)[n]
+            else:
+                moved = max(0, n - 2) if policy_args else min(4, max(0, n - 2))
             self.assertEqual(signal[1], gen)
             self.assertEqual(np.flatnonzero(visible >= 0).tolist(), list(range(n, 8 + moved)))
             self.assertEqual(np.flatnonzero(final >= 0).tolist(), ids[0].tolist())
