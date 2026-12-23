@@ -67,3 +67,44 @@ def test_reject_early_signal_and_partial_copy():
     lane[3] = (10, 13)
     with pytest.raises(ValueError, match="before last"):
         audit.samples(timeline, lane, records, 1)
+
+
+def test_gap_audit_only_uses_demand_lane(capsys):
+    groups = []
+    for enabled in (False, True):
+        items = list(capture(enabled))
+        for tid in [5, 9] if enabled else [9]:
+            items.append(dict(pid=3, tid=tid, ph="X", ts=11.25, dur=0.5, name="host_sync_pipeline_complete"))
+        signals = []
+        data = audit.scan(items, {"3"}, enabled, signals=signals)
+        gaps = audit.defaultdict(list)
+        audit.samples(*data, 1, gaps=gaps, signals=signals)
+        row = next(iter(gaps.values()))[0]
+        assert row.total == 11 and row.boundary == 1
+        assert row.signal == ((0.25, 0.5, 0.25) if enabled else None)
+        groups.append(gaps)
+    audit.compare_gaps(*groups)
+    output = capsys.readouterr().out
+    assert "Δ间隙=+0.000" in output and "信号=1/1" in output and "信号=0/1" in output
+
+
+def test_five_misses_cut_and_nonboundary_gap():
+    meta = dict(call=10, layer=7)
+    batch = [(i * 2, i * 2 + 1) for i in range(20)]
+    batch[-1] = (50, 51)
+    row = audit.copy_gaps(batch, meta, [(23, 24)])
+    assert row.signal == (0, 1, 0) and row.boundary == 1
+    assert row.longest_after == 19 and row.longest == 13
+    assert audit.copy_gaps(batch, meta, [(23, 25)]).signal is None
+    assert audit.copy_gaps(batch, meta, [(23, 23.5), (23.5, 24)]).signal is None
+    assert audit.copy_gaps(batch[:8], meta, []).boundary == 0
+
+
+def test_gap_means_use_common_weights(capsys):
+    short = audit.Gap(1, 1, 0, 0, 1, 0, None)
+    long = audit.Gap(2, 2, 40, 10, 1, 30, None)
+    a, b = (1, 3, "1,2,3", "1,2,3"), (2, 3, "1,2,3", "1,2,3")
+    audit.compare_gaps({a: [short], b: [short]}, {a: [short] * 4, b: [long]})
+    assert "Δ间隙=+20.000 Δ分界=+5.000 Δ其余=+15.000" in capsys.readouterr().out
+    with pytest.raises(ValueError, match="no common"):
+        audit.compare_gaps({a: [short]}, {b: [long]})
