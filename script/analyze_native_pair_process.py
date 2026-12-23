@@ -22,11 +22,13 @@ LAYER_COMBO_TRIALS = ("serial_layered_combo_hits", "layered_combo_hits")
 LAYER_HIT_TRIALS = ("serial_layered_hits", "layered_hits", *LAYER_COMBO_TRIALS)
 BASE_HIT_TRIALS = ("serial_hits", "serial_merge_hits", "serial_early_hits", "serial_combo_hits")
 SUM_HIT_TRIALS = ("serial_sum_combo_hits", "sum_combo_hits")
-MULTI_HIT_TRIALS = ("serial_multi_combo_hits", "multi_combo_hits", *SUM_HIT_TRIALS)
+PREFIX_TRIAL = "multi_prefix4_combo_hits"
+MULTI_HIT_TRIALS = ("serial_multi_combo_hits", "multi_combo_hits", PREFIX_TRIAL, *SUM_HIT_TRIALS)
 HIT_TRIALS = (*BASE_HIT_TRIALS, *LAYER_HIT_TRIALS, *MULTI_HIT_TRIALS)
 MERGE_TRIALS = ("serial_merge_hits", "serial_combo_hits", *LAYER_COMBO_TRIALS, *MULTI_HIT_TRIALS)
 EARLY_TRIALS = ("serial_early_hits", "serial_combo_hits", *LAYER_COMBO_TRIALS, *MULTI_HIT_TRIALS)
 MULTI_HIT_COMPARISONS = (
+    ("parallel2_multi_combo_hits", f"parallel2_{PREFIX_TRIAL}"),
     ("baseline_combo_hits", "prefetch1_multi_combo_hits"),
     ("prefetch2_multi", "prefetch2_multi_combo_hits"),
     ("parallel2_multi", "parallel2_multi_combo_hits"),
@@ -60,6 +62,7 @@ PARALLEL_TRIALS = {
     "prefetch1_multi_combo_hits": (1, "serial_multi_combo_hits"),
     "prefetch2_multi_combo_hits": (2, "serial_multi_combo_hits"),
     "parallel2_multi_combo_hits": (2, "multi_combo_hits"),
+    f"parallel2_{PREFIX_TRIAL}": (2, PREFIX_TRIAL),
     "prefetch2_sum_combo_hits": (2, "serial_sum_combo_hits"),
     "parallel2_sum_combo_hits": (2, "sum_combo_hits"),
     **{mode.replace("serial_", "baseline_"): (1, mode) for mode in BASE_HIT_TRIALS},
@@ -293,6 +296,7 @@ def analyze(items):
                     requested=sorted(need),
                     prefetch_loaded=sorted(pl),
                     demand_loaded=sorted(dl),
+                    **({"shifted": int(de["shifted"])} if "shifted" in de else {}),
                     prefetch_evicted=sorted(ids(pe["evicted"])) if "evicted" in pe else None,
                     prefetch_rows=int(p["meta"]["rows"]) if "rows" in p["meta"] else None,
                     demand_rows=int(d["meta"]["rows"]) if "rows" in d["meta"] else None,

@@ -88,13 +88,17 @@ class NativeTransfers {
   }
   // Decode descriptors start with w13 and w2, followed by scale components.
   static constexpr size_t kWeightParts = 2;
-  template <class Record = std::nullptr_t>
+  template <class Record = std::nullptr_t, class Prefix = std::nullptr_t>
   void enqueue_impl(const std::vector<std::pair<Id, Id>>& loads,
                     NativeRanges* ranges = nullptr, const std::string& context = "",
-                    Record record_after_weights = nullptr) {
+                    Record record_after_weights = nullptr,
+                    size_t prefix_count = 0, Prefix signal = nullptr) {
     {
       NativeRange load_range(ranges, "load_submit", context);
       NativeRange copy_range(ranges, "copy_submit", context);
+      if constexpr (!std::is_same_v<Prefix, std::nullptr_t>) {
+        if (!prefix_count) signal();  // Also release a replay with zero demand misses.
+      }
       for (const auto& load : loads) {
         auto [slot, eid] = load;
         if (slot < 0 || static_cast<size_t>(slot) >= destinations.size() ||
@@ -110,6 +114,10 @@ class NativeTransfers {
           if constexpr (!std::is_same_v<Record, std::nullptr_t>) {
             if (&load == &loads.back() && part + 1 == kWeightParts) record_after_weights();
           }
+        }
+        if constexpr (!std::is_same_v<Prefix, std::nullptr_t>) {
+          // Unlike the weights-only event, the first GMM also needs every scale.
+          if (prefix_count && &load == &loads[prefix_count - 1]) signal();
         }
       }
     }
@@ -314,6 +322,52 @@ struct NativeParallelState {
   }
 };
 
+// Separate per-capture-slot storage. Only the load stream publishes readiness.
+// Replay touches raw pointers only, never Python or the GIL.
+struct NativeHitPrefix {
+  static constexpr size_t kLimit = 4;
+  static constexpr size_t kRetain = 2;
+  py::array owner;
+  NativeArray visible;
+  uintptr_t request, ready;
+  void* library = nullptr;
+  using Complete = void (*)(void*, void*, uint64_t);
+  Complete complete = nullptr;
+  uint64_t last = 0;
+  size_t count = 0;
+
+  NativeHitPrefix(py::array snapshot, uintptr_t req, uintptr_t signal, bool cpu, const std::string& path)
+      : owner(snapshot), visible(snapshot), request(req), ready(signal) {
+    if (!req || !signal || req == signal || req % alignof(uint64_t) || signal % alignof(uint64_t))
+      throw std::invalid_argument("invalid demand prefix signal addresses");
+    if (!cpu) {
+#ifdef _WIN32
+      throw std::runtime_error("device prefix completion requires Linux");
+#else
+      library = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+      if (library) complete = reinterpret_cast<Complete>(dlsym(library, "host_sync_pipeline_complete_launch"));
+      if (!complete) {
+        if (library) dlclose(library);
+        throw std::runtime_error("demand prefix needs host_sync_pipeline_complete_launch");
+      }
+#endif
+    }
+  }
+  ~NativeHitPrefix() {
+#ifndef _WIN32
+    if (library) dlclose(library);
+#endif
+  }
+
+  void publish(void* stream) {
+    auto generation = reinterpret_cast<std::atomic<uint64_t>*>(request)->load(std::memory_order_acquire);
+    if (!generation || generation != last + 1) throw std::runtime_error("stale demand prefix generation");
+    if (complete) complete(stream, reinterpret_cast<void*>(ready), generation);
+    else reinterpret_cast<std::atomic<uint64_t>*>(ready)->store(generation, std::memory_order_release);
+    last = generation;
+  }
+};
+
 class NativeUpdate {
  public:
   MoeNativeTask task;
@@ -327,6 +381,7 @@ class NativeUpdate {
   Id layer, cap;
   bool prefetch;
   std::shared_ptr<NativeParallelState> parallel;
+  std::unique_ptr<NativeHitPrefix> prefix;
   struct Plan {
     std::vector<std::pair<Id, Id>> loads;
     std::vector<Id> victims, missing;
@@ -477,6 +532,7 @@ class NativeUpdate {
           "|loaded=" + join(std::set<Id>(work.missing.begin(), work.missing.end())) +
           "|evicted=" + join(std::set<Id>(work.victims.begin(), work.victims.end())) +
           "|bytes=" + std::to_string(bytes_per_expert * work.loads.size()) +
+          (prefix ? "|shifted=" + std::to_string(prefix->count) : "") +
           (prefetch && parallel && parallel->vote_third ?
            "|third=" + std::to_string(work.third) + "|votes=" + std::to_string(work.votes) : ""));
     }
@@ -604,7 +660,23 @@ class NativeUpdate {
           state.copy_event->enqueue_wait(transfer->stream);
           event_wait = true;
         }
-        transfer->submit(work.loads, ranges, context);
+        if (prefix) {
+          const size_t n = work.loads.size();
+          prefix->count = n > NativeHitPrefix::kRetain ?
+              std::min(NativeHitPrefix::kLimit, n - NativeHitPrefix::kRetain) : 0;
+          // mapping is this generation's post-prefetch snapshot. Hide ALL
+          // overwritten slots, then expose only the complete leading experts.
+          auto& first = prefix->visible;
+          std::memcpy(first.data, mapping.data, mapping.shape[0] * mapping.itemsize);
+          for (auto victim : work.victims) first.write(victim, -1);
+          for (size_t i = 0; i < prefix->count; ++i)
+            first.write(work.loads[i].second, work.loads[i].first);
+          transfer->enqueue_impl(work.loads, ranges, context, nullptr, prefix->count,
+                                 [&] { prefix->publish(transfer->stream); });
+          transfer->finish(ranges, context);
+        } else {
+          transfer->submit(work.loads, ranges, context);
+        }
       }
       {
         std::unique_lock<std::mutex> lock(state.mutex);
@@ -792,7 +864,7 @@ inline void bind_native_update(py::module_& m) {
       });
   m.def("link_native_parallel_tasks", [](py::capsule pf, py::capsule demand, bool hold_cpu_test,
                                          bool completed_fastpath, bool reuse_plan, bool stage_demand_copy,
-                                         bool device_ordered, bool vote_third, bool scale_tail) {
+                                         bool device_ordered, bool vote_third, bool scale_tail, py::object hit_prefix) {
     if (device_ordered && (!completed_fastpath || stage_demand_copy))
       throw std::invalid_argument("device ordering requires fast path without Host staging");
     if (stage_demand_copy && !completed_fastpath)
@@ -829,12 +901,27 @@ inline void bind_native_update(py::module_& m) {
     state->device_ordered = device_ordered;
     state->scale_tail = scale_tail;
     state->vote_third = vote_third;
+    if (!hit_prefix.is_none()) {
+      auto config = hit_prefix.cast<py::tuple>();
+      if (!completed_fastpath || stage_demand_copy || device_ordered || vote_third || reuse_plan ||
+          config.size() != 4 || d->transfer->sizes.size() != 4)
+        throw std::invalid_argument("demand prefix requires direct fast path and four expert fields");
+      auto map = config[0].cast<py::array>();
+      if (!map.writeable() || !(map.flags() & py::array::c_style) ||
+          !map.dtype().is(d->map_owner.dtype()) || map.ndim() != 1 || map.shape(0) != d->mapping.shape[0] ||
+          map.data() == d->mapping.data || map.data() == p->mapping.data)
+        throw std::invalid_argument("invalid demand prefix snapshot");
+      d->prefix = std::make_unique<NativeHitPrefix>(
+          map, config[1].cast<uintptr_t>(), config[2].cast<uintptr_t>(),
+          d->transfer->cpu, config[3].cast<std::string>());
+    }
     p->parallel = d->parallel = state;
     return state;
   }, py::arg("prefetch"), py::arg("demand"), py::arg("hold_cpu_test") = false,
      py::arg("completed_fastpath") = false, py::arg("reuse_plan") = false,
      py::arg("stage_demand_copy") = false, py::arg("device_ordered") = false,
-     py::arg("vote_third") = false, py::arg("scale_tail") = false);
+     py::arg("vote_third") = false, py::arg("scale_tail") = false,
+     py::arg("hit_prefix") = py::none());
   m.def("native_update_task", [](std::shared_ptr<Policy> policy, std::shared_ptr<NativeTransfers> table,
                                  Id layer, py::array ids, py::object scores, py::array mapping,
                                  bool prefetch, Id cap, py::object owners) {

@@ -96,6 +96,22 @@ def validate_native_update_config(config):
         or config.get("expert_predictor", "fate") != "fate"
     ):
         raise ValueError("native_parallel_demand requires native FATE prefetch without input-quant overlap")
+    prefix4 = config.get("native_hit_prefix4", False)
+    if type(prefix4) is not bool or (
+        prefix4
+        and (
+            not completed_fastpath
+            or not hits
+            or not config.get("native_hit_prepare_merge")
+            or not config.get("native_hit_early_prediction")
+            or config.get("expert_prefetch_num") != 2
+            or config.get("expert_prefetch_tokens") != 3
+            or config.get("native_prefetch_extra_layers")
+            or any((reuse_plan, stage_copy, ordered, vote, router_scores, sum_scores))
+            or completion != "stream_sync"
+        )
+    ):
+        raise ValueError("native_hit_prefix4 requires the parallel2_multi_combo_hits configuration")
     extra = config.get("native_prefetch_extra_layers")
     fence = config.get("native_parallel_layer_fence", "off")
     if fence not in ("off", "full", "weights") or (
@@ -282,6 +298,7 @@ class NativeUpdateRuntime:
         self.pipeline = None
         self.parallel_demand = getattr(manager.offload_config, "native_parallel_demand", False)
         self.early_prediction = getattr(manager.offload_config, "native_hit_early_prediction", False)
+        self.hit_prefix4 = getattr(manager.offload_config, "native_hit_prefix4", False)
         self.completed_fastpath = getattr(manager.offload_config, "native_parallel_completed_fastpath", False)
         if self.completed_fastpath and not hasattr(
             getattr(self.native, "NativeParallelState", None), "completed_fastpath"
@@ -668,10 +685,15 @@ class NativeUpdateRuntime:
             if done is not None:
                 stream.wait_event(done)
         else:
+            prefix = paired_task is not None and getattr(self, "hit_prefix4", False)
+            prefix_slot = demand.next_slot if prefix else None
+
             def compute_hits():
                 # Publish demand first. Only the GMM reads prefetched weights.
                 if done is not None:
                     stream.wait_event(done)
+                if prefix_slot is not None:
+                    demand.wait_hit_prefix(stream, prefix_slot, device_mapping)
                 before_weight_wait()
 
             demand.launch(stream, None, args, before_wait=compute_hits)

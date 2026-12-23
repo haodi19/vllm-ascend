@@ -391,5 +391,52 @@ class ReusePlan(ParallelDemand):
         self.assertEqual(self.state.status()["consumed"], 0)
 
 
+@unittest.skipUnless(lrc is not None, "build lrc_policy extension")
+class DemandPrefix(unittest.TestCase):
+    def test_dynamic_prefix_and_generation(self):
+        policy = lrc.Policy(1, 16, 32, 0.9, 1.0, 0.5, 0.3, 0.01, True)
+        source = np.arange(16 * 16, dtype=np.uint8).reshape(16, 16)
+        destination = source[:8].copy()
+
+        def parts(array):
+            return [[row.ctypes.data + i for i in (0, 8, 12, 14)] for row in array]
+
+        table = lrc.NativeTransfers(parts(source), parts(destination), [8, 4, 2, 2], 0, "", True)
+        initial = np.array(list(range(8)) + [-1] * 8, dtype=np.int32)
+        pf, final, visible = (initial.copy() for _ in range(3))
+        ids = np.zeros((1, 8), dtype=np.int64)
+        tasks = [
+            lrc.native_update_task(policy, table, 0, np.array([[0]]), None, pf, True, 2, (source, destination)),
+            lrc.native_update_task(policy, table.fork_stream(0), 0, ids, None, final, False, 2, (source, destination)),
+        ]
+        signal = np.zeros(2, dtype=np.uint64)
+
+        def link(snapshot):
+            return lrc.link_native_parallel_tasks(
+                *tasks, completed_fastpath=True, hit_prefix=(snapshot, signal.ctypes.data, signal.ctypes.data + 8, "")
+            )
+
+        for invalid in (pf, final, visible[:-1], visible.astype(np.float32)):
+            with self.assertRaises(ValueError):
+                link(invalid)
+        link(visible)
+        for gen, n in enumerate((8, 0, 1, 6, 2, 3, 5, 4, 7), 1):
+            signal[0] = gen
+            pf[:] = initial
+            destination[:] = source[:8]
+            ids[0] = np.arange(n, n + 8)
+            for task in tasks:
+                lrc.run_native_update_for_test(task)
+            moved = min(4, max(0, n - 2))
+            self.assertEqual(signal[1], gen)
+            self.assertEqual(np.flatnonzero(visible >= 0).tolist(), list(range(n, 8 + moved)))
+            self.assertEqual(np.flatnonzero(final >= 0).tolist(), ids[0].tolist())
+            np.testing.assert_array_equal(destination[final[ids[0]]], source[ids[0]])
+            np.testing.assert_array_equal(visible[visible >= 0], final[visible >= 0])
+        lrc.run_native_update_for_test(tasks[0])
+        with self.assertRaisesRegex(RuntimeError, "generation"):
+            lrc.run_native_update_for_test(tasks[1])
+
+
 if __name__ == "__main__":
     unittest.main()

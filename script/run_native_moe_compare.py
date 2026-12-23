@@ -33,6 +33,7 @@ from analyze_native_pair_process import (
     LAYER_TRIALS,
     MERGE_TRIALS,
     MULTI_HIT_TRIALS,
+    PREFIX_TRIAL,
     SUM_HIT_TRIALS,
 )
 from moe_host_affinity import read_host_affinity, resolve_host_cpus
@@ -446,6 +447,8 @@ def base_trial(trial):
 
 
 def verify_parallel_trial(trial, service_log):
+    if ("[MOE-NATIVE] HIT_PREFIX4_CAPTURED" in service_log) != (trial == PREFIX_TRIAL):
+        raise RuntimeError("demand prefix capture does not match selected trial")
     marker = "[MOE-NATIVE] PREFETCH_EXTRA_LAYERS="
     observed = {line.split(marker, 1)[1].strip() for line in service_log.splitlines() if marker in line}
     if observed != ({str(list(EXTRA_PREFETCH_LAYERS))} if trial in LAYER_TRIALS else set()):
@@ -564,6 +567,8 @@ def service_command(
         if prefetch_experts not in allowed_caps or offload.get("native_prefetch_extra_layers"):
             raise ValueError("unexpected prefetch cap or extra layers for fixed-budget hit overlap")
         offload["native_overlap_hits"] = True
+        if parallel_trial == PREFIX_TRIAL:
+            offload["native_hit_prefix4"] = True
         if parallel_trial in SUM_HIT_TRIALS:
             offload["native_prefetch_sum_scores"] = True
         parallel_trial = base_trial(parallel_trial)
@@ -865,6 +870,7 @@ def main():
                     *(["--completed-fastpath"] if args.parallel_completed_fastpath else []),
                     *(["--reuse-plan"] if args.parallel_trial in ("lean", "both") else []),
                     *(["--vote"] if args.parallel_trial == "vote" else []),
+                    *(["--hit-prefix4"] if args.parallel_trial == PREFIX_TRIAL else []),
                     *(["--device-ordered"] if args.parallel_trial in (*EVENT_TRIALS, *LAYER_FENCES) else []),
                     *(["--scale-tail"] if LAYER_FENCES.get(args.parallel_trial) == "weights" else []),
                     *(["--stage-copy"] if args.parallel_trial in STAGED_TRIALS else []),

@@ -435,6 +435,14 @@ class MteHostDispatcher:
         native = getattr(manager, "_native_update", None)
         self.pipeline = getattr(native, "pipeline", None)
         self.pipeline_indices = {}
+        self.hit_prefix = demand_worker and getattr(native, "hit_prefix4", False)
+        if self.hit_prefix:
+            self.prefix_library = str(library_path)
+            self.prefix_ready = torch.zeros_like(self.states)
+            self.prefix_maps = torch.empty(
+                (self.SLOT_CAPACITY, manager.log2phy_h.numel()), dtype=manager.log2phy_h.dtype, pin_memory=True
+            )
+            torch.npu.synchronize()
         if self.pipeline is not None:
             self.pipeline_ready = torch.zeros_like(self.states)
             self.pipeline_completed = torch.zeros((self.SLOT_CAPACITY, 4), dtype=torch.int64, pin_memory=True)
@@ -764,7 +772,17 @@ class MteHostDispatcher:
                     extra = (False, True, native.reuse_plan, False, ordered, vote)
                 if gated:
                     extra += (fence == "weights",)
-                pair = native.native.link_native_parallel_tasks(self.parallel_prefetch_task, task, *extra)
+                options = {}
+                if getattr(self, "hit_prefix", False) is True:
+                    options["hit_prefix"] = (
+                        self.prefix_maps[slot].numpy(),
+                        self.signal_host_address + slot * self.stride,
+                        self.prefix_ready[slot].data_ptr(),
+                        self.prefix_library,
+                    )
+                pair = native.native.link_native_parallel_tasks(self.parallel_prefetch_task, task, *extra, **options)
+                if options and not self.parallel_pairs:
+                    print("[MOE-NATIVE] HIT_PREFIX4_CAPTURED", flush=True)
                 if gated:
                     if pair.scale_tail != (fence == "weights"):
                         raise RuntimeError("native scale tail ordering mismatch")
@@ -827,6 +845,15 @@ class MteHostDispatcher:
         if current != pointer:
             raise RuntimeError("pipeline demand wait must use its original compute stream")
         self.wait(pointer, self._completion_address(slot, request), state)
+
+    def wait_hit_prefix(self, stream, slot, device_mapping):
+        """Called after the prefetch join. The full demand wait still follows the first GMM."""
+        pointer = int(stream.npu_stream)  # Drain the preceding Torch event wait before the ACL launch.
+        if not self.hit_prefix or slot != self.next_slot - 1 or self.entry_streams[slot] != pointer:
+            raise RuntimeError("demand prefix wait does not match published slot and stream")
+        # Strict wait preserves state[0], so final completion checks the same request generation.
+        self.wait(pointer, self.prefix_ready[slot].data_ptr(), self.state_base + slot * self.STATE_BYTES)
+        device_mapping.copy_(self.prefix_maps[slot], non_blocking=True)
 
     def launch(self, stream, callback, args, before_wait=None):
         slot, pointer, request, state = self._publish_task(stream, callback, args)

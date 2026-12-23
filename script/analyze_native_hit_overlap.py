@@ -3,8 +3,11 @@
 
 from collections import defaultdict
 from decimal import Decimal
+from statistics import fmean
 
+from analyze_native_pair_process import PREFIX_TRIAL
 from analyze_native_parallel_gain import read_pairs
+from check_moe_cover_window import stage_costs, tail_index
 from diagnose_mte_wait_timeline import HANDSHAKE
 from diagnose_native_long_bubbles import interval
 from diagnose_native_synchronize import Activity
@@ -12,7 +15,9 @@ from measure_native_h2d_overlap import PARTS, read_model_rows
 
 
 class HitTimeline:
-    def __init__(self):
+    def __init__(self, *, prefix=False):
+        self.prefix = prefix
+        self.prefix_waits = {}
         self.tasks = defaultdict(list)
 
     def observe(self, track, name, event):
@@ -31,19 +36,28 @@ class HitTimeline:
         # enclose a hit stage. A subsequent publish also ends the search
         # for the first post-wait GMM.
         for tasks in self.tasks.values():
-            start = previous = None
+            start = previous = prefix_wait = None
             pending = []
             for a, b, kind in sorted(tasks):
                 if previous is not None:
                     yield (*previous, a if kind == "gmm" and a >= previous[3] else None)
                     previous = None
                 if kind == "publish":
-                    start, pending = b, []
+                    start, pending, prefix_wait = b, [], None
                 elif kind == "wait":
+                    # Only this trial has a second strict wait for paired demand.
+                    # Keep the original publish so that early H2Ds still match.
+                    if self.prefix and start is not None and not pending and prefix_wait is None:
+                        prefix_wait = (a, b)
+                        continue
                     if start is not None:
                         spans = [(x, y) for x, y in pending if start <= x < y <= a]
                         if spans:
                             previous = (start, spans, a, b)
+                            if prefix_wait is not None:
+                                if prefix_wait[1] > spans[0][0]:
+                                    raise ValueError("first GMM precedes prefix readiness")
+                                self.prefix_waits[(start, a)] = prefix_wait
                     start, pending = None, []
                 elif start is not None:
                     pending.append((a, b))
@@ -122,11 +136,73 @@ def demand_wait(timeline, pairs, batches):
     )
 
 
+def stage_summary(timeline):
+    """Account for both waits, including any change to the first stage's start."""
+    tails = tail_index(timeline.tasks)
+    windows = list(timeline.hit_windows())
+    samples = []
+    for window in windows:
+        cost = stage_costs(window, tails)
+        if cost is None:
+            continue
+        start, first, _, end, _ = window
+        samples.append((*cost, float(first[0][0] - start), float(end - start) + cost[2]))
+    if not samples:
+        return f"HIT_STAGES 识别 0/{len(windows)}，无法核对两轮 GMM。\n"
+    a, b, tail, head, span = map(fmean, zip(*samples))
+    return (
+        f"HIT_STAGES 识别 {len(samples)}/{len(windows)}，同流均值 μs。"
+        f"发布结束至首轮开始 {head:.3f}，第一轮 GMM {a:.3f}，第二轮 GMM {b:.3f}，"
+        f"最终等待返回至第二轮结束 {tail:.3f}，发布结束至第二轮结束 {span:.3f}。\n"
+    )
+
+
+def prefix_summary(pairs, timeline, batches):
+    """Verify the actual demand plan and the device-side prefix barrier separately."""
+    moved = []
+    for pair in pairs:
+        count = min(4, max(0, len(pair["demand_loaded"]) - 2))
+        if pair.get("shifted") != count:
+            raise ValueError("missing or inconsistent native prefix plan")
+        moved.append(count)
+    windows = list(timeline.hit_windows())
+    waits = list(timeline.prefix_waits.values())
+    if not waits or len(waits) < len(pairs):
+        raise ValueError(f"incomplete prefix wait evidence: {len(waits)}/{len(pairs)}")
+    # Check actual visibility, including the last scale copy, on the device clock.
+    verified = 0
+    for pair, count in zip(pairs, moved):
+        if not count:
+            continue
+        rows = sorted(batches.get(pair["demand_call"], []))
+        if len(rows) != PARTS * len(pair["demand_loaded"]):
+            raise ValueError("prefix demand copy count mismatch")
+        match = [
+            (s, a)
+            for s, _, a, end, _ in windows
+            if s <= rows[0][0] and rows[-1][1] <= end and (s, a) in timeline.prefix_waits
+        ]
+        if len(match) != 1:
+            continue
+        if rows[count * PARTS - 1][1] > timeline.prefix_waits[match[0]][1]:
+            raise ValueError("prefix wait returned before the last prefix field completed")
+        verified += 1
+    eligible = sum(n > 0 for n in moved)
+    if verified != eligible:
+        raise ValueError(f"unmatched prefix readiness: {verified}/{eligible}")
+    duration = sum(b - a for a, b in waits) / len(waits)
+    return (
+        f"HIT_PREFIX 前移 {sum(moved)} 个专家，涉及 {eligible}/{len(pairs)} 对，"
+        f"前移权重就绪时序核对 {verified}/{eligible}，首轮前等待均值 {duration:.3f} μs。"
+        "前移专家仍计入按需加载，缓存命中口径不变。\n"
+    )
+
+
 def report(folder):
     pairs = read_pairs(folder, cache_only=True)["pairs"]
     if not pairs:
         raise ValueError("no paired Decode calls")
-    timeline = HitTimeline()
+    timeline = HitTimeline(prefix=folder.name == f"parallel2_{PREFIX_TRIAL}")
     batches = {}
     read_model_rows(
         folder, serial=not folder.name.startswith("parallel"), by_call=batches, observe_device=timeline.observe
@@ -146,6 +222,7 @@ def report(folder):
         count += int(common > 0)
         shared += common
         total += sum((b - a for a, b, _ in rows), Decimal(0))
+    prefix = prefix_summary(pairs, timeline, batches) if timeline.prefix else ""
     fraction = f"{shared / total:.2%}" if total else "无按需搬运"
     following = (
         f"wait 结束至下一笔 GMM 开始 {metrics['after']:.3f}，publish 结束至该 GMM 开始 {metrics['total']:.3f}"
@@ -153,7 +230,7 @@ def report(folder):
         else "未识别后续 GMM"
     )
     return (
-        f"HIT_DEVICE {folder.name} 同流 publish 至 wait 之间的 GMM 与按需 H2D "
+        f"{prefix}{stage_summary(timeline)}HIT_DEVICE {folder.name} 同流 publish 至 wait 之间的 GMM 与按需 H2D "
         f"有交集 {count}/{len(pairs)}，平均交集 {shared / len(pairs):.3f} μs/对（含零加载），"
         f"占按需 H2D {fraction}。只计可识别的设备 GMM，交集不等于净收益。\n"
         f"HIT_WINDOW {folder.name} 全部含 GMM 的同流窗口 n={metrics['windows']}，均值 μs。"

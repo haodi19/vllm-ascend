@@ -21,7 +21,10 @@ def run(
     device_ordered=False,
     vote=False,
     scale_tail=False,
+    hit_prefix4=False,
 ):
+    if hit_prefix4 and (not completed_fastpath or reuse_plan or vote or stage_copy or device_ordered):
+        raise ValueError("--hit-prefix4 requires direct parallel fast path")
     if scale_tail and not device_ordered:
         raise ValueError("--scale-tail requires --device-ordered")
     if vote and (stage_copy or device_ordered or not completed_fastpath or reuse_plan):
@@ -48,12 +51,16 @@ def run(
     source = torch.empty((8, 1024 * 1024), dtype=torch.uint8, pin_memory=True)
     for eid in range(8):
         source[eid].fill_(eid + 11)
-    destination = source[:4].to("npu")
+    storage = source[: 5 if hit_prefix4 else 4].to("npu")
+    destination = storage[:4] if hit_prefix4 else storage
     # Include transposed, already packed scales as well as weight bytes.
     scales = torch.empty_strided((8, 16, 16), (256, 1, 16), dtype=torch.uint8, pin_memory=True)
     for eid in range(8):
         scales[eid].copy_((torch.arange(256).reshape(16, 16) + eid).to(torch.uint8))
-    target_scales = torch.empty_strided((4, 16, 16), (256, 1, 16), dtype=torch.uint8, device="npu")
+    scale_storage = torch.empty_strided(
+        (5 if hit_prefix4 else 4, 16, 16), (256, 1, 16), dtype=torch.uint8, device="npu"
+    )
+    target_scales = scale_storage[:4] if hit_prefix4 else scale_storage
     target_scales.copy_(scales[:4])
     maps = [torch.tensor([0, 1, 2, 3, -1, -1, -1, -1], dtype=torch.int32).pin_memory() for _ in range(2)]
     device_map = maps[0].to("npu")
@@ -84,7 +91,7 @@ def run(
     half_scale = scales[0].numel() // 2
 
     def parts(weight, scale):
-        if scale_tail:
+        if scale_tail or hit_prefix4:
             return [
                 weight.data_ptr(),
                 weight.data_ptr() + weight.numel() // 2,
@@ -97,7 +104,7 @@ def run(
     table = native.NativeTransfers(
         [parts(source[e], scales[e]) for e in range(8)],
         [parts(destination[s], target_scales[s]) for s in range(4)],
-        [half, half, half_scale, half_scale] if scale_tail else [source.shape[1], 256],
+        [half, half, half_scale, half_scale] if scale_tail or hit_prefix4 else [source.shape[1], 256],
         int(loads[0].npu_stream),
         "",
         False,
@@ -129,7 +136,23 @@ def run(
         link_options = [False, True, False, False, False, True]
     if scale_tail:
         link_options.extend([False, True])
-    pair = native.link_native_parallel_tasks(*tasks, *link_options)
+    options = {}
+    if hit_prefix4:
+        prefix_map = torch.empty_like(maps[1], pin_memory=True)
+        ready = torch.zeros_like(states[1])
+        visible = torch.empty_like(device_map)
+        # A fifth, immutable dummy row keeps masked gathers away from pending slots.
+        first_weights = torch.empty_like(source, device="npu")
+        first_scales = torch.empty_like(scales.transpose(1, 2), device="npu")
+        demand_session = hs.Session(slots=1, backend="acl", device_id=0)
+        options["hit_prefix"] = (
+            prefix_map.numpy(),
+            demand_session.info()["host_address"],
+            ready.data_ptr(),
+            str(path.resolve()),
+        )
+        torch.npu.synchronize()
+    pair = native.link_native_parallel_tasks(*tasks, *link_options, **options)
     if scale_tail and not pair.scale_tail:
         raise RuntimeError("missing scale tail ordering")
     if vote and not pair.vote_third:
@@ -146,7 +169,9 @@ def run(
         raise RuntimeError("unexpected Python replay callback")
 
     for task in tasks:
-        session = hs.Session(slots=1, backend="acl", device_id=0)
+        session = (
+            demand_session if hit_prefix4 and task is tasks[1] else hs.Session(slots=1, backend="acl", device_id=0)
+        )
         session.register_task(0, forbidden)
         session.install_native_task(0, task)
         session.start()
@@ -179,8 +204,16 @@ def run(
         if not reuse_plan:
             maps[1].copy_(device_map, non_blocking=True)
         publish(int(compute.npu_stream), aliases[1], states[1].data_ptr())
+        if hit_prefix4:
+            compute.wait_event(done)
+            wait(int(compute.npu_stream), ready.data_ptr(), states[1].data_ptr())
+            visible.copy_(prefix_map, non_blocking=True)
+            slots = torch.where(visible >= 0, visible, 4).long()
+            first_weights.copy_(storage.index_select(0, slots))
+            first_scales.copy_(scale_storage.transpose(1, 2).index_select(0, slots))
         wait(int(compute.npu_stream), aliases[1] + 512, states[1].data_ptr())
-        compute.wait_event(done)
+        if not hit_prefix4:
+            compute.wait_event(done)
         device_map.copy_(maps[1], non_blocking=True)
         events.extend((fork, gate, done))
 
@@ -210,11 +243,17 @@ def run(
     with torch.npu.graph(graph, stream=compute):
         # Keep the original forced-completion test. Reuse also tests the real
         # order on replay, where demand can arrive while prefetch is in flight.
-        enqueue(force_completed=completed_fastpath and not (reuse_plan or stage_copy or device_ordered or vote))
+        enqueue(
+            force_completed=completed_fastpath
+            and not (reuse_plan or stage_copy or device_ordered or vote or hit_prefix4)
+        )
     compute.synchronize()
     if pair.status()["consumed"] != 1:
         raise RuntimeError("capture unexpectedly executed the pair")
     patterns = [([4, 5], [0, 1, 6, 7]), ([2, 3], [2, 3, 6, 7]), ([0, 1], [0, 1, 2, 3])]
+    if hit_prefix4:
+        patterns = [([0, 1], [0, 1, 2, 3]), ([0, 1], [4, 5, 6, 7]), ([4, 5], [4, 5, 6, 7])]
+        moved_counts = set()
     for generation in range(2, 14):
         pf, demand = patterns[generation % len(patterns)]
         if reuse_plan:
@@ -242,6 +281,17 @@ def run(
         torch.testing.assert_close(device_map.cpu(), maps[1], rtol=0, atol=0)
         if reuse_plan and sorted(maps[1].tolist()) != [-1, -1, -1, -1, 0, 1, 2, 3]:
             raise RuntimeError("paired prefetch plan did not fully replace stale mapping")
+        if hit_prefix4:
+            missing = sorted(e for e in demand if maps[0][e] < 0)
+            shifted = max(0, len(missing) - 2)
+            moved_counts.add(shifted)
+            expected = maps[1].clone()
+            expected[missing[shifted:]] = -1
+            torch.testing.assert_close(visible.cpu(), expected, rtol=0, atol=0)
+            for e, slot in enumerate(expected.tolist()):
+                if slot >= 0:
+                    torch.testing.assert_close(first_weights[e].cpu(), source[e], rtol=0, atol=0)
+                    torch.testing.assert_close(first_scales[e].cpu().T, scales[e], rtol=0, atol=0)
         for expert in demand:
             slot = int(maps[1][expert])
             if slot < 0:
@@ -249,11 +299,13 @@ def run(
             torch.testing.assert_close(destination[slot].cpu(), source[expert], rtol=0, atol=0)
             torch.testing.assert_close(target_scales[slot].cpu(), scales[expert], rtol=0, atol=0)
     graph.reset()
+    if hit_prefix4 and not {0, 2} <= moved_counts:
+        raise RuntimeError("prefix graph missed empty or nonempty replay")
     if device_ordered and pair.status()["event_waits"] < 2:
         raise RuntimeError("device event not reused across replays")
     if (
         completed_fastpath
-        and not (reuse_plan or stage_copy or device_ordered or vote)
+        and not (reuse_plan or stage_copy or device_ordered or vote or hit_prefix4)
         and pair.status()["completed_fastpath_calls"] != 13
     ):
         raise RuntimeError("completed-prefetch fast path was not exercised on every test replay")
@@ -277,6 +329,7 @@ if __name__ == "__main__":
     parser.add_argument("--device-ordered", action="store_true")
     parser.add_argument("--scale-tail", action="store_true")
     parser.add_argument("--stage-copy", action="store_true")
+    parser.add_argument("--hit-prefix4", action="store_true")
     args = parser.parse_args()
     try:
         run(
@@ -288,6 +341,7 @@ if __name__ == "__main__":
             args.device_ordered,
             args.vote,
             args.scale_tail,
+            args.hit_prefix4,
         )
     except BaseException:
         traceback.print_exc()

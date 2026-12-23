@@ -10,6 +10,7 @@ from pathlib import Path
 from analyze_native_hit_overlap import report as hit_report
 from analyze_native_pair_process import (
     PARALLEL_TRIALS,
+    PREFIX_TRIAL,
     SERIAL_PARALLEL_COMPARISONS,
     TRIAL_COMPARISONS,
     analyze_group,
@@ -333,6 +334,8 @@ def main():
             try:
                 line = hit_report(output)
             except (OSError, ValueError, KeyError) as exc:
+                if variant == f"parallel2_{PREFIX_TRIAL}":
+                    failed = True
                 line = f"HIT_DEVICE_UNAVAILABLE {variant}: {exc}"
             print(line, flush=True)
             with (root / "summary.txt").open("a", encoding="utf-8") as report:
