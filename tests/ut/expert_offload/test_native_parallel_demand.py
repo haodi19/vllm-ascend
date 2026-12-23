@@ -394,6 +394,12 @@ class ReusePlan(ParallelDemand):
 @unittest.skipUnless(lrc is not None, "build lrc_policy extension")
 class DemandPrefix(unittest.TestCase):
     def test_dynamic_prefix_and_generation(self):
+        self.check_prefix(())
+
+    def test_tail2_and_generation(self):
+        self.check_prefix(("tail2",))
+
+    def check_prefix(self, policy_args):
         policy = lrc.Policy(1, 16, 32, 0.9, 1.0, 0.5, 0.3, 0.01, True)
         source = np.arange(16 * 16, dtype=np.uint8).reshape(16, 16)
         destination = source[:8].copy()
@@ -411,10 +417,16 @@ class DemandPrefix(unittest.TestCase):
         ]
         signal = np.zeros(2, dtype=np.uint64)
 
-        def link(snapshot):
+        def link(snapshot, mode=policy_args):
             return lrc.link_native_parallel_tasks(
-                *tasks, completed_fastpath=True, hit_prefix=(snapshot, signal.ctypes.data, signal.ctypes.data + 8, "")
+                *tasks,
+                completed_fastpath=True,
+                hit_prefix=(snapshot, signal.ctypes.data, signal.ctypes.data + 8, "", *mode),
             )
+
+        for mode in (("unknown",), (True,), ("tail2", "tail2")):
+            with self.assertRaises(ValueError):
+                link(visible, mode)
 
         for invalid in (pf, final, visible[:-1], visible.astype(np.float32)):
             with self.assertRaises(ValueError):
@@ -427,7 +439,7 @@ class DemandPrefix(unittest.TestCase):
             ids[0] = np.arange(n, n + 8)
             for task in tasks:
                 lrc.run_native_update_for_test(task)
-            moved = min(4, max(0, n - 2))
+            moved = max(0, n - 2) if policy_args else min(4, max(0, n - 2))
             self.assertEqual(signal[1], gen)
             self.assertEqual(np.flatnonzero(visible >= 0).tolist(), list(range(n, 8 + moved)))
             self.assertEqual(np.flatnonzero(final >= 0).tolist(), ids[0].tolist())

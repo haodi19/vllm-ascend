@@ -327,6 +327,12 @@ struct NativeParallelState {
 struct NativeHitPrefix {
   static constexpr size_t kLimit = 4;
   static constexpr size_t kRetain = 2;
+  bool tail2 = false;
+
+  size_t prefix_size(size_t misses) const {
+    const size_t available = misses > kRetain ? misses - kRetain : 0;
+    return tail2 ? available : std::min(kLimit, available);
+  }
   py::array owner;
   NativeArray visible;
   uintptr_t request, ready;
@@ -662,8 +668,7 @@ class NativeUpdate {
         }
         if (prefix) {
           const size_t n = work.loads.size();
-          prefix->count = n > NativeHitPrefix::kRetain ?
-              std::min(NativeHitPrefix::kLimit, n - NativeHitPrefix::kRetain) : 0;
+          prefix->count = prefix->prefix_size(n);
           // mapping is this generation's post-prefetch snapshot. Hide ALL
           // overwritten slots, then expose only the complete leading experts.
           auto& first = prefix->visible;
@@ -904,8 +909,13 @@ inline void bind_native_update(py::module_& m) {
     if (!hit_prefix.is_none()) {
       auto config = hit_prefix.cast<py::tuple>();
       if (!completed_fastpath || stage_demand_copy || device_ordered || vote_third || reuse_plan ||
-          config.size() != 4 || d->transfer->sizes.size() != 4)
+          (config.size() != 4 && config.size() != 5) || d->transfer->sizes.size() != 4)
         throw std::invalid_argument("demand prefix requires direct fast path and four expert fields");
+      // Legacy four-field tuples retain the cap of four. Never silently
+      // accept a different policy on either side of a captured graph.
+      if (config.size() == 5 && (!py::isinstance<py::str>(config[4]) ||
+                                 config[4].cast<std::string>() != "tail2"))
+        throw std::invalid_argument("unknown demand prefix policy");
       auto map = config[0].cast<py::array>();
       if (!map.writeable() || !(map.flags() & py::array::c_style) ||
           !map.dtype().is(d->map_owner.dtype()) || map.ndim() != 1 || map.shape(0) != d->mapping.shape[0] ||
@@ -914,6 +924,7 @@ inline void bind_native_update(py::module_& m) {
       d->prefix = std::make_unique<NativeHitPrefix>(
           map, config[1].cast<uintptr_t>(), config[2].cast<uintptr_t>(),
           d->transfer->cpu, config[3].cast<std::string>());
+      d->prefix->tail2 = config.size() == 5;
     }
     p->parallel = d->parallel = state;
     return state;

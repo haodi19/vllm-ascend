@@ -10,7 +10,7 @@ from pathlib import Path
 from analyze_native_hit_overlap import report as hit_report
 from analyze_native_pair_process import (
     PARALLEL_TRIALS,
-    PREFIX_TRIAL,
+    PREFIX_TRIALS,
     SERIAL_PARALLEL_COMPARISONS,
     TRIAL_COMPARISONS,
     analyze_group,
@@ -190,6 +190,11 @@ def summarize(root):
                     "_merge_hits 提前整理命中结果，_early_hits 提前计算并暂存下一层预测，"
                     "_combo_hits 两项同时开启。三者均保留命中先算及原预取下发时机。\n"
                 )
+            if any((root / f"token{tokens}" / f"parallel2_{mode}").is_dir() for mode in PREFIX_TRIALS):
+                sections.append(
+                    "按需加载 M 个专家时，prefix4 前移 min(4, max(M-2, 0)) 个，tail2 前移 max(M-2, 0) 个。"
+                    "M 超过 6 时才有差异，预取上限均为 2。\n"
+                )
             if any("_sum_combo_hits" in name and (root / f"token{tokens}" / name).is_dir() for name in PARALLEL_TRIALS):
                 sections.append(
                     "_sum_combo_hits 与 _multi_combo_hits 同样最多预测三行。前者按各行概率之和排序，"
@@ -334,7 +339,7 @@ def main():
             try:
                 line = hit_report(output)
             except (OSError, ValueError, KeyError) as exc:
-                if variant == f"parallel2_{PREFIX_TRIAL}":
+                if variant.removeprefix("parallel2_") in PREFIX_TRIALS:
                     failed = True
                 line = f"HIT_DEVICE_UNAVAILABLE {variant}: {exc}"
             print(line, flush=True)

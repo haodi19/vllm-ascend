@@ -32,12 +32,15 @@ class ParallelIntegration(unittest.TestCase):
     def test_target_router_scores_change_only_learned_graph_predictions(self):
         tree = ast.parse((ROOT / "vllm_ascend/expert_offload/expert_offload_manager.py").read_text(encoding="utf-8"))
         method = next(
-            node for node in ast.walk(tree)
+            node
+            for node in ast.walk(tree)
             if isinstance(node, ast.FunctionDef) and node.name == "predict_next_layer_experts_npu"
         )
         context = SimpleNamespace(capturing=True)
         namespace = dict(
-            torch=torch, F=F, _EXTRA_CTX=context,
+            torch=torch,
+            F=F,
+            _EXTRA_CTX=context,
             get_forward_context=lambda: SimpleNamespace(input_ids=torch.tensor([0, 1, 1])),
         )
         selector = ast.parse((ROOT / "vllm_ascend/ops/fused_moe/experts_selector.py").read_text(encoding="utf-8"))
@@ -50,8 +53,11 @@ class ParallelIntegration(unittest.TestCase):
         bias = torch.tensor([0.0, 0.0, 2.0])
         gate = SimpleNamespace(e_score_correction_bias=bias, tid2eid=None)
         manager = SimpleNamespace(
-            moe_layers=[None, SimpleNamespace(gate=gate)], _gate_weights_npu=[None, torch.eye(3)],
-            prefetch_tokens=3, topk=2, _reported_prediction_scoring=False,
+            moe_layers=[None, SimpleNamespace(gate=gate)],
+            _gate_weights_npu=[None, torch.eye(3)],
+            prefetch_tokens=3,
+            topk=2,
+            _reported_prediction_scoring=False,
         )
         original = predict(manager, 0, hidden)
         torch.testing.assert_close(original, tuple(hidden.softmax(dim=-1).topk(2)))
@@ -411,20 +417,49 @@ class ParallelIntegration(unittest.TestCase):
             prefix += ["publish", "main_join"] if index else ["old_map_d2h", "publish"]
             self.assertEqual(log, prefix + ["compute_hits", "wait", "final_map_h2d"])
 
-        instance.hit_prefix4 = True
-        demand.next_slot = 3
-        demand.wait_hit_prefix = lambda stream, slot, mapping: log.append(f"prefix_{slot}")
-        for index in (1, 0):
-            log.clear()
-            instance.update_parallel(
-                index,
-                Buffer("ids"),
-                Buffer("scores"),
-                Buffer("final_map_h2d"),
-                before_weight_wait=lambda: log.append("compute_hits"),
-            )
-            join = ["main_join", "prefix_3"] if index else []
-            self.assertEqual(log[log.index("publish") :], ["publish", *join, "compute_hits", "wait", "final_map_h2d"])
+        for instance.hit_prefix4, instance.hit_tail2 in ((True, False), (False, True)):
+            demand.next_slot = 3
+            demand.wait_hit_prefix = lambda stream, slot, mapping: log.append(f"prefix_{slot}")
+            for index in (1, 0):
+                log.clear()
+                instance.update_parallel(
+                    index,
+                    Buffer("ids"),
+                    Buffer("scores"),
+                    Buffer("final_map_h2d"),
+                    before_weight_wait=lambda: log.append("compute_hits"),
+                )
+                join = ["main_join", "prefix_3"] if index else []
+                self.assertEqual(
+                    log[log.index("publish") :], ["publish", *join, "compute_hits", "wait", "final_map_h2d"]
+                )
+
+    def test_tail2_checks_all_prefix_fields_and_exposed_work(self):
+        from analyze_native_hit_overlap import HitTimeline, prefix_size, prefix_summary
+
+        self.assertEqual([prefix_size(n, tail2=True) for n in (0, 1, 2, 3, 6, 7, 8, 16)], [0, 0, 0, 1, 4, 5, 6, 14])
+        self.assertEqual(prefix_size(8), 4)
+        timeline = HitTimeline(prefix=True)
+        for ts, name, dur in (
+            (1, "host_sync_publish", 1),
+            (3, "host_sync_wait", 24),
+            (28, "gmm", 1),
+            (30, "gmm", 1),
+            (32, "host_sync_wait", 5),
+            (40, "gmm", 1),
+            (43, "gmm", 1),
+        ):
+            timeline.observe("main", name, {"ts": ts, "dur": dur})
+        pair = dict(demand_call=4, shifted=6, demand_loaded=list(range(8)))
+        batches = {4: [(i, i + 1, 0) for i in range(3, 35)]}
+        result = prefix_summary([pair], timeline, batches, tail2=True)
+        self.assertIn("HIT_SPLIT 实际按需加载超过6个", result)
+        self.assertIn("发布结束至第二轮结束 42.000", result)
+        self.assertIn("搬运仍未结束 1/1", result)
+        with self.assertRaisesRegex(ValueError, "plan"):
+            prefix_summary([pair], timeline, batches)
+        with self.assertRaisesRegex(ValueError, "last prefix"):
+            prefix_summary([pair], timeline, {4: [(i, i + 1, 0) for i in range(4, 36)]}, tail2=True)
 
     def test_prefix_wait_is_not_the_final_demand_wait(self):
         from analyze_native_hit_overlap import HitTimeline, prefix_summary, stage_summary
@@ -490,11 +525,12 @@ class ParallelIntegration(unittest.TestCase):
             "prefetch2_sum_combo_hits",
             "parallel2_sum_combo_hits",
             "parallel2_multi_prefix4_combo_hits",
+            "parallel2_multi_tail2_combo_hits",
         )
         work, routes = contrasts(groups)
         self.assertIn((groups[0], groups[1]), routes)
         self.assertNotIn((groups[0], groups[1]), work)
-        for indices in ((1, 2), (3, 4), (1, 3), (2, 4), (2, 5)):
+        for indices in ((1, 2), (3, 4), (1, 3), (2, 4), (2, 5), (2, 6), (5, 6)):
             comparison = tuple(groups[i] for i in indices)
             self.assertIn(comparison, work)
             self.assertIn(comparison, routes)
@@ -534,7 +570,8 @@ class ParallelIntegration(unittest.TestCase):
             ]
             log = "".join(f"[MOE-NATIVE] {m}\n" for m in markers)
             self.assertEqual(cfg.get("native_hit_prefix4", False), "prefix4" in name)
-            if "prefix4" in name:
+            self.assertEqual(cfg.get("native_hit_tail2", False), "tail2" in name)
+            if "prefix4" in name or "tail2" in name:
                 with self.assertRaisesRegex(RuntimeError, "prefix"):
                     verify_parallel_trial(trial, log)
                 for bad in (
@@ -542,10 +579,13 @@ class ParallelIntegration(unittest.TestCase):
                     {"expert_prefetch_num": 3},
                     {"native_parallel_reuse_plan": True},
                     {"native_hit_prefix4": 1},
+                    {"native_hit_tail2": 1},
+                    {"native_hit_prefix4": True, "native_hit_tail2": True},
                 ):
                     with self.assertRaisesRegex(ValueError, "prefix4"):
                         runtime.validate_native_update_config({**cfg, **bad})
-                log += "[MOE-NATIVE] HIT_PREFIX4_CAPTURED\n"
+                marker = "HIT_TAIL2" if "tail2" in name else "HIT_PREFIX4"
+                log += f"[MOE-NATIVE] {marker}_CAPTURED\n"
             extra = "[MOE-NATIVE] SUM_PREFETCH_SCORES_CAPTURED\n"
             verify_parallel_trial(trial, log + (extra if summed else ""))
             with self.assertRaisesRegex(RuntimeError, "ranking"):

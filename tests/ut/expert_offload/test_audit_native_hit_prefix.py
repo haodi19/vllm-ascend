@@ -108,3 +108,12 @@ def test_gap_means_use_common_weights(capsys):
     assert "Δ间隙=+20.000 Δ分界=+5.000 Δ其余=+15.000" in capsys.readouterr().out
     with pytest.raises(ValueError, match="no common"):
         audit.compare_gaps({a: [short]}, {b: [long]})
+
+
+def test_tail2_common_groups(capsys):
+    row = (1.0,) * len(audit.COLUMNS)
+    samples = {(1, 3, "1,2,3", "1,2,3"): [row], (2, 3, "0,1,2,3,4,5,6", "0,1,2,3,4,5,6"): [row]}
+    audit.compare(samples, samples, tail2=True)
+    report = capsys.readouterr().out
+    assert "策略相同（按需1至6个） 共同权重=1" in report
+    assert "改变策略（按需超过6个） 共同权重=1" in report

@@ -5,9 +5,9 @@ from collections import defaultdict
 from decimal import Decimal
 from statistics import fmean
 
-from analyze_native_pair_process import PREFIX_TRIAL
+from analyze_native_pair_process import PREFIX_TRIALS, TAIL2_TRIAL
 from analyze_native_parallel_gain import read_pairs
-from check_moe_cover_window import stage_costs, tail_index
+from check_moe_cover_window import TAIL_RESERVE, stage_costs, tail_index
 from diagnose_mte_wait_timeline import HANDSHAKE
 from diagnose_native_long_bubbles import interval
 from diagnose_native_synchronize import Activity
@@ -157,11 +157,19 @@ def stage_summary(timeline):
     )
 
 
-def prefix_summary(pairs, timeline, batches):
+PREFIX_CAP = 4
+
+
+def prefix_size(n, *, tail2=False):
+    available = max(0, n - TAIL_RESERVE)
+    return available if tail2 else min(PREFIX_CAP, available)
+
+
+def prefix_summary(pairs, timeline, batches, *, tail2=False):
     """Verify the actual demand plan and the device-side prefix barrier separately."""
     moved = []
     for pair in pairs:
-        count = min(4, max(0, len(pair["demand_loaded"]) - 2))
+        count = prefix_size(len(pair["demand_loaded"]), tail2=tail2)
         if pair.get("shifted") != count:
             raise ValueError("missing or inconsistent native prefix plan")
         moved.append(count)
@@ -171,6 +179,9 @@ def prefix_summary(pairs, timeline, batches):
         raise ValueError(f"incomplete prefix wait evidence: {len(waits)}/{len(pairs)}")
     # Check actual visibility, including the last scale copy, on the device clock.
     verified = 0
+    slack = []
+    costs = defaultdict(list)
+    tails = tail_index(timeline.tasks)
     for pair, count in zip(pairs, moved):
         if not count:
             continue
@@ -178,23 +189,45 @@ def prefix_summary(pairs, timeline, batches):
         if len(rows) != PARTS * len(pair["demand_loaded"]):
             raise ValueError("prefix demand copy count mismatch")
         match = [
-            (s, a)
-            for s, _, a, end, _ in windows
-            if s <= rows[0][0] and rows[-1][1] <= end and (s, a) in timeline.prefix_waits
+            window
+            for window in windows
+            if window[0] <= rows[0][0] and rows[-1][1] <= window[3] and (window[0], window[2]) in timeline.prefix_waits
         ]
         if len(match) != 1:
             continue
-        if rows[count * PARTS - 1][1] > timeline.prefix_waits[match[0]][1]:
+        start, _, final_wait, end, _ = match[0]
+        if rows[count * PARTS - 1][1] > timeline.prefix_waits[(start, final_wait)][1]:
             raise ValueError("prefix wait returned before the last prefix field completed")
+        changed = len(pair["demand_loaded"]) > PREFIX_CAP + TAIL_RESERVE
+        if changed:
+            slack.append(float(rows[-1][1] - final_wait))
+        cost = stage_costs(match[0], tails)
+        if cost is not None:
+            costs[changed].append((*cost, float(end - start) + cost[2]))
         verified += 1
     eligible = sum(n > 0 for n in moved)
     if verified != eligible:
         raise ValueError(f"unmatched prefix readiness: {verified}/{eligible}")
     duration = sum(b - a for a, b in waits) / len(waits)
+    detail = ""
+    if slack:
+        detail = (
+            f"HIT_TAIL 按需加载超过 {PREFIX_CAP + TAIL_RESERVE} 个的样本，"
+            f"进入最终等待时按需搬运仍未结束 {sum(t > 0 for t in slack)}/{len(slack)}，"
+            f"末笔拷贝结束减最终等待入口均值 {fmean(slack):.3f} μs。\n"
+        )
+    for changed, group in sorted(costs.items()):
+        first, second, post, span = map(fmean, zip(*group))
+        label = "超过6" if changed else "3至6"
+        detail += (
+            f"HIT_SPLIT 实际按需加载{label}个，完整双阶段 n={len(group)}，均值 μs，"
+            f"首轮 GMM {first:.3f}，第二轮 GMM {second:.3f}，最终等待返回至第二轮结束 {post:.3f}，"
+            f"发布结束至第二轮结束 {span:.3f}。各组独立统计。\n"
+        )
     return (
         f"HIT_PREFIX 前移 {sum(moved)} 个专家，涉及 {eligible}/{len(pairs)} 对，"
         f"前移权重就绪时序核对 {verified}/{eligible}，首轮前等待均值 {duration:.3f} μs。"
-        "前移专家仍计入按需加载，缓存命中口径不变。\n"
+        f"前移专家仍计入按需加载，缓存命中口径不变。\n{detail}"
     )
 
 
@@ -202,7 +235,8 @@ def report(folder):
     pairs = read_pairs(folder, cache_only=True)["pairs"]
     if not pairs:
         raise ValueError("no paired Decode calls")
-    timeline = HitTimeline(prefix=folder.name == f"parallel2_{PREFIX_TRIAL}")
+    trial = folder.name.removeprefix("parallel2_")
+    timeline = HitTimeline(prefix=trial in PREFIX_TRIALS)
     batches = {}
     read_model_rows(
         folder, serial=not folder.name.startswith("parallel"), by_call=batches, observe_device=timeline.observe
@@ -222,7 +256,7 @@ def report(folder):
         count += int(common > 0)
         shared += common
         total += sum((b - a for a, b, _ in rows), Decimal(0))
-    prefix = prefix_summary(pairs, timeline, batches) if timeline.prefix else ""
+    prefix = prefix_summary(pairs, timeline, batches, tail2=trial == TAIL2_TRIAL) if timeline.prefix else ""
     fraction = f"{shared / total:.2%}" if total else "无按需搬运"
     following = (
         f"wait 结束至下一笔 GMM 开始 {metrics['after']:.3f}，publish 结束至该 GMM 开始 {metrics['total']:.3f}"

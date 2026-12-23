@@ -97,21 +97,21 @@ def validate_native_update_config(config):
     ):
         raise ValueError("native_parallel_demand requires native FATE prefetch without input-quant overlap")
     prefix4 = config.get("native_hit_prefix4", False)
-    if type(prefix4) is not bool or (
-        prefix4
-        and (
-            not completed_fastpath
-            or not hits
-            or not config.get("native_hit_prepare_merge")
-            or not config.get("native_hit_early_prediction")
-            or config.get("expert_prefetch_num") != 2
-            or config.get("expert_prefetch_tokens") != 3
-            or config.get("native_prefetch_extra_layers")
-            or any((reuse_plan, stage_copy, ordered, vote, router_scores, sum_scores))
-            or completion != "stream_sync"
-        )
+    tail2 = config.get("native_hit_tail2", False)
+    if type(prefix4) is not bool or type(tail2) is not bool or (prefix4 and tail2):
+        raise ValueError("native_hit_prefix4 and native_hit_tail2 must be mutually exclusive booleans")
+    if (prefix4 or tail2) and (
+        not completed_fastpath
+        or not hits
+        or not config.get("native_hit_prepare_merge")
+        or not config.get("native_hit_early_prediction")
+        or config.get("expert_prefetch_num") != 2
+        or config.get("expert_prefetch_tokens") != 3
+        or config.get("native_prefetch_extra_layers")
+        or any((reuse_plan, stage_copy, ordered, vote, router_scores, sum_scores))
+        or completion != "stream_sync"
     ):
-        raise ValueError("native_hit_prefix4 requires the parallel2_multi_combo_hits configuration")
+        raise ValueError("native_hit_prefix4 or native_hit_tail2 requires the parallel2_multi_combo_hits configuration")
     extra = config.get("native_prefetch_extra_layers")
     fence = config.get("native_parallel_layer_fence", "off")
     if fence not in ("off", "full", "weights") or (
@@ -299,6 +299,7 @@ class NativeUpdateRuntime:
         self.parallel_demand = getattr(manager.offload_config, "native_parallel_demand", False)
         self.early_prediction = getattr(manager.offload_config, "native_hit_early_prediction", False)
         self.hit_prefix4 = getattr(manager.offload_config, "native_hit_prefix4", False)
+        self.hit_tail2 = getattr(manager.offload_config, "native_hit_tail2", False)
         self.completed_fastpath = getattr(manager.offload_config, "native_parallel_completed_fastpath", False)
         if self.completed_fastpath and not hasattr(
             getattr(self.native, "NativeParallelState", None), "completed_fastpath"
@@ -685,7 +686,9 @@ class NativeUpdateRuntime:
             if done is not None:
                 stream.wait_event(done)
         else:
-            prefix = paired_task is not None and getattr(self, "hit_prefix4", False)
+            prefix = paired_task is not None and (
+                getattr(self, "hit_prefix4", False) or getattr(self, "hit_tail2", False)
+            )
             prefix_slot = demand.next_slot if prefix else None
 
             def compute_hits():

@@ -35,6 +35,7 @@ from analyze_native_pair_process import (
     MULTI_HIT_TRIALS,
     PREFIX_TRIAL,
     SUM_HIT_TRIALS,
+    TAIL2_TRIAL,
 )
 from moe_host_affinity import read_host_affinity, resolve_host_cpus
 from moe_host_memory import (
@@ -447,6 +448,8 @@ def base_trial(trial):
 
 
 def verify_parallel_trial(trial, service_log):
+    if ("[MOE-NATIVE] HIT_TAIL2_CAPTURED" in service_log) != (trial == TAIL2_TRIAL):
+        raise RuntimeError("demand tail2 prefix capture does not match selected trial")
     if ("[MOE-NATIVE] HIT_PREFIX4_CAPTURED" in service_log) != (trial == PREFIX_TRIAL):
         raise RuntimeError("demand prefix capture does not match selected trial")
     marker = "[MOE-NATIVE] PREFETCH_EXTRA_LAYERS="
@@ -569,6 +572,8 @@ def service_command(
         offload["native_overlap_hits"] = True
         if parallel_trial == PREFIX_TRIAL:
             offload["native_hit_prefix4"] = True
+        elif parallel_trial == TAIL2_TRIAL:
+            offload["native_hit_tail2"] = True
         if parallel_trial in SUM_HIT_TRIALS:
             offload["native_prefetch_sum_scores"] = True
         parallel_trial = base_trial(parallel_trial)
@@ -871,6 +876,7 @@ def main():
                     *(["--reuse-plan"] if args.parallel_trial in ("lean", "both") else []),
                     *(["--vote"] if args.parallel_trial == "vote" else []),
                     *(["--hit-prefix4"] if args.parallel_trial == PREFIX_TRIAL else []),
+                    *(["--hit-tail2"] if args.parallel_trial == TAIL2_TRIAL else []),
                     *(["--device-ordered"] if args.parallel_trial in (*EVENT_TRIALS, *LAYER_FENCES) else []),
                     *(["--scale-tail"] if LAYER_FENCES.get(args.parallel_trial) == "weights" else []),
                     *(["--stage-copy"] if args.parallel_trial in STAGED_TRIALS else []),

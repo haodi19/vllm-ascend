@@ -12,8 +12,8 @@ from statistics import fmean, stdev
 
 from analyze_callback_gaps import events, fields
 from analyze_native_dma_overlap import calibration
-from analyze_native_hit_overlap import HitTimeline, stage_summary
-from analyze_native_pair_process import PREFIX_TRIAL
+from analyze_native_hit_overlap import PREFIX_CAP, HitTimeline, prefix_size, stage_summary
+from analyze_native_pair_process import PREFIX_TRIAL, TAIL2_TRIAL
 from check_moe_cover_window import TAIL_RESERVE, stage_costs, tail_index
 from diagnose_native_long_bubbles import interval
 from export_moe_aligned_profile import aligned_trace_path
@@ -33,6 +33,8 @@ COLUMNS = (
     "第一轮GMM",
     "第二轮GMM",
     "最终等待",
+    "末次按需拷贝结束减最终等待入口",
+    "进入最终等待时按需拷贝未结束占比（%）",
     "前移就绪等待",
 )
 
@@ -51,12 +53,7 @@ def timing(folder):
     return signatures
 
 
-PREFIX_CAP = 4
 TOP_GAPS = 5
-
-
-def prefix_size(n):
-    return min(PREFIX_CAP, max(0, n - TAIL_RESERVE))
 
 
 @dataclass(frozen=True)
@@ -226,11 +223,13 @@ def measure(window, cost, ready, batch):
         first,
         second,
         float(end - wait),
+        float(batch[-1][1] - wait),
+        100.0 if batch[-1][1] > wait else 0.0,
         float(ready[1] - ready[0]) if ready else 0.0,
     )
 
 
-def samples(timeline, lane, records, margin, *, gaps=None, signals=()):
+def samples(timeline, lane, records, margin, *, gaps=None, signals=(), tail2=False):
     windows = sorted(timeline.hit_windows())
     tails = tail_index(timeline.tasks)
     starts = [a for a, _ in lane]
@@ -282,7 +281,7 @@ def samples(timeline, lane, records, margin, *, gaps=None, signals=()):
         if meta["call"] in used:
             raise ValueError("ambiguous device association")
         used.add(meta["call"])
-        k = prefix_size(n) if ready else 0
+        k = prefix_size(n, tail2=tail2) if ready else 0
         if int(meta.get("shifted", -1 if ready else 0)) != k:
             raise ValueError("prefix count disagrees with demand loads")
         if k and batch[k * PARTS - 1][1] > ready[1]:
@@ -296,15 +295,18 @@ def samples(timeline, lane, records, margin, *, gaps=None, signals=()):
     return selected
 
 
-def compare(before, after):
+def compare(before, after, *, tail2=False):
     groups = defaultdict(list)
     for key in before.keys() & after.keys():
         left, right = before[key], after[key]
         n = len(key[-1].split(","))
-        moved = prefix_size(n)
         entry = (min(len(left), len(right)), [fmean(x) for x in zip(*left)], [fmean(x) for x in zip(*right)])
         groups["全部"].append(entry)
-        groups[f"前移{moved}"].append(entry)
+        if tail2:
+            label = "改变策略（按需超过6个）" if n > PREFIX_CAP + TAIL_RESERVE else "策略相同（按需1至6个）"
+            groups[label].append(entry)
+        else:
+            groups[f"前移{prefix_size(n)}"].append(entry)
     if not groups:
         raise ValueError("no common demand strata")
     for label, rows in sorted(groups.items()):
@@ -319,9 +321,12 @@ def compare(before, after):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path, nargs="?", default=Path("bench_results/native_hit_prefix_01"))
-    parser.add_argument("--gaps", action="store_true", help="只看按需拷贝间隙分布及前移就绪信号位置")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--tail2", action="store_true", help="比较前移上限4与动态保留2个专家，按策略是否变化分组")
+    modes.add_argument("--gaps", action="store_true", help="只看按需拷贝间隙分布及前移就绪信号位置")
     args = parser.parse_args()
-    folders = [args.root / "token128" / name for name in GROUPS]
+    groups = (GROUPS[1], f"parallel2_{TAIL2_TRIAL}") if args.tail2 else GROUPS
+    folders = [args.root / "token128" / name for name in groups]
     print("仅离线诊断，不修复或验收残缺采集。HIT_STAGES 为设备可识别窗口，含未配对。")
     signatures = [timing(folder) for folder in folders]
     if signatures[0] != signatures[1]:
@@ -332,20 +337,20 @@ def main():
         _, margin, pids = calibration(trace)
         print("READ", trace, flush=True)
         signals = [] if args.gaps else None
-        data = scan(events(trace, parse_float=Decimal), pids, folder.name == GROUPS[1], signals=signals)
+        data = scan(events(trace, parse_float=Decimal), pids, folder.name != GROUPS[0], signals=signals)
         if args.gaps:
             gaps = defaultdict(list)
             samples(*data, margin, gaps=gaps, signals=signals)
             results.append(gaps)
         else:
-            results.append(samples(*data, margin))
+            results.append(samples(*data, margin, tail2=folder.name == f"parallel2_{TAIL2_TRIAL}"))
         del data
     print("单位 μs。非零按需按层、行数、需求及按需加载 ID 分层，以较小样本数加权。未控制预取 ID 和机器状态。")
     if args.gaps:
         compare_gaps(*results)
         return
     print("前五项之和为发布结束到第二轮结束，其后为辅助指标，不能重复相加。")
-    compare(*results)
+    compare(*results, tail2=args.tail2)
 
 
 if __name__ == "__main__":
