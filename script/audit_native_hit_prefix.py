@@ -8,7 +8,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
-from statistics import fmean, stdev
+from statistics import fmean, median, stdev
 
 from analyze_callback_gaps import events, fields
 from analyze_native_dma_overlap import calibration
@@ -229,7 +229,64 @@ def measure(window, cost, ready, batch):
     )
 
 
-def samples(timeline, lane, records, margin, *, gaps=None, signals=(), tail2=False):
+# Marginal GMM time measured across the two prefix trials, not a hardware constant.
+MARGINAL_GMM_US = 10.9
+NOTIFY_DELAYS_US = (0, 2, 5, 10)
+TAIL2_GROUP = f"parallel2_{TAIL2_TRIAL}"
+
+
+@dataclass(frozen=True)
+class TailWindow:
+    loads: int
+    slack: float
+    penultimate_after_ready: float
+    last_span: float
+
+    def estimate(self, delay):
+        """Keep the DMA timeline fixed and charge only newly exposed work."""
+        later = max(0.0, self.penultimate_after_ready + delay)
+        remaining = self.slack - later - MARGINAL_GMM_US
+        extra = max(0.0, -remaining) - max(0.0, -self.slack)
+        return remaining, MARGINAL_GMM_US - extra
+
+
+def tail_window(ready, wait, batch):
+    """The movable expert is ready only after its final scale field."""
+    if not ready or len(batch) < 2 * PARTS or len(batch) % PARTS:
+        raise ValueError("need two complete experts and the original prefix wait")
+    penultimate = batch[-PARTS - 1][1]
+    last = batch[-1][1]
+    return TailWindow(len(batch) // PARTS, float(last - wait), float(penultimate - ready[1]), float(last - penultimate))
+
+
+def screen_tail1(windows):
+    if not windows:
+        raise ValueError("no eligible tail2 samples")
+    print("TAIL1_SCREEN 仅估算多前移一个专家。M 为实际按需加载数，M<2 保持原样，不计入下表。单位 μs。")
+    print("沿用 tail2 设备时间线，倒数第二个专家末段完成后加假设通知延迟，首轮不早于原就绪返回。")
+    print(f"首轮增加、第二轮减少各 {MARGINAL_GMM_US}。净节省=第二轮缩短量−相对原样本新增的搬运后计算。")
+    print("不模拟搬运变化、最终同步返回和跨层影响。正数表示预计缩短，不能折算为正式 Decode 收益。")
+    print("范围 | n | 通知延迟 | 末个专家跨度均值 | 原余量均值 | 新余量中位数 | 完全掩盖 | 净节省为正 | 净节省均值")
+    groups = {
+        "全部": windows,
+        "M=2": [w for w in windows if w.loads == 2],
+        "M=3~6": [w for w in windows if 3 <= w.loads <= PREFIX_CAP + TAIL_RESERVE],
+        "M>6": [w for w in windows if w.loads > PREFIX_CAP + TAIL_RESERVE],
+    }
+    for label, rows in groups.items():
+        if not rows:
+            continue
+        n = len(rows)
+        for delay in NOTIFY_DELAYS_US:
+            remaining, gains = zip(*(w.estimate(delay) for w in rows))
+            print(
+                f"{label} | {n} | {delay} | {fmean(w.last_span for w in rows):.2f} | "
+                f"{fmean(w.slack for w in rows):.2f} | {median(remaining):+.2f} | "
+                f"{sum(r >= 0 for r in remaining) / n:.1%} | {sum(g > 0 for g in gains) / n:.1%} | {fmean(gains):+.2f}"
+            )
+
+
+def samples(timeline, lane, records, margin, *, gaps=None, signals=(), tail2=False, screen=None):
     windows = sorted(timeline.hit_windows())
     tails = tail_index(timeline.tasks)
     starts = [a for a, _ in lane]
@@ -286,6 +343,10 @@ def samples(timeline, lane, records, margin, *, gaps=None, signals=(), tail2=Fal
             raise ValueError("prefix count disagrees with demand loads")
         if k and batch[k * PARTS - 1][1] > ready[1]:
             raise ValueError("prefix wait released before last required field")
+        if screen is not None and n >= 2:
+            if not tail2:
+                raise ValueError("tail1 screening requires tail2")
+            screen.append(tail_window(ready, wait, batch))
         shifted += k
         key = (int(meta["layer"]), int(meta["rows"]), meta["requested"], meta["loaded"])
         selected[key].append(measure(window, cost, ready, batch))
@@ -322,12 +383,24 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path, nargs="?", default=Path("bench_results/native_hit_prefix_01"))
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--screen-tail1", action="store_true", help="只读 tail2 设备时间线，估算多前移一个专家")
     modes.add_argument("--tail2", action="store_true", help="比较前移上限4与动态保留2个专家，按策略是否变化分组")
     modes.add_argument("--gaps", action="store_true", help="只看按需拷贝间隙分布及前移就绪信号位置")
     args = parser.parse_args()
     groups = (GROUPS[1], f"parallel2_{TAIL2_TRIAL}") if args.tail2 else GROUPS
     folders = [args.root / "token128" / name for name in groups]
     print("仅离线诊断，不修复或验收残缺采集。HIT_STAGES 为设备可识别窗口，含未配对。")
+    if args.screen_tail1:
+        folder = args.root / "token128" / TAIL2_GROUP
+        timing(folder)
+        trace = aligned_trace_path(one_trace(folder / "profile"))
+        _, margin, pids = calibration(trace)
+        print("READ", trace, flush=True)
+        windows = []
+        data = scan(events(trace, parse_float=Decimal), pids, True)
+        samples(*data, margin, tail2=True, screen=windows)
+        screen_tail1(windows)
+        return
     signatures = [timing(folder) for folder in folders]
     if signatures[0] != signatures[1]:
         raise ValueError("timed request signatures differ")

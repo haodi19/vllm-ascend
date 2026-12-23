@@ -117,3 +117,26 @@ def test_tail2_common_groups(capsys):
     report = capsys.readouterr().out
     assert "策略相同（按需1至6个） 共同权重=1" in report
     assert "改变策略（按需超过6个） 共同权重=1" in report
+
+
+def test_tail_screen_uses_penultimate_final_field(capsys):
+    data = audit.scan(capture(True), {"3"}, True)
+    windows = []
+    audit.samples(*data, 1, tail2=True, screen=windows)
+    # Ready returns at 12, penultimate scale at 19, last scale at 27, wait starts at 30.
+    assert windows == [audit.TailWindow(3, -3, 7, 8)]
+    assert windows[0].estimate(2) == pytest.approx((-22.9, -9))
+    audit.screen_tail1(windows)
+    assert "M=3~6 | 1" in capsys.readouterr().out
+    with pytest.raises(ValueError, match="requires tail2"):
+        audit.samples(*data, 1, screen=[])
+
+
+def test_tail_screen_overlap_and_late_ready():
+    assert audit.TailWindow(8, 250, 200, 249).estimate(2) == pytest.approx((37.1, 10.9))
+    assert audit.TailWindow(7, 220, 212, 249).estimate(2) == pytest.approx((-4.9, 6))
+    assert audit.TailWindow(2, 50, -30, 248).estimate(5) == pytest.approx((39.1, 10.9))
+    with pytest.raises(ValueError, match="two complete"):
+        audit.tail_window((0, 1), 2, [(0, 1)] * 7)
+    with pytest.raises(ValueError, match="no eligible"):
+        audit.screen_tail1([])
