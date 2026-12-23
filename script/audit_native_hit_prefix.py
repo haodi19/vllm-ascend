@@ -1,0 +1,236 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Read calibrated Decode captures without accepting or reconstructing incomplete Host profiles."""
+
+import argparse
+import json
+from bisect import bisect_left
+from collections import Counter, defaultdict
+from decimal import Decimal
+from pathlib import Path
+from statistics import fmean, stdev
+
+from analyze_callback_gaps import events, fields
+from analyze_native_dma_overlap import calibration
+from analyze_native_hit_overlap import HitTimeline, stage_summary
+from analyze_native_pair_process import PREFIX_TRIAL
+from check_moe_cover_window import TAIL_RESERVE, stage_costs, tail_index
+from diagnose_native_long_bubbles import interval
+from export_moe_aligned_profile import aligned_trace_path
+from measure_native_h2d_overlap import EXPERT_BYTES, PARTS, one_trace
+from verify_memcpy_gaps import select_loading_track
+
+GROUPS = ("parallel2_multi_combo_hits", f"parallel2_{PREFIX_TRIAL}")
+STAGES = ("host_callback", "load_submit", "synchronize", "expert_load_evidence", "parallel_execution")
+COLUMNS = (
+    "首拷贝前",
+    "按需拷贝占用",
+    "拷贝间隙",
+    "末拷贝至最终等待返回",
+    "第二轮含准备",
+    "总过程",
+    "首轮开始前",
+    "第一轮GMM",
+    "第二轮GMM",
+    "最终等待",
+    "前移就绪等待",
+)
+
+
+def timing(folder):
+    record = json.loads((folder / "native/timing_result.json").read_text(encoding="utf-8"))
+    samples = record["stream_samples"]
+    values = [s["decode_us"] / 1000 for s in samples]
+    half = len(values) // 2
+    signatures = [(s["digest"], s["usage"]) for s in samples]
+    print(
+        f"{folder.name} NPU={record.get('physical_npu')} n={len(values)} Decode ms "
+        f"均值/标准差={fmean(values):.3f}/{stdev(values):.3f} "
+        f"前后半={fmean(values[:half]):.3f}/{fmean(values[half:]):.3f}"
+    )
+    return signatures
+
+
+def scan(items, pids, prefix):
+    timeline = HitTimeline(prefix=prefix)
+    names, markers, callbacks = {}, [], []
+    copies, records = defaultdict(list), defaultdict(dict)
+    for e in items:
+        key = str(e.get("pid")), str(e.get("tid"))
+        name = str(e.get("name", ""))
+        if e.get("ph") == "M" and name == "thread_name":
+            value = e["args"]["name"]
+            if names.setdefault(key, value) != value:
+                raise ValueError("conflicting stream names")
+        if e.get("ph") != "X":
+            continue
+        if key[0] in pids:
+            timeline.observe(key, name, e)
+            if "MEMCPY_ASYNC" in name.upper():
+                copies[key].append(interval(e))
+        elif name.startswith("moe_offload/"):
+            stage = name.split("|", 1)[0].split("/")[-1]
+            if stage == "loading_stream":
+                meta = fields(e)
+                if meta.get("role") == "demand":
+                    markers.append(dict(pid=key[0], **meta))
+            elif stage in STAGES:
+                meta = fields(e)
+                identity = key[0], int(meta["call"])
+                if stage in records[identity]:
+                    raise ValueError(f"duplicate {stage} {identity}")
+                records[identity][stage] = (meta, key[1], *interval(e))
+                if stage == "host_callback":
+                    callbacks.append(dict(pid=key[0]))
+    print(stage_summary(timeline).strip(), flush=True)
+    calls = sorted(call for (_, call), stages in records.items() if "host_callback" in stages)
+    if calls:
+        gaps = sorted(set(range(1, max(calls) + 1)) - set(calls))
+        print(f"回调编号 {calls[0]}..{calls[-1]} 范围内及开头缺失 {len(gaps)}，前20个={gaps[:20]}，尾部另核对")
+
+    absent = sorted(call for (_, call), stages in records.items() if "host_callback" not in stages)
+    print(
+        "HOST_AUDIT",
+        dict(Counter(stage for stages in records.values() for stage in stages)),
+        "有内部标记但缺外层回调的编号",
+        absent[:20],
+        flush=True,
+    )
+    counts = Counter({key: len(rows) for key, rows in copies.items()})
+    selected = select_loading_track(counts, names, callbacks, markers, "auto")
+    lane = sorted(copies[selected])
+    if any(a >= b for a, b in lane) or any(x[1] > y[0] for x, y in zip(lane, lane[1:])):
+        raise ValueError("invalid demand stream")
+    return timeline, lane, records
+
+
+def measure(window, cost, ready, batch):
+    start, spans, wait, end, _ = window
+    first, second, post = cost
+    head = float(batch[0][0] - start)
+    busy = float(sum(b - a for a, b in batch))
+    gap = float(batch[-1][1] - batch[0][0]) - busy
+    tail = float(end - batch[-1][1])
+    total = float(end - start) + post
+    return (
+        head,
+        busy,
+        gap,
+        tail,
+        post,
+        total,
+        float(spans[0][0] - start),
+        first,
+        second,
+        float(end - wait),
+        float(ready[1] - ready[0]) if ready else 0.0,
+    )
+
+
+def samples(timeline, lane, records, margin):
+    windows = sorted(timeline.hit_windows())
+    tails = tail_index(timeline.tasks)
+    starts = [a for a, _ in lane]
+    ends = [b for _, b in lane]
+    selected, skipped = defaultdict(list), Counter()
+    candidates = defaultdict(list)
+    for stages in records.values():
+        if "parallel_execution" not in stages:
+            continue
+        if not all(s in stages for s in STAGES):
+            skipped["incomplete_host"] += 1
+            continue
+        identities = {(m["kind"], m["layer"], m["rows"], tid) for m, tid, _, _ in stages.values()}
+        if len(identities) != 1 or next(iter(identities))[0] != "reactive":
+            raise ValueError("inconsistent demand identity")
+        meta = stages["expert_load_evidence"][0]
+        ids = tuple(sorted(int(x) for x in meta["loaded"].split(",") if x))
+        n = len(ids)
+        if len(set(ids)) != n or int(meta["bytes"]) != n * EXPERT_BYTES:
+            raise ValueError("invalid expert bytes/IDs")
+        if not n:
+            skipped["zero"] += 1
+            continue
+        lo, hi = stages["load_submit"][2], stages["synchronize"][3]
+        candidates[n].append((lo - margin, hi + margin, meta))
+    used = set()
+    shifted = 0
+    for window in windows:
+        start, spans, wait, end, _ = window
+        ready = timeline.prefix_waits.get((start, wait))
+        if bool(ready) != timeline.prefix:
+            skipped["no_prefix_window"] += 1
+            continue
+        left, right = bisect_left(starts, start), bisect_left(starts, end)
+        if left == right:
+            skipped["empty_window"] += 1
+            continue
+        batch = lane[left:right]
+        cost = stage_costs(window, tails)
+        if cost is None or batch[-1][1] > end or (left and ends[left - 1] > start) or len(batch) % PARTS:
+            skipped["incomplete_device"] += 1
+            continue
+        n = len(batch) // PARTS
+        matches = [m for a, b, m in candidates[n] if a <= batch[0][0] and batch[-1][1] <= b]
+        if len(matches) != 1:
+            skipped["unmatched"] += 1
+            continue
+        meta = matches[0]
+        if meta["call"] in used:
+            raise ValueError("ambiguous device association")
+        used.add(meta["call"])
+        k = min(4, max(0, n - TAIL_RESERVE)) if ready else 0
+        if int(meta.get("shifted", -1 if ready else 0)) != k:
+            raise ValueError("prefix count disagrees with demand loads")
+        if k and batch[k * PARTS - 1][1] > ready[1]:
+            raise ValueError("prefix wait released before last required field")
+        shifted += k
+        key = (int(meta["layer"]), int(meta["rows"]), meta["requested"], meta["loaded"])
+        selected[key].append(measure(window, cost, ready, batch))
+    print(f"非零按需唯一匹配={len(used)} 核对前移专家={shifted} Host与设备分别排除={dict(skipped)}")
+    return selected
+
+
+def compare(before, after):
+    groups = defaultdict(list)
+    for key in before.keys() & after.keys():
+        left, right = before[key], after[key]
+        n = len(key[-1].split(","))
+        moved = min(4, max(0, n - TAIL_RESERVE))
+        entry = (min(len(left), len(right)), [fmean(x) for x in zip(*left)], [fmean(x) for x in zip(*right)])
+        groups["全部"].append(entry)
+        groups[f"前移{moved}"].append(entry)
+    if not groups:
+        raise ValueError("no common demand strata")
+    for label, rows in sorted(groups.items()):
+        weight = sum(w for w, _, _ in rows)
+        print(f"{label} 共同权重={weight}")
+        for i, title in enumerate(COLUMNS):
+            a = sum(w * x[i] for w, x, _ in rows) / weight
+            b = sum(w * y[i] for w, _, y in rows) / weight
+            print(f"  {title} {a:.3f} → {b:.3f} Δ{b - a:+.3f}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("root", type=Path, nargs="?", default=Path("bench_results/native_hit_prefix_01"))
+    args = parser.parse_args()
+    folders = [args.root / "token128" / name for name in GROUPS]
+    print("仅离线诊断，不修复或验收残缺采集。HIT_STAGES 为设备可识别窗口，含未配对。")
+    signatures = [timing(folder) for folder in folders]
+    if signatures[0] != signatures[1]:
+        raise ValueError("timed request signatures differ")
+    results = []
+    for folder in folders:
+        trace = aligned_trace_path(one_trace(folder / "profile"))
+        _, margin, pids = calibration(trace)
+        print("READ", trace, flush=True)
+        data = scan(events(trace, parse_float=Decimal), pids, folder.name == GROUPS[1])
+        results.append(samples(*data, margin))
+        del data
+    print("单位 μs。非零按需按层、行数、需求及按需加载 ID 分层，以较小样本数加权。未控制预取 ID 和机器状态。")
+    print("前五项之和为发布结束到第二轮结束，其后为辅助指标，不能重复相加。")
+    compare(*results)
+
+
+if __name__ == "__main__":
+    main()
