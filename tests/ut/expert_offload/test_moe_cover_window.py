@@ -1,8 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 import unittest
+from contextlib import redirect_stdout
 from decimal import Decimal
+from io import StringIO
 
-from script.check_moe_cover_window import cache_counts, window_stats
+from script.check_moe_cover_window import (
+    cache_counts,
+    matched_costs,
+    report_stages,
+    stage_costs,
+    tail_index,
+    window_stats,
+)
 
 
 class CoverWindowTest(unittest.TestCase):
@@ -43,3 +52,35 @@ class CoverWindowTest(unittest.TestCase):
         self.batches[2].pop()
         with self.assertRaises(ValueError):
             window_stats([self.pair], self.batches, self.windows, 4)
+
+    def test_second_stage_respects_track_and_next_publication(self):
+        window = (1, [(3, 6), (7, 9)], 10, 20, 22)
+        main = [(10, 20, "wait"), (22, 25, "gmm"), (27, 31, "gmm"), (34, 36, "publish"), (37, 38, "gmm")]
+        tasks = {1: main, 2: [(23, 24, "gmm")]}
+        self.assertEqual(stage_costs(window, tail_index(tasks)), (5.0, 7.0, 11.0))
+        self.assertIsNone(stage_costs(window, tail_index({1: main[:2]})))
+        self.assertIsNone(stage_costs(window, tail_index({1: main + [(32, 33, "gmm")]})))
+        self.assertIsNone(stage_costs(window, tail_index({1: main, 2: main})))
+        self.assertIsNone(stage_costs((*window[:-1], 23), tail_index(tasks)))
+
+    def test_same_layer_weighting(self):
+        groups = {
+            (1, 3, 10, 5): [(10, 12, 15)] * 3,
+            (1, 3, 10, 3): [(11, 10, 12)] * 2,
+            (2, 3, 10, 5): [(10, 14, 14)],
+            (2, 3, 10, 3): [(14, 12, 14)],
+            (1, 2, 10, 3): [(77, 88, 99)],
+            (2, 3, 11, 3): [(77, 88, 99)],
+        }
+        self.assertEqual(matched_costs(groups, 2), (3, [2.0, -2.0, -2.0]))
+        self.assertEqual(matched_costs(groups, 1), (0, None))
+
+    def test_adaptive_reserve_and_coverage_denominator(self):
+        pair = dict(self.pair, layer=1, demand_rows=3)
+        matched = [
+            (pair, self.windows[0], {1: 100, 2: -20}),
+            (dict(pair, demand_loaded=[3, 4]), self.windows[0], {1: 20}),
+        ]
+        with redirect_stdout(StringIO()) as output:
+            report_stages(matched, {})
+        self.assertIn("2 | 1 | 100.00% | 100.00% | 100.00% | 0.00%", output.getvalue())

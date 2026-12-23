@@ -8,11 +8,13 @@ This is a feasibility screen on recorded timings, not a speedup estimator.
 import argparse
 from collections import Counter, defaultdict
 from pathlib import Path
-from statistics import median
+from statistics import fmean, median
 
 DEFAULT_GROUP = Path("bench_results/native_hit_overlap_06/token128/parallel2_multi_combo_hits")
 PREFIXES = (1, 2, 3, 4)
 EXTRA_COST_US = (0, 50, 100, 200)
+GMMS_PER_STAGE = 2  # W13 and W2
+TAIL_RESERVE = 2
 
 
 def cache_counts(pairs):
@@ -39,7 +41,7 @@ def cache_counts(pairs):
     return counts
 
 
-def window_stats(pairs, batches, windows, parts):
+def window_stats(pairs, batches, windows, parts, *, matched=None):
     """Use only one-to-one device matches. No rank inferred from sorted expert IDs."""
     matches = defaultdict(list)
     counts = Counter()
@@ -72,17 +74,113 @@ def window_stats(pairs, batches, windows, parts):
             raise ValueError("prefetch copy count mismatch")
         if pf and pair["old_hits"] > 0 and start < pf[-1][1] <= first_gmm:
             counts["old_hit_window"] += 1
+        margins = {}
         for k in PREFIXES:
             if len(rows) <= parts * k:
                 continue  # Retain at least one expert for stage two.
             ready = rows[parts * k - 1][1]
             # Shift from first GMM through wait entry as one unit. Extra
             # dispatch, readiness publication and GMM growth consume this margin.
-            room[k].append(float(last - max(ready, first_gmm) - (wait_start - first_gmm)))
+            margins[k] = float(last - max(ready, first_gmm) - (wait_start - first_gmm))
+            room[k].append(margins[k])
+        if matched is not None:
+            matched.append((pair, windows[i], margins))
     return counts, room
 
 
-def report(folder):
+def tail_index(tasks):
+    """Keep stream boundaries and stop at the next handshake. Reject ambiguous wait timestamps."""
+    tails = defaultdict(list)
+    for track in tasks.values():
+        window = None
+        for start, end, kind in sorted(track):
+            if kind == "wait":
+                window = []
+                tails[start, end].append(window)
+            elif kind == "publish":
+                window = None
+            elif kind == "gmm" and window is not None:
+                window.append((start, end))
+    return tails
+
+
+def stage_costs(window, tails):
+    _, first, wait_start, wait_end, next_gmm = window
+    candidates = tails.get((wait_start, wait_end), [])
+    if len(candidates) != 1 or len(first) != GMMS_PER_STAGE or len(candidates[0]) != GMMS_PER_STAGE:
+        return None
+    second = candidates[0]
+    if second[0][0] != next_gmm or next_gmm < wait_end:
+        return None
+    for stage in (first, second):
+        if any(a >= b for a, b in stage) or stage[0][1] > stage[1][0]:
+            return None
+    return (
+        float(sum(b - a for a, b in first)),
+        float(sum(b - a for a, b in second)),
+        float(second[-1][1] - wait_end),
+    )
+
+
+def matched_costs(groups, k):
+    """Compare natural variation within layer, row count and demand cardinality."""
+    weight = 0
+    deltas = [0.0, 0.0, 0.0]
+    for (layer, rows, requested, missing), before in groups.items():
+        after = groups.get((layer, rows, requested, missing - k))
+        if not after:
+            continue
+        n = min(len(before), len(after))
+        weight += n
+        for i in range(len(deltas)):
+            deltas[i] += n * (fmean(x[i] for x in after) - fmean(x[i] for x in before))
+    return weight, [d / weight for d in deltas] if weight else None
+
+
+def report_stages(matched, tasks):
+    tails = tail_index(tasks)
+    groups = defaultdict(list)
+    by_count = defaultdict(list)
+    for pair, window, _ in matched:
+        costs = stage_costs(window, tails)
+        if costs is None or not pair.get("demand_rows"):
+            continue
+        m = len(pair["demand_loaded"])
+        groups[pair["layer"], pair["demand_rows"], len(pair["requested"]), m].append(costs)
+        by_count[m].append(costs)
+    n = sum(map(len, by_count.values()))
+    print(f"SECOND_STAGE 同流 wait 前后各两笔 GMM 且有行数记录={n}/{len(matched)}，其余排除。单位 μs")
+    print("按需专家数 | 对数 | 第一轮 GMM 均值 | 第二轮 GMM 均值 | 第二轮 GMM 中位数 | wait 返回至第二轮末笔结束均值")
+    for m, values in sorted(by_count.items()):
+        first, second, span = zip(*values)
+        print(
+            f"{m} | {len(values)} | {fmean(first):.2f} | {fmean(second):.2f} | {median(second):.2f} | {fmean(span):.2f}"
+        )
+    print("同层、同输入行数、同需求专家数，比较自然少加载 k 个的样本。组内按较小样本数加权，样本可复用。")
+    print("差值为少加载组减多加载组。未控制每个专家的路由行数、专家 ID 和同时发生的其他任务，不能视为实测前移收益。")
+    print("k | 共同权重 | Δ第一轮 GMM | Δ第二轮 GMM | Δwait 返回至第二轮末笔结束")
+    for k in PREFIXES:
+        weight, delta = matched_costs(groups, k)
+        if delta is not None:
+            print(f"{k} | {weight} | " + " | ".join(f"{value:+.2f}" for value in delta))
+        else:
+            print(f"{k} | 0 | — | — | —")
+    print("保留至少两个按需专家，k=min(上限,max(按需数−2,0))。下表分母仅为实际计划前移的对数。")
+    print("上限 | 前移对数 | " + " | ".join(f"增加 {x} μs 仍覆盖" for x in EXTRA_COST_US))
+    for cap in PREFIXES:
+        selected = []
+        for pair, _, margins in matched:
+            k = min(cap, len(pair["demand_loaded"]) - TAIL_RESERVE)
+            if k > 0:
+                selected.append(margins[k])
+        if selected:
+            print(
+                f"{cap} | {len(selected)} | "
+                + " | ".join(f"{sum(x >= cost for x in selected) / len(selected):.2%}" for cost in EXTRA_COST_US)
+            )
+
+
+def report(folder, *, second_stage=False):
     # Isolate the benchmark-specific trace readers from the pure analysis.
     from analyze_native_hit_overlap import PARTS, HitTimeline, read_model_rows, read_pairs
     from measure_native_h2d_overlap import EXPERT_BYTES
@@ -113,7 +211,8 @@ def report(folder):
     timeline = HitTimeline()
     batches = {}
     read_model_rows(folder, serial=folder.name.startswith("prefetch"), by_call=batches, observe_device=timeline.observe)
-    counts, room = window_stats(pairs, batches, list(timeline.hit_windows()), PARTS)
+    matched = [] if second_stage else None
+    counts, room = window_stats(pairs, batches, list(timeline.hit_windows()), PARTS, matched=matched)
     n = counts["matched"]
     print(f"设备唯一配对={n} 零按需加载={counts['zero']} 无法唯一匹配={counts['unmatched']}")
     if not n:
@@ -128,9 +227,13 @@ def report(folder):
             shares = [f"{sum(v >= x for v in values) / n:.1%}" for x in EXTRA_COST_US]
             print(f"{k} | {len(values)} | {median(values):.1f} | " + " | ".join(shares))
     print("仅筛查前移窗口。第二轮能缩短多少、下一层等待及实际性能仍需另验。")
+    if second_stage:
+        report_stages(matched, timeline.tasks)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", nargs="?", type=Path, default=DEFAULT_GROUP)
-    report(parser.parse_args().folder.resolve(strict=True))
+    parser.add_argument("--second-stage", action="store_true", help="Compare GMM durations by observed miss count")
+    args = parser.parse_args()
+    report(args.folder.resolve(strict=True), second_stage=args.second_stage)
