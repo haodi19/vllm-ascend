@@ -75,6 +75,63 @@ class GroupRecoveryTests(unittest.TestCase):
             self.assertEqual(self.run_group(), 0)
         child.assert_not_called()
 
+    def test_retest_has_no_profile_and_resumes_only_timing_runs(self):
+        import run_native_overlap_suite as suite
+
+        groups = ["parallel2_multi_tail2_next_event_combo_hits", "parallel2_multi_tail2_next_event_prep_combo_hits"]
+        argv = [
+            "suite",
+            "--npu",
+            "1",
+            "--output-root",
+            str(self.root),
+            "--tokens",
+            "128",
+            "--variant",
+            *groups,
+            "--retest",
+        ]
+
+        def child(command, **kwargs):
+            self.assertIn("--skip-profile", command)
+            path = Path(command[command.index("--output-dir") + 1])
+            data = path / "native"
+            data.mkdir(parents=True)
+            sample = dict(completion_tokens=128, digest="same", usage={"completion_tokens": 128})
+            metrics = dict(raw=dict(mean=1.0))
+            result = dict(
+                instrumentation=dict(mode="disabled_at_launch"),
+                stream_samples=[sample] * 20,
+                output_match=True,
+                timing=dict(decode_ms=metrics, tpot_ms=metrics),
+            )
+            (data / "timing_result.json").write_text(json.dumps(result), encoding="utf-8")
+            (data / "run_status.json").write_text(json.dumps(dict(exit_code=0)), encoding="utf-8")
+            self.assertTrue(recovery.completed(path, 128, retest=True))
+            self.assertFalse(recovery.completed(path, 128))
+            self.assertFalse(recovery.completed(path, 5, retest=True))
+            return 0
+
+        with (
+            patch.object(sys, "argv", argv),
+            patch.object(recovery.subprocess, "call", side_effect=child) as run,
+            patch.object(suite, "hit_report") as report,
+            patch.object(suite, "analyze_group") as analyze,
+        ):
+            self.assertEqual(suite.main(), 0)
+            self.assertEqual(suite.main(), 0)
+            self.assertEqual(run.call_count, 2)
+            report.assert_not_called()
+            analyze.assert_not_called()
+            summary = (self.root / "summary.txt").read_text(encoding="utf-8")
+            self.assertIn("OUTPUT_USAGE_MATCH=True", summary)
+            self.assertIn(f"| {groups[0]} | {groups[1]} | True", summary)
+            self.assertFalse(list(self.root.rglob("profile")))
+            path = self.root / "token128" / groups[1] / "native/timing_result.json"
+            path.write_text(path.read_text(encoding="utf-8").replace("same", "different"), encoding="utf-8")
+            self.assertEqual(suite.main(), 1)
+            self.assertIn("NOT_COMPARABLE", (self.root / "summary.txt").read_text(encoding="utf-8"))
+
     def test_failed_profile_does_not_restart_model_or_discard_timing(self):
         self.success()
         self.write_attempt(error="RuntimeError: profile validation failed")

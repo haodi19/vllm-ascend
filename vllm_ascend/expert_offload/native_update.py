@@ -123,6 +123,9 @@ def validate_native_update_config(config):
     next_event = config.get("native_hit_next_event", False)
     if type(next_event) is not bool or (next_event and not early_publish):
         raise ValueError("native_hit_next_event requires native_hit_next_prefetch")
+    prepare_tail = config.get("native_hit_prepare_tail", False)
+    if not isinstance(prepare_tail, bool) or (prepare_tail and not next_event):
+        raise ValueError("native_hit_prepare_tail requires native_hit_next_event")
     extra = config.get("native_prefetch_extra_layers")
     fence = config.get("native_parallel_layer_fence", "off")
     if fence not in ("off", "full", "weights") or (
@@ -312,6 +315,7 @@ class NativeUpdateRuntime:
         self.hit_prefix4 = getattr(manager.offload_config, "native_hit_prefix4", False)
         self.hit_tail2 = getattr(manager.offload_config, "native_hit_tail2", False)
         self.hit_adaptive = getattr(manager.offload_config, "native_hit_adaptive", False)
+        self.hit_prepare_tail = getattr(manager.offload_config, "native_hit_prepare_tail", False)
         self.hit_next_event = getattr(manager.offload_config, "native_hit_next_event", False)
         if self.hit_next_event and not hasattr(self.native, "link_native_next_prefetch"):
             raise RuntimeError("rebuild lrc_policy for next-layer copy events")
@@ -718,7 +722,12 @@ class NativeUpdateRuntime:
                 ordered = prefix_slot is not None and getattr(self, "hit_next_event", False)
                 if ordered:
                     next_slot = prefetch.next_slot
-                before_weight_wait()
+                if ordered and getattr(self, "hit_prepare_tail", False):
+                    before_weight_wait(prepare_tail=True)
+                    if not self._reported_next_event:
+                        print("[MOE-NATIVE] HIT_PREPARE_TAIL_CAPTURED", flush=True)
+                else:
+                    before_weight_wait()
                 if ordered and prefetch.next_slot != next_slot:
                     # Both native capsules are installed during capture, before any replay.
                     # A skipped prediction or the last layer has no edge to retire.

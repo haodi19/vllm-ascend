@@ -24,18 +24,22 @@ def read_status(output):
     return json.loads((output / "native/run_status.json").read_text(encoding="utf-8"))
 
 
-def completed(output, tokens):
+def completed(output, tokens, *, retest=False):
     try:
         status = read_status(output)
         timing = json.loads((output / "native/timing_result.json").read_text(encoding="utf-8"))
-        profile = json.loads((output / "native/profile_report.json").read_text(encoding="utf-8"))
+        if retest:
+            mode_ok = timing.get("instrumentation", {}).get("mode") == "disabled_at_launch"
+        else:
+            profile = json.loads((output / "native/profile_report.json").read_text(encoding="utf-8"))
+            mode_ok = profile["scan"]["usable"] is True
         samples = timing["stream_samples"]
         return (
             status["exit_code"] == 0
             and timing.get("output_match") is True
             and len(samples) == 20
             and all(s["completion_tokens"] == tokens for s in samples)
-            and profile["scan"]["usable"] is True
+            and mode_ok
         )
     except (OSError, ValueError, KeyError, TypeError):
         return False
@@ -99,8 +103,8 @@ def run_group(args, tokens, variant, output, argv, cwd, report=print):
     label = f"token{tokens}/{variant}"
     while True:
         if output.exists():
-            if completed(output, tokens):
-                report(f"SKIP_COMPLETED {label}; existing timing/profile retained")
+            if completed(output, tokens, retest=getattr(args, "retest", False)):
+                report(f"SKIP_COMPLETED {label}; existing results retained")
                 return 0
             try:
                 verify_retryable(output, (args.port, args.timing_port))

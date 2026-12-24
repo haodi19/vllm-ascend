@@ -5,13 +5,29 @@ from dataclasses import replace
 
 import torch
 
+# Match NativeHitPrefix::kPendingBase. Only the private prefix map uses
+# these negative values. The committed map retains -1 for absent experts.
+_PENDING_BASE = -2
 
-def split_expert_compute(inputs, *, update, after_wait, map_ids, run_stage, prepare_merge=False, before_wait_tail=None):
+
+def split_expert_compute(
+    inputs,
+    *,
+    update,
+    after_wait,
+    map_ids,
+    run_stage,
+    prepare_merge=False,
+    before_wait_tail=None,
+    dispatch_tail=None,
+    compute_tail=None,
+):
     """Run resident rows between demand publication and wait, then gather in original top-k order.
 
     Native demand planning protects every requested resident slot. The CPU sees
     the complete request, including hits, and remains the sole cache owner.
-    The two gathers of log2phy must be captured on opposite sides of writeback.
+    With tail preparation, the early snapshot gives both ready and reserved
+    slots. Without it, gather missing slots only after final map writeback.
     """
     routing = inputs.routing
     slots = routing.num_local_experts
@@ -27,7 +43,9 @@ def split_expert_compute(inputs, *, update, after_wait, map_ids, run_stage, prep
 
     hit_stage = []
 
-    def compute_hits():
+    def compute_hits(*, prepare_tail=False):
+        if prepare_tail and (not prepare_merge or dispatch_tail is None or compute_tail is None):
+            raise RuntimeError("tail preparation requires split dispatch and early merge")
         if prepare_merge:
             ids = inputs.topk_ids
             valid = (ids >= 0) & (ids < routing.log2phy.numel())
@@ -50,26 +68,38 @@ def split_expert_compute(inputs, *, update, after_wait, map_ids, run_stage, prep
             resident = torch.where(hit.reshape(-1, 1), torch.index_select(resident, 0, idx.long()), 0)
             identity = torch.arange(hit.numel(), device=idx.device, dtype=idx.dtype)
             prepared = (address, valid & ~hit, identity)
-        hit_stage.append((hit, (resident, first, first_event), prepared))
         if before_wait_tail is not None:
             before_wait_tail()
+        tail = None
+        if prepare_tail:
+            # The slots are fixed by this replay's demand plan. Only permute
+            # activations and row indices here, after publishing the next layer.
+            pending = valid & (physical <= _PENDING_BASE)
+            dispatch = dispatch_tail(torch.where(pending, _PENDING_BASE - physical, slots))
+            indices = dispatch.combine_metadata.expanded_row_idx.reshape(-1).abs().long()
+            tail = (dispatch, indices, pending)
+        hit_stage.append((hit, (resident, first, first_event), prepared, tail))
 
     update(before_weight_wait=compute_hits)
     if len(hit_stage) != 1:
         raise RuntimeError("expected exactly one resident computation before demand wait")
-    hit, (resident, first, _), prepared = hit_stage[0]
+    hit, (resident, first, _), prepared, tail = hit_stage[0]
     if after_wait is not None:
         after_wait()
     if prepared is not None:
         address, needs_load, identity = prepared
-        # The final mapping must be read only after demand writeback.
-        final = routing.log2phy[address]
-        use_miss = needs_load & (final >= 0)
-        missing, second, event = run_stage(torch.where(use_miss, final, slots))
+        if tail is None:
+            final = routing.log2phy[address]
+            use_miss = needs_load & (final >= 0)
+            missing, second, event = run_stage(torch.where(use_miss, final, slots))
+            idx = second.combine_metadata.expanded_row_idx.reshape(-1).abs().long()
+        else:
+            dispatch, idx, use_miss = tail
+            # update() has now waited for all weights and written the final map.
+            missing, second, event = compute_tail(dispatch)
         if missing.size(0) != hit.numel():
             raise RuntimeError("hit overlap needs fixed-size AllGather dispatch")
-        idx = second.combine_metadata.expanded_row_idx.reshape(-1).abs()
-        ordered = torch.where(use_miss.reshape(-1, 1), torch.index_select(missing, 0, idx.long()), resident)
+        ordered = torch.where(use_miss.reshape(-1, 1), torch.index_select(missing, 0, idx), resident)
         metadata = replace(second.combine_metadata, expanded_row_idx=identity)
         return ordered, metadata, first.group_list + second.group_list, event
 

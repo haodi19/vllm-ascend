@@ -197,7 +197,11 @@ def test_tail2_adjacent_device_comparison():
     metrics = next(iter(right.values()))[0]
     assert metrics[:4] == (23, 7, 23, 53)
     assert metrics[4:7] == (-9, -8, 4)
-    assert metrics[-2:] == (12, 0)
+    assert metrics[11:13] == (12, 0)
+    assert metrics[13:] == (2, 10, 1, 4, 16)
+    report = compare_adjacent(left, costs(19), prepared=True)
+    assert "tail2_next_event → tail2_next_event_prep" in report
+    assert "等待返回至第二轮首笔 GMM 开始 1.000" in report
     assert "同工作量权重=1" in compare_adjacent(left, right)
     assert "tail2_next_event" in compare_adjacent(left, costs(19), ordered=True)
     assert "0/1" in check_next_event(costs(19))

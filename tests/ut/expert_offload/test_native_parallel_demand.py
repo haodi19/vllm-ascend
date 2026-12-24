@@ -396,6 +396,9 @@ class DemandPrefix(unittest.TestCase):
     def test_dynamic_prefix_and_generation(self):
         self.check_prefix(())
 
+    def test_tail_dispatch_slots_are_private_until_completion(self):
+        self.check_prefix(("tail2_prep",), following=True)
+
     def test_tail2_and_generation(self):
         self.check_prefix(("tail2",))
 
@@ -501,6 +504,12 @@ class DemandPrefix(unittest.TestCase):
             self.assertEqual(np.flatnonzero(final >= 0).tolist(), ids[0].tolist())
             np.testing.assert_array_equal(destination[final[ids[0]]], source[ids[0]])
             np.testing.assert_array_equal(visible[visible >= 0], final[visible >= 0])
+            if policy_args == ("tail2_prep",):
+                pending = (visible < 0) & (final >= 0)
+                self.assertEqual(pending.sum(), min(2, n))
+                np.testing.assert_array_equal(-2 - visible[pending], final[pending])
+                np.testing.assert_array_equal(visible[final < 0], -1)
+                self.assertTrue((final >= -1).all())
         lrc.run_native_update_for_test(tasks[0])
         with self.assertRaisesRegex(RuntimeError, "generation"):
             lrc.run_native_update_for_test(tasks[1])

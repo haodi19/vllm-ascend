@@ -249,7 +249,7 @@ class AllGatherCommImpl(MoECommMethod):
         dispatch_routing = replace(inputs.routing, num_local_experts=slots + 1, log2phy=None)
         before_dispatch_evt = torch.npu.current_stream().record_event()
 
-        def run_stage(ids):
+        def dispatch_stage(ids):
             dispatch = build_token_dispatch_input(fused_experts_input=inputs, topk_ids=ids)
             out = self.token_dispatcher.token_dispatch(
                 token_dispatch_input=replace(dispatch, routing=dispatch_routing)
@@ -258,7 +258,9 @@ class AllGatherCommImpl(MoECommMethod):
                 raise RuntimeError("hit overlap requires one count per slot and a trailing bucket")
             # Keep a static token buffer, but pass only the real slot counts
             # to both GMMs. A zero count never redirects a dummy row to slot 0.
-            out = replace(out, group_list=out.group_list[:slots])
+            return replace(out, group_list=out.group_list[:slots])
+
+        def compute_stage(out):
             mlp = build_mlp_compute_input(
                 fused_experts_input=inputs, token_dispatch_output=out, use_fusion_ops=self.use_fusion_ops
             )
@@ -270,7 +272,9 @@ class AllGatherCommImpl(MoECommMethod):
             update=update,
             after_wait=after_wait,
             map_ids=_map_logical_ids_to_phy,
-            run_stage=run_stage,
+            run_stage=lambda ids: compute_stage(dispatch_stage(ids)),
+            dispatch_tail=dispatch_stage,
+            compute_tail=compute_stage,
             prepare_merge=prepare_merge,
             before_wait_tail=before_wait_tail,
         )

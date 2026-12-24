@@ -454,6 +454,14 @@ class ParallelIntegration(unittest.TestCase):
                 1, Buffer("ids"), Buffer("scores"), Buffer("final_map_h2d"), before_weight_wait=hook
             )
 
+        instance.hit_prepare_tail = True
+        for index in (0, 1):
+            hook = Mock()
+            instance.update_parallel(
+                index, Buffer("ids"), Buffer("scores"), Buffer("final_map_h2d"), before_weight_wait=hook
+            )
+            hook.assert_called_once_with(**({"prepare_tail": True} if index else {}))
+        instance.hit_prepare_tail = False
         capture(lambda: None)
         instance.native.link_native_next_prefetch.assert_not_called()
         capture(prepare_next)
@@ -584,11 +592,12 @@ class ParallelIntegration(unittest.TestCase):
             "parallel2_multi_adaptive_combo_hits",
             "parallel2_multi_tail2_next_combo_hits",
             "parallel2_multi_tail2_next_event_combo_hits",
+            "parallel2_multi_tail2_next_event_prep_combo_hits",
         )
         work, routes = contrasts(groups)
         self.assertIn((groups[0], groups[1]), routes)
         self.assertNotIn((groups[0], groups[1]), work)
-        for indices in ((1, 2), (3, 4), (1, 3), (2, 4), (2, 5), (2, 6), (5, 6), (6, 7), (6, 8), (6, 9)):
+        for indices in ((1, 2), (3, 4), (1, 3), (2, 4), (2, 5), (2, 6), (5, 6), (6, 7), (6, 8), (6, 9), (9, 10)):
             comparison = tuple(groups[i] for i in indices)
             self.assertIn(comparison, work)
             self.assertIn(comparison, routes)
@@ -668,6 +677,14 @@ class ParallelIntegration(unittest.TestCase):
                 log += "[MOE-NATIVE] HIT_NEXT_EVENT_CAPTURED\n"
                 for bad in ({"native_hit_next_prefetch": False}, {"native_hit_next_event": 1}):
                     with self.assertRaisesRegex(ValueError, "next_event"):
+                        runtime.validate_native_update_config({**cfg, **bad})
+            self.assertEqual(cfg.get("native_hit_prepare_tail", False), "_prep_" in name)
+            if "_prep_" in name:
+                with self.assertRaisesRegex(RuntimeError, "tail dispatch"):
+                    verify_parallel_trial(trial, log)
+                log += "[MOE-NATIVE] HIT_PREPARE_TAIL_CAPTURED\n"
+                for bad in ({"native_hit_next_event": False}, {"native_hit_prepare_tail": 1}):
+                    with self.assertRaisesRegex(ValueError, "prepare_tail"):
                         runtime.validate_native_update_config({**cfg, **bad})
             extra = "[MOE-NATIVE] SUM_PREFETCH_SCORES_CAPTURED\n"
             verify_parallel_trial(trial, log + (extra if summed else ""))

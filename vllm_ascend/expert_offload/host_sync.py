@@ -787,7 +787,8 @@ class MteHostDispatcher:
                     if self.hit_adaptive:
                         options["hit_prefix"] += ("adaptive",)
                     elif self.hit_tail2:
-                        options["hit_prefix"] += ("tail2",)
+                        prep = getattr(native, "hit_prepare_tail", False) is True
+                        options["hit_prefix"] += ("tail2_prep" if prep else "tail2",)
                 pair = native.native.link_native_parallel_tasks(self.parallel_prefetch_task, task, *extra, **options)
                 if options and not self.parallel_pairs:
                     mode = "HIT_TAIL2" if self.hit_tail2 else "HIT_PREFIX4"

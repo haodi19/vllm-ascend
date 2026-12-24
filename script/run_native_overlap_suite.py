@@ -15,6 +15,7 @@ from analyze_native_pair_process import (
     NEXT_TRIALS,
     PARALLEL_TRIALS,
     PREFIX_TRIALS,
+    PREP_TRIAL,
     SERIAL_PARALLEL_COMPARISONS,
     TAIL2_TRIAL,
     TAIL2_TRIALS,
@@ -71,6 +72,8 @@ def command(args, tokens, variant, output):
         "--output-dir",
         str(output),
     ]
+    if getattr(args, "retest", False):
+        cmd.append("--skip-profile")
     if overlap:
         cmd.append("--overlap-input-quant")
     cmd.extend(("--expert-host-allocator", getattr(args, "expert_host_allocator", "torch")))
@@ -108,13 +111,13 @@ def render_parallel_timing(results, signatures):
     return "\n".join(lines) + "\n"
 
 
-def summarize(root):
+def summarize(root, *, retest=False):
     sections = [
         "NATIVE_OVERLAP_2X2\nAll groups use native, not native_pipeline.\n"
         "baseline=cap1; prefetch2=cap2; input_overlap=cap1+input quantization overlap; "
         "combined=cap2+input quantization overlap.\n"
         "Each group: 5 warmups, 20 timed requests, separate profile phase in the same service.\n"
-        "Input grouping remains after weight readiness; only quantization moves before the wait.\n"
+        "input_overlap/combined: only quantization moves before the wait.\n"
         "prefetch3/4/6/8 change only the prefetch cap; no input quantization overlap.\n"
         "parallel1/2/3/4/6/8: same cap, demand publication before prefetch join; "
         "independent native worker/load stream.\n"
@@ -122,7 +125,11 @@ def summarize(root):
         "same streams/copies/cache and strict completion; original variants retain stream synchronization.\n"
         "parallel1_fast/parallel2_fast/parallel3_fast: same-cap parallel plus completed-prefetch planning fast path.\n"
     ]
-    if any((root / f"token{n}" / f"parallel2_{NEXT_EVENT_TRIAL}").is_dir() for n in (5, 128)):
+    if retest:
+        sections = ["NATIVE_RETEST 仅复测正式时延和输出一致性。每组预热 5 次，计时 20 次，不采集 profile。\n"]
+    if any((root / f"token{n}" / f"parallel2_{PREP_TRIAL}").is_dir() for n in (5, 128)):
+        sections.insert(0, "优化一 · 动态划分两轮专家计算。保留 tail2 和跨层 Event，提前整理第二轮输入。\n")
+    elif any((root / f"token{n}" / f"parallel2_{NEXT_EVENT_TRIAL}").is_dir() for n in (5, 128)):
         sections.insert(
             0, "优化一 · 动态划分两轮专家计算。固定 tail2，提前规划下一层预取，使用 Event 等本层按需搬完再搬下一层。\n"
         )
@@ -150,8 +157,11 @@ def summarize(root):
             if not path.exists():
                 continue
             try:
-                details.append(f"\n===== token{tokens}/{variant} =====\n" + rebuild(path))
+                if not retest:
+                    details.append(f"\n===== token{tokens}/{variant} =====\n" + rebuild(path))
                 result = json.loads((path / "native/timing_result.json").read_text(encoding="utf-8"))
+                if retest and result.get("instrumentation", {}).get("mode") != "disabled_at_launch":
+                    raise ValueError("retest requires a separate timing-only output root")
                 samples = result["stream_samples"]
                 if result.get("output_match") is not True or len(samples) != 20:
                     raise ValueError("incomplete or inconsistent timed outputs")
@@ -187,6 +197,9 @@ def summarize(root):
             + render_parallel_timing(timings, signatures)
             + "".join(details)
         )
+    if retest:
+        (root / "summary.txt").write_text("\n".join(sections), encoding="utf-8")
+        return comparable
     sections.append(render_suite(root))
     for tokens in (5, 128):
         if any((root / f"token{tokens}" / name).is_dir() for name in PARALLEL_TRIALS):
@@ -201,7 +214,7 @@ def summarize(root):
             ):
                 sections.append(
                     "_merge_hits 提前整理命中结果，_early_hits 提前计算并暂存下一层预测，"
-                    "_combo_hits 两项同时开启。两种 tail2_next 组在最终等待前发布下一层预取。\n"
+                    "_combo_hits 两项同时开启。各 tail2_next 组在最终等待前发布下一层预取。\n"
                 )
             if any((root / f"token{tokens}" / f"parallel2_{mode}").is_dir() for mode in PREFIX_TRIALS):
                 sections.append(
@@ -292,6 +305,7 @@ def main():
     parser.add_argument("--tokens", type=int, choices=(5, 128), nargs="+", default=[5, 128])
     parser.add_argument("--variant", choices=tuple(VARIANTS), nargs="+", default=list(DEFAULT_VARIANTS))
     parser.add_argument("--output-root", type=Path, required=True)
+    parser.add_argument("--retest", action="store_true", help="Timing and output checks only, without profile")
     parser.add_argument("--port", type=int, default=8156)
     parser.add_argument("--timing-port", type=int, default=18156)
     parser.add_argument("--host-cpus", default="none")
@@ -336,7 +350,7 @@ def main():
                 failed = True
                 break
             failed |= code != 0
-            if code == 0 and variant in PAIR_VARIANTS:
+            if not args.retest and code == 0 and variant in PAIR_VARIANTS:
                 print(f"PAIR_PROCESS token{tokens}/{variant} START", flush=True)
                 try:
                     analyze_group(output)
@@ -344,9 +358,13 @@ def main():
                 except (OSError, ValueError, KeyError) as exc:
                     failed = True
                     print(f"PAIR_PROCESS_UNAVAILABLE token{tokens}/{variant}: {exc}", flush=True)
-            summarize(root)
-        comparable = summarize(root)
+            summarize(root, retest=args.retest)
+        comparable = summarize(root, retest=args.retest)
         failed |= not comparable
+        if args.retest:
+            print((root / "summary.txt").read_text(encoding="utf-8"), flush=True)
+            print(f"BATCH_EXIT={int(failed)} SUMMARY_FILE={root / 'summary.txt'}", flush=True)
+            return int(failed)
         targets = [trial for trial in NEXT_TRIALS if f"parallel2_{trial}" in args.variant]
         cross = {n: {} for n in args.tokens if targets}
         for tokens, variant, output in jobs:
@@ -365,13 +383,16 @@ def main():
             with (root / "summary.txt").open("a", encoding="utf-8") as report:
                 report.write(f"\ntoken{tokens} {line}\n")
         for tokens, sides in cross.items():
-            if f"parallel2_{TAIL2_TRIAL}" not in args.variant:
-                continue
             for target in targets:
+                control = NEXT_EVENT_TRIAL if target == PREP_TRIAL else TAIL2_TRIAL
+                if f"parallel2_{control}" not in args.variant:
+                    continue
                 try:
-                    if not comparable or TAIL2_TRIAL not in sides or target not in sides:
+                    if not comparable or control not in sides or target not in sides:
                         raise ValueError("missing profile or inconsistent timed results")
-                    line = compare_adjacent(sides[TAIL2_TRIAL], sides[target], ordered=target == NEXT_EVENT_TRIAL)
+                    line = compare_adjacent(
+                        sides[control], sides[target], ordered=target == NEXT_EVENT_TRIAL, prepared=target == PREP_TRIAL
+                    )
                 except ValueError as exc:
                     failed = True
                     line = f"HIT_NEXT_UNAVAILABLE {target} {exc}"

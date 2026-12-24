@@ -25,9 +25,12 @@ def run(
     hit_tail2=False,
     hit_adaptive=False,
     hit_next_event=False,
+    hit_prepare_tail=False,
 ):
     if sum((hit_prefix4, hit_tail2, hit_adaptive)) > 1:
         raise ValueError("select only one demand prefix policy")
+    if hit_prepare_tail and not hit_next_event:
+        raise ValueError("--hit-prepare-tail requires --hit-next-event")
     if hit_next_event and not hit_tail2:
         raise ValueError("--hit-next-event requires --hit-tail2")
     prefix = hit_prefix4 or hit_tail2 or hit_adaptive
@@ -162,7 +165,7 @@ def run(
             str(path.resolve()),
         )
         if hit_tail2:
-            options["hit_prefix"] += ("tail2",)
+            options["hit_prefix"] += ("tail2_prep" if hit_prepare_tail else "tail2",)
         elif hit_adaptive:
             options["hit_prefix"] += ("adaptive",)
         torch.npu.synchronize()
@@ -369,7 +372,8 @@ def run(
                 shifted = (0, 0, 1, 2, 3, 4, 5, 5, 6)[len(missing)]
             moved_counts.add(shifted)
             expected = maps[1].clone()
-            expected[missing[shifted:]] = -1
+            pending = missing[shifted:]
+            expected[pending] = -2 - maps[1][pending] if hit_prepare_tail else -1
             torch.testing.assert_close(visible.cpu(), expected, rtol=0, atol=0)
             for e, slot in enumerate(expected.tolist()):
                 if slot >= 0:
@@ -418,6 +422,7 @@ if __name__ == "__main__":
     parser.add_argument("--hit-tail2", action="store_true")
     parser.add_argument("--hit-adaptive", action="store_true")
     parser.add_argument("--hit-next-event", action="store_true")
+    parser.add_argument("--hit-prepare-tail", action="store_true")
     args = parser.parse_args()
     try:
         run(
@@ -433,6 +438,7 @@ if __name__ == "__main__":
             args.hit_tail2,
             args.hit_adaptive,
             args.hit_next_event,
+            args.hit_prepare_tail,
         )
     except BaseException:
         traceback.print_exc()

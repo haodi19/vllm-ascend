@@ -81,9 +81,9 @@ def methods():
         [2, -1, 1, 0, -1, -1],
     ],
 )
-@pytest.mark.parametrize("prepare_merge", [False, True])
+@pytest.mark.parametrize("prepare_merge,prepare_tail", [(False, False), (True, False), (True, True)])
 @pytest.mark.parametrize("early", [False, True])
-def test_split_capture(initial, prepare_merge, early):
+def test_split_capture(initial, prepare_merge, prepare_tail, early):
     mapping = torch.tensor(initial)
     ids = torch.tensor([[1, 2, 0], [2, 1, 1]])
     weights = torch.tensor([[0.1, 0.2, 0.7], [0.25, 0.125, 0.625]])
@@ -102,11 +102,17 @@ def test_split_capture(initial, prepare_merge, early):
 
     def update(*, before_weight_wait):
         log.append("publish")
-        before_weight_wait()
+        if prepare_tail:
+            pending = mapping[:3] < 0
+            mapping[:3][pending] = -2 - torch.tensor([2, 0, 1])[pending]
+            before_weight_wait(prepare_tail=True)
+        else:
+            before_weight_wait()
         log.append("wait")
         mapping.copy_(torch.tensor([2, 0, 1, -1, -1, -1]))
 
     def dispatch(*, token_dispatch_input):
+        log.append("dispatch")
         active = token_dispatch_input.topk_ids.flatten()
         assert token_dispatch_input.routing.num_local_experts == 4
         order = torch.argsort(active, stable=True)
@@ -146,7 +152,9 @@ def test_split_capture(initial, prepare_merge, early):
     assert torch.equal(out.routed_out, expected)
     assert sorted(seen) == sorted(ids.flatten().tolist())
     assert torch.equal(out.expert_tokens, torch.tensor([3, 2, 1]))
-    assert log == ["publish", "gmm"] + (["prediction"] if early else []) + ["wait", "prefetch", "gmm", "combine"]
+    prefix = ["publish", "dispatch", "gmm"] + (["prediction"] if early else [])
+    tail = ["dispatch", "wait", "prefetch"] if prepare_tail else ["wait", "prefetch", "dispatch"]
+    assert log == prefix + tail + ["gmm", "combine"]
 
 
 @pytest.mark.parametrize("prepare_merge", [True, False])

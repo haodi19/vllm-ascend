@@ -6,7 +6,7 @@ from collections import defaultdict
 from decimal import Decimal
 from statistics import fmean
 
-from analyze_native_pair_process import ADAPTIVE_TRIAL, NEXT_EVENT_TRIAL, PREFIX_TRIALS, TAIL2_TRIALS
+from analyze_native_pair_process import ADAPTIVE_TRIAL, NEXT_EVENT_TRIAL, PREFIX_TRIALS, PREP_TRIAL, TAIL2_TRIALS
 from analyze_native_parallel_gain import read_pairs
 from check_moe_cover_window import TAIL_RESERVE, stage_costs, tail_index
 from diagnose_mte_wait_timeline import HANDSHAKE
@@ -294,7 +294,7 @@ def adjacent_costs(timeline, pairs, batches):
             raise ValueError("next prefetch copy count mismatch")
         if not pf:
             continue
-        start, first, _, wait_end, _ = windows[index]
+        start, first, wait_start, wait_end, second_start = windows[index]
         next_start, next_first, *_ = windows[index + 1]
         if not (first[-1][1] <= pf[0][0] and pf[-1][1] <= next_first[0][0] and first_end <= next_start):
             raise ValueError("invalid next-layer prefetch or computation order")
@@ -317,6 +317,11 @@ def adjacent_costs(timeline, pairs, batches):
             next_busy,
             busy + next_busy - overlap,
             max(0, gap),
+            wait_start - first[-1][1],
+            wait_end - wait_start,
+            second_start - wait_end,
+            first_end - wait_end,
+            first_end - first[-1][1],
         )
         groups[signature(current), signature(following)].append(tuple(map(float, values)))
     return groups
@@ -333,7 +338,7 @@ def check_next_event(groups):
     return f"HIT_NEXT_EVENT 下层预取早于本层末笔按需完成 {early}/{len(gaps)}，最小间隔 {min(gaps):.3f} μs。\n"
 
 
-def compare_adjacent(control, trial, *, ordered=False):
+def compare_adjacent(control, trial, *, ordered=False, prepared=False):
     """Compare repeat visits with identical two-layer demand, prefetch and actual load sets."""
     shared = control.keys() & trial.keys()
     weights = {k: min(len(control[k]), len(trial[k])) for k in shared}
@@ -341,9 +346,10 @@ def compare_adjacent(control, trial, *, ordered=False):
     if not n:
         raise ValueError("no common adjacent demand and prefetch workloads")
     counts = [sum(map(len, side.values())) for side in (control, trial)]
-    target = "tail2_next_event" if ordered else "tail2_next"
+    source = "tail2_next_event" if prepared else "tail2"
+    target = "tail2_next_event_prep" if prepared else "tail2_next_event" if ordered else "tail2_next"
     lines = [
-        f"HIT_NEXT tail2 → {target} 同工作量权重={n}，两组可用相邻层={counts[0]}/{counts[1]}。单位 μs。",
+        f"HIT_NEXT {source} → {target} 同工作量权重={n}，两组可用相邻层={counts[0]}/{counts[1]}。单位 μs。",
         "仅相邻层均有按需搬运且下一层有预取搬运的完整窗口，按两层层号、行数、需求和实搬 ID 集合分层。",
         "前三项相加为两层总时长。相邻窗口会重复覆盖中间层，不能累加为 Decode。交集按设备拷贝逐笔计算。",
     ]
@@ -362,6 +368,14 @@ def compare_adjacent(control, trial, *, ordered=False):
         "上述两批拷贝占用并集",
         "上述两批之间的正间隔（含零）",
     )
+    if prepared:
+        labels += (
+            "本层首轮末笔 GMM 结束至最终等待入口",
+            "本层最终等待",
+            "本层最终等待返回至第二轮首笔 GMM 开始",
+            "本层最终等待返回至第二轮结束",
+            "本层首轮末笔 GMM 结束至第二轮结束",
+        )
     for i, name in enumerate(labels):
         a, b = (sum(w * fmean(r[i] for r in side[k]) for k, w in weights.items()) / n for side in (control, trial))
         lines.append(f"{name} {a:.3f} → {b:.3f} Δ{b - a:+.3f}")
@@ -398,7 +412,7 @@ def report(folder, *, adjacent=None):
         prefix = prefix_summary(pairs, timeline, batches, tail2=trial in TAIL2_TRIALS, adaptive=trial == ADAPTIVE_TRIAL)
     if adjacent is not None:
         groups = adjacent_costs(timeline, pairs, batches)
-        if trial == NEXT_EVENT_TRIAL:
+        if trial in (NEXT_EVENT_TRIAL, PREP_TRIAL):
             # Check every identifiable adjacent window, including unmatched workloads.
             prefix += check_next_event(groups)
         adjacent[trial] = groups

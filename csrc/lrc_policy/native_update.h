@@ -379,6 +379,10 @@ struct NativeHitPrefix {
   static constexpr size_t kAdaptiveMax = 6;
   enum class Policy { Prefix4, Tail2, Adaptive };
   Policy policy = Policy::Prefix4;
+  bool prepare_tail = false;
+  // Private stage-one snapshot only. -1 stays absent. A reserved slot
+  // encodes dispatch order, never permission to read its weights.
+  static constexpr Id kPendingBase = -2;
 
   size_t prefix_size(size_t misses) const {
     if (policy == Policy::Adaptive && misses >= kRetain && misses <= kAdaptiveMax)
@@ -743,6 +747,10 @@ class NativeUpdate {
           for (auto victim : work.victims) first.write(victim, -1);
           for (size_t i = 0; i < prefix->count; ++i)
             first.write(work.loads[i].second, work.loads[i].first);
+          if (prefix->prepare_tail) {
+            for (size_t i = prefix->count; i < n; ++i)
+              first.write(work.loads[i].second, NativeHitPrefix::kPendingBase - work.loads[i].first);
+          }
           transfer->enqueue_impl(work.loads, ranges, context, nullptr, prefix->count,
                                  [&] { prefix->publish(transfer->stream); });
           if (next_fence) next_fence->issue(transfer, prefix->last, n != 0);
@@ -997,9 +1005,11 @@ inline void bind_native_update(py::module_& m) {
       // Legacy four-field tuples retain the cap of four. Never silently
       // accept a different policy on either side of a captured graph.
       auto policy = NativeHitPrefix::Policy::Prefix4;
+      bool prepare_tail = false;
       if (config.size() == 5) {
         const auto mode = py::isinstance<py::str>(config[4]) ? config[4].cast<std::string>() : "";
-        if (mode == "tail2") policy = NativeHitPrefix::Policy::Tail2;
+        prepare_tail = mode == "tail2_prep";
+        if (mode == "tail2" || prepare_tail) policy = NativeHitPrefix::Policy::Tail2;
         else if (mode == "adaptive") policy = NativeHitPrefix::Policy::Adaptive;
         else throw std::invalid_argument("unknown demand prefix policy");
       }
@@ -1012,6 +1022,7 @@ inline void bind_native_update(py::module_& m) {
           map, config[1].cast<uintptr_t>(), config[2].cast<uintptr_t>(),
           d->transfer->cpu, config[3].cast<std::string>());
       d->prefix->policy = policy;
+      d->prefix->prepare_tail = prepare_tail;
     }
     p->parallel = d->parallel = state;
     return state;
