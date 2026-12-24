@@ -120,6 +120,9 @@ def validate_native_update_config(config):
         early_publish and not (tail2 and parallel and config.get("host_sync_diagnose_prefetch_wait_at_join"))
     ):
         raise ValueError("native_hit_next_prefetch requires tail2 with deferred prefetch join")
+    next_event = config.get("native_hit_next_event", False)
+    if type(next_event) is not bool or (next_event and not early_publish):
+        raise ValueError("native_hit_next_event requires native_hit_next_prefetch")
     extra = config.get("native_prefetch_extra_layers")
     fence = config.get("native_parallel_layer_fence", "off")
     if fence not in ("off", "full", "weights") or (
@@ -309,6 +312,10 @@ class NativeUpdateRuntime:
         self.hit_prefix4 = getattr(manager.offload_config, "native_hit_prefix4", False)
         self.hit_tail2 = getattr(manager.offload_config, "native_hit_tail2", False)
         self.hit_adaptive = getattr(manager.offload_config, "native_hit_adaptive", False)
+        self.hit_next_event = getattr(manager.offload_config, "native_hit_next_event", False)
+        if self.hit_next_event and not hasattr(self.native, "link_native_next_prefetch"):
+            raise RuntimeError("rebuild lrc_policy for next-layer copy events")
+        self._reported_next_event = False
         self.completed_fastpath = getattr(manager.offload_config, "native_parallel_completed_fastpath", False)
         if self.completed_fastpath and not hasattr(
             getattr(self.native, "NativeParallelState", None), "completed_fastpath"
@@ -708,7 +715,26 @@ class NativeUpdateRuntime:
                     stream.wait_event(done)
                 if prefix_slot is not None:
                     demand.wait_hit_prefix(stream, prefix_slot, device_mapping)
+                ordered = prefix_slot is not None and getattr(self, "hit_next_event", False)
+                if ordered:
+                    next_slot = prefetch.next_slot
                 before_weight_wait()
+                if ordered and prefetch.next_slot != next_slot:
+                    # Both native capsules are installed during capture, before any replay.
+                    # A skipped prediction or the last layer has no edge to retire.
+                    pending = prefetch.deferred_prefetch.get(index + 1)
+                    if (
+                        prefetch.next_slot != next_slot + 1
+                        or pending is None
+                        or prefetch.deferred_waits[pending[0]][1] != next_slot
+                    ):
+                        raise RuntimeError("unexpected next-layer prefetch capture slot")
+                    self.native.link_native_next_prefetch(
+                        demand.native_tasks[prefix_slot], prefetch.native_tasks[next_slot]
+                    )
+                    if not self._reported_next_event:
+                        print("[MOE-NATIVE] HIT_NEXT_EVENT_CAPTURED", flush=True)
+                        self._reported_next_event = True
 
             demand.launch(stream, None, args, before_wait=compute_hits)
         device_mapping.copy_(manager.log2phy_h, non_blocking=True)

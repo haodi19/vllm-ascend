@@ -437,6 +437,30 @@ class ParallelIntegration(unittest.TestCase):
                     log[log.index("publish") :], ["publish", *join, "compute_hits", "wait", "final_map_h2d"]
                 )
 
+        instance.hit_tail2 = instance.hit_next_event = True
+        instance.hit_adaptive = instance._reported_next_event = False
+        instance.native = SimpleNamespace(link_native_next_prefetch=Mock())
+        demand.native_tasks = {3: "current"}
+        prefetch.next_slot = 8
+
+        def prepare_next():
+            prefetch.native_tasks[8] = "following"
+            prefetch.deferred_prefetch[2] = ("next",)
+            prefetch.deferred_waits["next"] = (None, 8)
+            prefetch.next_slot += 1
+
+        def capture(hook):
+            instance.update_parallel(
+                1, Buffer("ids"), Buffer("scores"), Buffer("final_map_h2d"), before_weight_wait=hook
+            )
+
+        capture(lambda: None)
+        instance.native.link_native_next_prefetch.assert_not_called()
+        capture(prepare_next)
+        instance.native.link_native_next_prefetch.assert_called_once_with("current", "following")
+        with self.assertRaisesRegex(RuntimeError, "capture slot"):
+            capture(prepare_next)
+
     def test_adaptive_two_misses_and_control(self):
         from analyze_native_hit_overlap import HitTimeline, prefix_size, prefix_summary
 
@@ -559,11 +583,12 @@ class ParallelIntegration(unittest.TestCase):
             "parallel2_multi_tail2_combo_hits",
             "parallel2_multi_adaptive_combo_hits",
             "parallel2_multi_tail2_next_combo_hits",
+            "parallel2_multi_tail2_next_event_combo_hits",
         )
         work, routes = contrasts(groups)
         self.assertIn((groups[0], groups[1]), routes)
         self.assertNotIn((groups[0], groups[1]), work)
-        for indices in ((1, 2), (3, 4), (1, 3), (2, 4), (2, 5), (2, 6), (5, 6), (6, 7), (6, 8)):
+        for indices in ((1, 2), (3, 4), (1, 3), (2, 4), (2, 5), (2, 6), (5, 6), (6, 7), (6, 8), (6, 9)):
             comparison = tuple(groups[i] for i in indices)
             self.assertIn(comparison, work)
             self.assertIn(comparison, routes)
@@ -635,6 +660,14 @@ class ParallelIntegration(unittest.TestCase):
                     {"host_sync_diagnose_prefetch_wait_at_join": False},
                 ):
                     with self.assertRaisesRegex(ValueError, "next_prefetch"):
+                        runtime.validate_native_update_config({**cfg, **bad})
+            self.assertEqual(cfg.get("native_hit_next_event", False), "_next_event_" in name)
+            if "_next_event_" in name:
+                with self.assertRaisesRegex(RuntimeError, "next-layer event"):
+                    verify_parallel_trial(trial, log)
+                log += "[MOE-NATIVE] HIT_NEXT_EVENT_CAPTURED\n"
+                for bad in ({"native_hit_next_prefetch": False}, {"native_hit_next_event": 1}):
+                    with self.assertRaisesRegex(ValueError, "next_event"):
                         runtime.validate_native_update_config({**cfg, **bad})
             extra = "[MOE-NATIVE] SUM_PREFETCH_SCORES_CAPTURED\n"
             verify_parallel_trial(trial, log + (extra if summed else ""))

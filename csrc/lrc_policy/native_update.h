@@ -263,6 +263,53 @@ class NativeCopyEvent {
   }
 };
 
+// One edge per captured demand(L) -> prefetch(L+1). The producer signals
+// only after recording the last scale. The consumer may plan before then.
+// Never reuse the event until the consumer stream has finished its reset.
+class NativeNextFence {
+  std::mutex mutex_;
+  std::condition_variable changed_;
+  std::unique_ptr<NativeCopyEvent> event_;
+  uint64_t issued_ = 0, retired_ = 0;
+  bool recorded_ = false, failed_ = false;
+ public:
+  void issue(const std::shared_ptr<NativeTransfers>& producer, uint64_t generation, bool nonempty) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (failed_ || issued_ != retired_ || generation != issued_ + 1)
+      throw std::runtime_error("stale next-prefetch event generation");
+    if (nonempty) {
+      if (!event_) event_ = std::make_unique<NativeCopyEvent>(producer);
+      event_->record();
+    }
+    recorded_ = nonempty;
+    issued_ = generation;
+    changed_.notify_one();
+  }
+
+  void enqueue(void* stream) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (!changed_.wait_for(lock, std::chrono::milliseconds(NativeTransfers::kCopyTimeoutMs),
+                           [&] { return failed_ || issued_ != retired_; }))
+      throw std::runtime_error("next-prefetch event record timed out");
+    if (failed_) throw std::runtime_error("next-prefetch event failed");
+    // Even a prefetch with no misses consumes the event before its stream sync.
+    if (recorded_) event_->enqueue_wait(stream);
+  }
+
+  void retire() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (failed_ || issued_ != retired_ + 1)
+      throw std::runtime_error("next-prefetch event completion failed");
+    retired_ = issued_;
+  }
+
+  void fail() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    failed_ = true;
+    changed_.notify_all();
+  }
+};
+
 struct NativeArray {
   char* data = nullptr;
   std::vector<py::ssize_t> shape, strides;
@@ -394,6 +441,7 @@ class NativeUpdate {
   bool prefetch;
   std::shared_ptr<NativeParallelState> parallel;
   std::unique_ptr<NativeHitPrefix> prefix;
+  std::shared_ptr<NativeNextFence> next_fence;
   struct Plan {
     std::vector<std::pair<Id, Id>> loads;
     std::vector<Id> victims, missing;
@@ -515,6 +563,18 @@ class NativeUpdate {
     Plan work;
     if (parallel) {
       work = execute_parallel(measurement.get(), context);
+    } else if (next_fence) {
+      // A trailing prefetch may have no consumer in this capture.
+      try {
+        work = plan();
+        next_fence->enqueue(transfer->stream);
+        transfer->submit(work.loads, measurement.get(), context);
+        next_fence->retire();
+        commit(work);
+      } catch (...) {
+        next_fence->fail();
+        throw;
+      }
     } else {
       std::lock_guard<std::recursive_mutex> guard(policy->mutex);
       work = plan();
@@ -650,6 +710,7 @@ class NativeUpdate {
         }
       }
       // No cache-policy mutex is held while issuing ACL calls or waiting for DMA.
+      if (next_fence && prefetch) next_fence->enqueue(transfer->stream);
       if (state.device_ordered && prefetch && !work.loads.empty()) {
         if (!state.copy_event) state.copy_event = std::make_unique<NativeCopyEvent>(transfer);
         if (state.scale_tail) {
@@ -684,9 +745,11 @@ class NativeUpdate {
             first.write(work.loads[i].second, work.loads[i].first);
           transfer->enqueue_impl(work.loads, ranges, context, nullptr, prefix->count,
                                  [&] { prefix->publish(transfer->stream); });
+          if (next_fence) next_fence->issue(transfer, prefix->last, n != 0);
           transfer->finish(ranges, context);
         } else {
           transfer->submit(work.loads, ranges, context);
+          if (next_fence) next_fence->retire();
         }
       }
       {
@@ -718,6 +781,7 @@ class NativeUpdate {
       }
       return work;
     } catch (...) {
+      if (next_fence) next_fence->fail();
       std::lock_guard<std::mutex> lock(state.mutex);
       state.failed = true;
       state.changed.notify_all();
@@ -873,7 +937,26 @@ inline void bind_native_update(py::module_& m) {
         s.hold_for_cpu_test = false;
         s.changed.notify_all();
       });
-  m.def("link_native_parallel_tasks", [](py::capsule pf, py::capsule demand, bool hold_cpu_test,
+  auto get = [](py::capsule c) {
+    if (!c.name() || std::string(c.name()) != MoeNativeTask::capsule_name)
+      throw std::invalid_argument("invalid native capsule");
+    auto* task = static_cast<MoeNativeTask*>(c.get_pointer());
+    if (!task || task->abi != 1 || task->run != &NativeUpdate::run_task || !task->context)
+      throw std::invalid_argument("parallel pair requires native update tasks");
+    return static_cast<NativeUpdate*>(task->context);
+  };
+  m.def("link_native_next_prefetch", [get](py::capsule demand, py::capsule following) {
+    auto* d = get(demand);
+    auto* p = get(following);
+    if (d->prefetch || !p->prefetch || !d->prefix || d->prefix->policy != NativeHitPrefix::Policy::Tail2 ||
+        d->layer + 1 != p->layer || d->policy != p->policy || d->next_fence || p->next_fence ||
+        p->parallel || d->mapping.data == p->mapping.data || d->transfer->cpu != p->transfer->cpu ||
+        d->transfer->sizes != p->transfer->sizes || d->transfer->destinations == p->transfer->destinations ||
+        (!p->transfer->cpu && d->transfer->stream == p->transfer->stream))
+      throw std::invalid_argument("invalid tail2 next-prefetch edge");
+    d->next_fence = p->next_fence = std::make_shared<NativeNextFence>();
+  });
+  m.def("link_native_parallel_tasks", [get](py::capsule pf, py::capsule demand, bool hold_cpu_test,
                                          bool completed_fastpath, bool reuse_plan, bool stage_demand_copy,
                                          bool device_ordered, bool vote_third, bool scale_tail, py::object hit_prefix) {
     if (device_ordered && (!completed_fastpath || stage_demand_copy))
@@ -882,14 +965,6 @@ inline void bind_native_update(py::module_& m) {
       throw std::invalid_argument("stage_demand_copy requires completed_fastpath");
     if (reuse_plan && !completed_fastpath)
       throw std::invalid_argument("reuse_plan requires completed_fastpath");
-    auto get = [](py::capsule c) {
-      if (!c.name() || std::string(c.name()) != MoeNativeTask::capsule_name)
-        throw std::invalid_argument("invalid native capsule");
-      auto* task = static_cast<MoeNativeTask*>(c.get_pointer());
-      if (!task || task->abi != 1 || task->run != &NativeUpdate::run_task || !task->context)
-        throw std::invalid_argument("parallel pair requires native update tasks");
-      return static_cast<NativeUpdate*>(task->context);
-    };
     auto* p = get(pf); auto* d = get(demand);
     if (!p->prefetch || d->prefetch || p->layer != d->layer || p->policy != d->policy ||
         p->parallel || d->parallel || p->transfer == d->transfer ||
@@ -899,6 +974,8 @@ inline void bind_native_update(py::module_& m) {
         (!p->transfer->cpu && p->transfer->stream == d->transfer->stream) ||
         (hold_cpu_test && (!p->transfer->cpu || !d->transfer->cpu)))
       throw std::invalid_argument("invalid parallel prefetch/demand pair");
+    if (p->next_fence && device_ordered)
+      throw std::invalid_argument("next-prefetch edge requires direct same-layer submission");
     if (scale_tail && (!device_ordered || p->transfer->sizes.size() <= NativeTransfers::kWeightParts))
       throw std::invalid_argument("scale tail requires device ordering, two weights and trailing components");
     if (vote_third && (p->cap != NativeParallelState::kVoteCap || !completed_fastpath ||

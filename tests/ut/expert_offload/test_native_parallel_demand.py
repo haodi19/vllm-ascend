@@ -402,8 +402,14 @@ class DemandPrefix(unittest.TestCase):
     def test_adaptive_tail_and_generation(self):
         self.check_prefix(("adaptive",))
 
-    def check_prefix(self, policy_args):
-        policy = lrc.Policy(1, 16, 32, 0.9, 1.0, 0.5, 0.3, 0.01, True)
+    def test_cross_layer_event(self):
+        self.check_prefix(("tail2",), following=True)
+
+    def test_cross_layer_trailing_prefetch(self):
+        self.check_prefix(("tail2",), following=True, trailing=True)
+
+    def check_prefix(self, policy_args, following=False, trailing=False):
+        policy = lrc.Policy(2 if following else 1, 16, 32, 0.9, 1.0, 0.5, 0.3, 0.01, True)
         source = np.arange(16 * 16, dtype=np.uint8).reshape(16, 16)
         destination = source[:8].copy()
 
@@ -435,13 +441,57 @@ class DemandPrefix(unittest.TestCase):
             with self.assertRaises(ValueError):
                 link(invalid)
         link(visible)
+        if following:
+            second = source[:8].copy()
+            dest = lrc.NativeTransfers(parts(source), parts(second), [8, 4, 2, 2], 0, "", True)
+            post, result = initial.copy(), initial.copy()
+            predicted = np.array([[8]], dtype=np.int64)
+            nxt = lrc.native_update_task(policy, dest, 1, predicted, None, post, True, 2, (source, second))
+            with self.assertRaises(ValueError):
+                lrc.link_native_next_prefetch(tasks[0], nxt)
+            with self.assertRaises(ValueError):
+                lrc.link_native_next_prefetch(tasks[1], tasks[0])
+            lrc.link_native_next_prefetch(tasks[1], nxt)
+            with self.assertRaises(ValueError):
+                lrc.link_native_next_prefetch(tasks[1], nxt)
+            if not trailing:
+                consumer = lrc.native_update_task(
+                    policy, dest.fork_stream(0), 1, predicted, None, result, False, 2, (source, second)
+                )
+                lrc.link_native_parallel_tasks(nxt, consumer, completed_fastpath=True)
+
         for gen, n in enumerate((8, 0, 1, 6, 2, 3, 5, 4, 7), 1):
             signal[0] = gen
             pf[:] = initial
             destination[:] = source[:8]
             ids[0] = np.arange(n, n + 8)
-            for task in tasks:
-                lrc.run_native_update_for_test(task)
+            lrc.run_native_update_for_test(tasks[0])
+            if following:
+                # Exercise both empty producers and empty consumers, including consumer-first scheduling.
+                post[:] = initial
+                second[:] = source[:8]
+                predicted[0, 0] = 0 if n == 2 else 8
+                errors = []
+
+                def consume(errors=errors):
+                    try:
+                        lrc.run_native_update_for_test(nxt)
+                    except Exception as exc:
+                        errors.append(exc)
+
+                worker = threading.Thread(target=consume)
+                worker.start()
+            lrc.run_native_update_for_test(tasks[1])
+            if following:
+                worker.join(3)
+                self.assertFalse(worker.is_alive())
+                self.assertEqual(errors, [])
+                if not trailing:
+                    lrc.run_native_update_for_test(consumer)
+                    np.testing.assert_array_equal(result, post)
+                expert = predicted[0, 0]
+                self.assertGreaterEqual(post[expert], 0)
+                np.testing.assert_array_equal(second[post[expert]], source[expert])
             if policy_args == ("adaptive",):
                 moved = (0, 0, 1, 2, 3, 4, 5, 5, 6)[n]
             else:
@@ -454,6 +504,9 @@ class DemandPrefix(unittest.TestCase):
         lrc.run_native_update_for_test(tasks[0])
         with self.assertRaisesRegex(RuntimeError, "generation"):
             lrc.run_native_update_for_test(tasks[1])
+        if following:
+            with self.assertRaisesRegex(RuntimeError, "next-prefetch event failed"):
+                lrc.run_native_update_for_test(nxt)
 
 
 if __name__ == "__main__":

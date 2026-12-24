@@ -6,7 +6,7 @@ from collections import defaultdict
 from decimal import Decimal
 from statistics import fmean
 
-from analyze_native_pair_process import ADAPTIVE_TRIAL, PREFIX_TRIALS, TAIL2_TRIALS
+from analyze_native_pair_process import ADAPTIVE_TRIAL, NEXT_EVENT_TRIAL, PREFIX_TRIALS, TAIL2_TRIALS
 from analyze_native_parallel_gain import read_pairs
 from check_moe_cover_window import TAIL_RESERVE, stage_costs, tail_index
 from diagnose_mte_wait_timeline import HANDSHAKE
@@ -322,7 +322,18 @@ def adjacent_costs(timeline, pairs, batches):
     return groups
 
 
-def compare_adjacent(control, trial):
+def check_next_event(groups):
+    """Verify device order using complete adjacent nonempty pairs, independent of Host clock."""
+    gaps = [row[5] for visits in groups.values() for row in visits]
+    if not gaps:
+        raise ValueError("no adjacent device windows to verify next-layer event")
+    early = sum(gap < 0 for gap in gaps)
+    if early:
+        raise ValueError(f"next-layer H2D started before demand completion in {early}/{len(gaps)} windows")
+    return f"HIT_NEXT_EVENT 下层预取早于本层末笔按需完成 {early}/{len(gaps)}，最小间隔 {min(gaps):.3f} μs。\n"
+
+
+def compare_adjacent(control, trial, *, ordered=False):
     """Compare repeat visits with identical two-layer demand, prefetch and actual load sets."""
     shared = control.keys() & trial.keys()
     weights = {k: min(len(control[k]), len(trial[k])) for k in shared}
@@ -330,8 +341,9 @@ def compare_adjacent(control, trial):
     if not n:
         raise ValueError("no common adjacent demand and prefetch workloads")
     counts = [sum(map(len, side.values())) for side in (control, trial)]
+    target = "tail2_next_event" if ordered else "tail2_next"
     lines = [
-        f"HIT_NEXT tail2 → tail2_next 同工作量权重={n}，两组可用相邻层={counts[0]}/{counts[1]}。单位 μs。",
+        f"HIT_NEXT tail2 → {target} 同工作量权重={n}，两组可用相邻层={counts[0]}/{counts[1]}。单位 μs。",
         "仅相邻层均有按需搬运且下一层有预取搬运的完整窗口，按两层层号、行数、需求和实搬 ID 集合分层。",
         "前三项相加为两层总时长。相邻窗口会重复覆盖中间层，不能累加为 Decode。交集按设备拷贝逐笔计算。",
     ]
@@ -385,7 +397,11 @@ def report(folder, *, adjacent=None):
     if timeline.prefix:
         prefix = prefix_summary(pairs, timeline, batches, tail2=trial in TAIL2_TRIALS, adaptive=trial == ADAPTIVE_TRIAL)
     if adjacent is not None:
-        adjacent[trial] = adjacent_costs(timeline, pairs, batches)
+        groups = adjacent_costs(timeline, pairs, batches)
+        if trial == NEXT_EVENT_TRIAL:
+            # Check every identifiable adjacent window, including unmatched workloads.
+            prefix += check_next_event(groups)
+        adjacent[trial] = groups
     fraction = f"{shared / total:.2%}" if total else "无按需搬运"
     following = (
         f"wait 结束至下一笔 GMM 开始 {metrics['after']:.3f}，publish 结束至该 GMM 开始 {metrics['total']:.3f}"

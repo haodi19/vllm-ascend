@@ -7,7 +7,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "script"))
 import audit_native_hit_prefix as audit  # noqa: E402
-from analyze_native_hit_overlap import adjacent_costs, compare_adjacent  # noqa: E402
+from analyze_native_hit_overlap import adjacent_costs, check_next_event, compare_adjacent  # noqa: E402
 
 
 def capture(prefix):
@@ -199,6 +199,12 @@ def test_tail2_adjacent_device_comparison():
     assert metrics[4:7] == (-9, -8, 4)
     assert metrics[-2:] == (12, 0)
     assert "同工作量权重=1" in compare_adjacent(left, right)
+    assert "tail2_next_event" in compare_adjacent(left, costs(19), ordered=True)
+    assert "0/1" in check_next_event(costs(19))
+    with pytest.raises(ValueError, match="before demand"):
+        check_next_event(right)
+    with pytest.raises(ValueError, match="no adjacent"):
+        check_next_event({})
     with pytest.raises(ValueError, match="order"):
         costs(7)
     pairs[1]["requested"] = [2, 3, 4]

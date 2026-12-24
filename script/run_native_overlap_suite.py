@@ -10,7 +10,9 @@ from pathlib import Path
 from analyze_native_hit_overlap import compare_adjacent
 from analyze_native_hit_overlap import report as hit_report
 from analyze_native_pair_process import (
+    NEXT_EVENT_TRIAL,
     NEXT_TRIAL,
+    NEXT_TRIALS,
     PARALLEL_TRIALS,
     PREFIX_TRIALS,
     SERIAL_PARALLEL_COMPARISONS,
@@ -120,7 +122,11 @@ def summarize(root):
         "same streams/copies/cache and strict completion; original variants retain stream synchronization.\n"
         "parallel1_fast/parallel2_fast/parallel3_fast: same-cap parallel plus completed-prefetch planning fast path.\n"
     ]
-    if any((root / f"token{n}" / f"parallel2_{NEXT_TRIAL}").is_dir() for n in (5, 128)):
+    if any((root / f"token{n}" / f"parallel2_{NEXT_EVENT_TRIAL}").is_dir() for n in (5, 128)):
+        sections.insert(
+            0, "优化一 · 动态划分两轮专家计算。固定 tail2，提前规划下一层预取，使用 Event 等本层按需搬完再搬下一层。\n"
+        )
+    elif any((root / f"token{n}" / f"parallel2_{NEXT_TRIAL}").is_dir() for n in (5, 128)):
         sections.insert(
             0, "优化一 · 动态划分两轮专家计算。固定 tail2 分组，验证提前发布下一层预取能否缩短连续两层耗时。\n"
         )
@@ -186,8 +192,7 @@ def summarize(root):
         if any((root / f"token{tokens}" / name).is_dir() for name in PARALLEL_TRIALS):
             if (root / f"token{tokens}" / "baseline_hits").is_dir():
                 sections.append(
-                    "\nbaseline 与 baseline_hits 均为单行预测、预取上限 1、串行加载。"
-                    "后者在按需搬运时计算命中专家。\n"
+                    "\nbaseline 与 baseline_hits 均为单行预测、预取上限 1、串行加载。后者在按需搬运时计算命中专家。\n"
                 )
             if any(
                 name.endswith(("_merge_hits", "_early_hits", "_combo_hits"))
@@ -196,7 +201,7 @@ def summarize(root):
             ):
                 sections.append(
                     "_merge_hits 提前整理命中结果，_early_hits 提前计算并暂存下一层预测，"
-                    "_combo_hits 两项同时开启。均保留命中先算，只有 tail2_next 在本层最终等待前发布下一层预取。\n"
+                    "_combo_hits 两项同时开启。两种 tail2_next 组在最终等待前发布下一层预取。\n"
                 )
             if any((root / f"token{tokens}" / f"parallel2_{mode}").is_dir() for mode in PREFIX_TRIALS):
                 sections.append(
@@ -342,7 +347,8 @@ def main():
             summarize(root)
         comparable = summarize(root)
         failed |= not comparable
-        cross = {n: {} for n in args.tokens if f"parallel2_{NEXT_TRIAL}" in args.variant}
+        targets = [trial for trial in NEXT_TRIALS if f"parallel2_{trial}" in args.variant]
+        cross = {n: {} for n in args.tokens if targets}
         for tokens, variant, output in jobs:
             if not variant.endswith("_hits"):
                 continue
@@ -359,18 +365,19 @@ def main():
             with (root / "summary.txt").open("a", encoding="utf-8") as report:
                 report.write(f"\ntoken{tokens} {line}\n")
         for tokens, sides in cross.items():
-            if not all(f"parallel2_{trial}" in args.variant for trial in TAIL2_TRIALS):
+            if f"parallel2_{TAIL2_TRIAL}" not in args.variant:
                 continue
-            try:
-                if not comparable or not all(k in sides for k in TAIL2_TRIALS):
-                    raise ValueError("missing profile or inconsistent timed results")
-                line = compare_adjacent(sides[TAIL2_TRIAL], sides[NEXT_TRIAL])
-            except ValueError as exc:
-                failed = True
-                line = f"HIT_NEXT_UNAVAILABLE {exc}"
-            print(line, flush=True)
-            with (root / "summary.txt").open("a", encoding="utf-8") as report:
-                report.write(f"\ntoken{tokens} {line}\n")
+            for target in targets:
+                try:
+                    if not comparable or TAIL2_TRIAL not in sides or target not in sides:
+                        raise ValueError("missing profile or inconsistent timed results")
+                    line = compare_adjacent(sides[TAIL2_TRIAL], sides[target], ordered=target == NEXT_EVENT_TRIAL)
+                except ValueError as exc:
+                    failed = True
+                    line = f"HIT_NEXT_UNAVAILABLE {target} {exc}"
+                print(line, flush=True)
+                with (root / "summary.txt").open("a", encoding="utf-8") as report:
+                    report.write(f"\ntoken{tokens} {line}\n")
         if 128 in args.tokens:
             failed |= not append_event_diagnosis(root, args.variant)
         if 128 in args.tokens and any("query" in name for name in args.variant):

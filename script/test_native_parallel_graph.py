@@ -24,9 +24,12 @@ def run(
     hit_prefix4=False,
     hit_tail2=False,
     hit_adaptive=False,
+    hit_next_event=False,
 ):
     if sum((hit_prefix4, hit_tail2, hit_adaptive)) > 1:
         raise ValueError("select only one demand prefix policy")
+    if hit_next_event and not hit_tail2:
+        raise ValueError("--hit-next-event requires --hit-tail2")
     prefix = hit_prefix4 or hit_tail2 or hit_adaptive
     capacity = 8 if hit_tail2 or hit_adaptive else 4
     experts = 2 * capacity
@@ -117,7 +120,7 @@ def run(
         False,
         *([completion_mode] if completion_mode != "stream_sync" else []),
     )
-    policy = native.Policy(1, experts, 32, 0.9, 1.0, 0.5, 0.3, 0.01, True)
+    policy = native.Policy(2 if hit_next_event else 1, experts, 32, 0.9, 1.0, 0.5, 0.3, 0.01, True)
     tasks = [
         native.native_update_task(
             policy,
@@ -174,14 +177,50 @@ def run(
         raise RuntimeError("staged submission missing")
     if reuse_plan and not pair.reuse_plan:
         raise RuntimeError("native pair did not enable plan reuse")
+    if hit_next_event:
+        # A trailing next-layer prefetch uses its own cache and the same prefetch worker.
+        next_weights = destination.clone()
+        next_scales = torch.empty_like(target_scales)
+        next_scales.copy_(target_scales)
+        next_map = maps[0].clone().pin_memory()
+        next_ids = torch.tensor([[capacity]], dtype=torch.int64, pin_memory=True)
+        next_table = native.NativeTransfers(
+            [parts(source[e], scales[e]) for e in range(experts)],
+            [parts(next_weights[s], next_scales[s]) for s in range(capacity)],
+            [half, half, half_scale, half_scale],
+            int(loads[0].npu_stream),
+            "",
+            False,
+        )
+        following = native.native_update_task(
+            policy,
+            next_table,
+            1,
+            next_ids.numpy(),
+            None,
+            next_map.numpy(),
+            True,
+            2,
+            (source, scales, next_weights, next_scales, next_map, next_ids),
+        )
+        native.link_native_next_prefetch(tasks[1], following)
+        next_state = torch.zeros_like(states[0])
+        torch.npu.synchronize()
     sessions, aliases, dones, errors = [], [], [], []
 
     def forbidden():
         raise RuntimeError("unexpected Python replay callback")
 
     for task in tasks:
-        session = demand_session if prefix and task is tasks[1] else hs.Session(slots=1, backend="acl", device_id=0)
+        ordered_worker = hit_next_event and task is tasks[0]
+        if prefix and task is tasks[1]:
+            session = demand_session
+        else:
+            session = hs.Session(slots=2 if ordered_worker else 1, backend="acl", device_id=0)
         session.register_task(0, forbidden)
+        if ordered_worker:
+            session.register_task(1, forbidden)
+            session.install_native_task(1, following)
         session.install_native_task(0, task)
         session.start()
         sessions.append(session)
@@ -191,6 +230,12 @@ def run(
             raise RuntimeError("unknown protocol layout")
         dones.append(ctypes.c_uint64.from_address(info["host_address"] + 512))
         errors.append(ctypes.c_uint64.from_address(info["host_address"] + 520))
+    if hit_next_event:
+        info = sessions[0].info()
+        next_alias = aliases[0] + info["slot_stride"]
+        next_host = info["host_address"] + info["slot_stride"]
+        dones.append(ctypes.c_uint64.from_address(next_host + info["done_offset"]))
+        errors.append(ctypes.c_uint64.from_address(next_host + info["error_offset"]))
     events = []  # keep captured event objects alive
 
     def enqueue(force_completed):
@@ -220,7 +265,11 @@ def run(
             slots = torch.where(visible >= 0, visible, capacity).long()
             first_weights.copy_(storage.index_select(0, slots))
             first_scales.copy_(scale_storage.transpose(1, 2).index_select(0, slots))
+        if hit_next_event:
+            publish(int(compute.npu_stream), next_alias, next_state.data_ptr())
         wait(int(compute.npu_stream), aliases[1] + 512, states[1].data_ptr())
+        if hit_next_event:
+            wait(int(compute.npu_stream), next_alias + 512, next_state.data_ptr())
         if not prefix:
             compute.wait_event(done)
         device_map.copy_(maps[1], non_blocking=True)
@@ -280,6 +329,9 @@ def run(
         pf, demand = patterns[generation - 2 if hit_adaptive else generation % len(patterns)]
         if reuse_plan:
             maps[1].fill_(STALE_MAPPING)
+        if hit_next_event:
+            next_expert = capacity + generation % capacity
+            next_ids.fill_(next_expert)
         device_ids[0].copy_(torch.tensor(candidates(pf), device="npu"))
         device_ids[1].copy_(torch.tensor([demand], device="npu"))
         torch.npu.synchronize()
@@ -303,6 +355,12 @@ def run(
         torch.testing.assert_close(device_map.cpu(), maps[1], rtol=0, atol=0)
         if reuse_plan and sorted(maps[1].tolist()) != [-1, -1, -1, -1, 0, 1, 2, 3]:
             raise RuntimeError("paired prefetch plan did not fully replace stale mapping")
+        if hit_next_event:
+            slot = int(next_map[next_expert])
+            if slot < 0:
+                raise RuntimeError("next-layer prefetch missing after ordered copy")
+            torch.testing.assert_close(next_weights[slot].cpu(), source[next_expert], rtol=0, atol=0)
+            torch.testing.assert_close(next_scales[slot].cpu(), scales[next_expert], rtol=0, atol=0)
         if prefix:
             missing = sorted(e for e in demand if maps[0][e] < 0)
             shifted = max(0, len(missing) - 2)
@@ -359,6 +417,7 @@ if __name__ == "__main__":
     parser.add_argument("--hit-prefix4", action="store_true")
     parser.add_argument("--hit-tail2", action="store_true")
     parser.add_argument("--hit-adaptive", action="store_true")
+    parser.add_argument("--hit-next-event", action="store_true")
     args = parser.parse_args()
     try:
         run(
@@ -373,6 +432,7 @@ if __name__ == "__main__":
             args.hit_prefix4,
             args.hit_tail2,
             args.hit_adaptive,
+            args.hit_next_event,
         )
     except BaseException:
         traceback.print_exc()

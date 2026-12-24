@@ -360,3 +360,18 @@ tail2_next
 `parallel2_multi_tail2_next_combo_hits` 在图捕获时启用 `native_hit_next_prefetch`，默认关闭。仅对已配对层生效。上一批预取已完成交接，预取和按需的预测缓冲、映射及加载流相互独立。本层第二轮仍在最终等待及映射写回后读取权重。无预取配对的首层保持原顺序，末层无下一层请求。
 
 与 `parallel2_multi_tail2_combo_hits` 同批对照，先检查输出一致性与前移就绪时序。汇总中的 `HIT_NEXT` 仅使用连续、设备窗口可识别、两层均有按需搬运且下层有预取搬运的相邻层，按两层需求及实搬专家集合等条件匹配。检查提前发布是否缩短两批拷贝间隙、是否拉长本层搬运、下一层节省能否抵消前述成本。相邻两层跨度会重复覆盖中间层，正式时延以 Decode 和 TPOT 为准。
+
+### 只提前规划下一层预取，优先完成本层按需搬运
+
+在 `tail2_next` 的基础上，`parallel2_multi_tail2_next_event_combo_hits` 让 CPU 在本层最终等待前规划并提交下一层预取。预取加载流先等待本层按需加载流的 Event，收到信号后才开始搬运。这样可以利用本层按需搬运的尾段做准备工作，同时避免两层同时传输权重。
+
+```text
+时间 →
+本层按需   [前段搬运][最后两个专家及 scale 搬运][记录 Event]
+本层计算             [首轮][整理及预测][最终等待          ][第二轮]
+下层预取                               [规划提交][等 Event][搬运……]
+```
+
+`native_hit_next_event` 默认关闭，要求同时开启 `native_hit_next_prefetch` 和 `native_hit_tail2`。每条跨层依赖只在当前捕获图内复用。本层按需零加载时不记录设备 Event，下一层预取零加载时仍消费已记录的 Event。首层无配对和末层无预测时不建立依赖。
+
+对照组为原始 `parallel2_multi_tail2_combo_hits`。先检查输出一致性和 `HIT_NEXT_EVENT` 的设备顺序，再看 `HIT_NEXT` 中两批正间隔、本层按需拷贝占用及两层总时长，最终以正式 Decode 和 TPOT 判定收益。
