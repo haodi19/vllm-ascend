@@ -49,7 +49,7 @@ class Inputs:
     swiglu_beta: float = 0
 
 
-def methods():
+def methods(split_mlp=None):
     # Compile the two production functions without importing the Ascend runtime.
     tree = ast.parse((OPS / "moe_comm_method.py").read_text(encoding="utf-8"))
     nodes = [
@@ -61,6 +61,7 @@ def methods():
     scope = dict(
         torch=SimpleNamespace(npu=SimpleNamespace(current_stream=lambda: stream), where=torch.where),
         split_expert_compute=split.split_expert_compute,
+        unified_apply_mlp=split_mlp,
         replace=replace,
         build_token_dispatch_input=lambda fused_experts_input, topk_ids: replace(
             fused_experts_input, topk_ids=topk_ids
@@ -81,7 +82,7 @@ def methods():
         [2, -1, 1, 0, -1, -1],
     ],
 )
-@pytest.mark.parametrize("prepare_merge,prepare_tail", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize("prepare_merge,prepare_tail", [(False, False), (True, False), (True, True), (True, "w13")])
 @pytest.mark.parametrize("early", [False, True])
 def test_split_capture(initial, prepare_merge, prepare_tail, early):
     mapping = torch.tensor(initial)
@@ -105,6 +106,14 @@ def test_split_capture(initial, prepare_merge, prepare_tail, early):
         if prepare_tail:
             pending = mapping[:3] < 0
             mapping[:3][pending] = -2 - torch.tensor([2, 0, 1])[pending]
+            if prepare_tail == "w13":
+
+                def complete():
+                    log.append("wait")
+                    mapping.copy_(torch.tensor([2, 0, 1, -1, -1, -1]))
+
+                before_weight_wait(wait_w13=lambda: log.append("w13"), wait_w2=complete)
+                return
             before_weight_wait(prepare_tail=True)
         else:
             before_weight_wait()
@@ -140,7 +149,13 @@ def test_split_capture(initial, prepare_merge, prepare_tail, early):
         _apply_mlp=mlp,
         token_dispatcher=SimpleNamespace(token_dispatch=dispatch, token_combine=combine),
     )
-    out = methods()(
+
+    def split_mlp(*, mlp_compute_input, before_down):
+        log.append("gate")
+        before_down()
+        return mlp(mlp_compute_input)
+
+    out = methods(split_mlp)(
         comm,
         fused_experts_input=inputs,
         update=update,
@@ -154,7 +169,10 @@ def test_split_capture(initial, prepare_merge, prepare_tail, early):
     assert torch.equal(out.expert_tokens, torch.tensor([3, 2, 1]))
     prefix = ["publish", "dispatch", "gmm"] + (["prediction"] if early else [])
     tail = ["dispatch", "wait", "prefetch"] if prepare_tail else ["wait", "prefetch", "dispatch"]
-    assert log == prefix + tail + ["gmm", "combine"]
+    if prepare_tail == "w13":
+        assert log == prefix + ["w13", "dispatch", "gate", "wait", "gmm", "prefetch", "combine"]
+    else:
+        assert log == prefix + tail + ["gmm", "combine"]
 
 
 @pytest.mark.parametrize("prepare_merge", [True, False])

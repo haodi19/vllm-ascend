@@ -126,6 +126,9 @@ def validate_native_update_config(config):
     prepare_tail = config.get("native_hit_prepare_tail", False)
     if not isinstance(prepare_tail, bool) or (prepare_tail and not next_event):
         raise ValueError("native_hit_prepare_tail requires native_hit_next_event")
+    split_w13 = config.get("native_hit_w13", False)
+    if not isinstance(split_w13, bool) or (split_w13 and (not next_event or prepare_tail)):
+        raise ValueError("native_hit_w13 requires native_hit_next_event without native_hit_prepare_tail")
     extra = config.get("native_prefetch_extra_layers")
     fence = config.get("native_parallel_layer_fence", "off")
     if fence not in ("off", "full", "weights") or (
@@ -315,6 +318,7 @@ class NativeUpdateRuntime:
         self.hit_prefix4 = getattr(manager.offload_config, "native_hit_prefix4", False)
         self.hit_tail2 = getattr(manager.offload_config, "native_hit_tail2", False)
         self.hit_adaptive = getattr(manager.offload_config, "native_hit_adaptive", False)
+        self.hit_w13 = getattr(manager.offload_config, "native_hit_w13", False)
         self.hit_prepare_tail = getattr(manager.offload_config, "native_hit_prepare_tail", False)
         self.hit_next_event = getattr(manager.offload_config, "native_hit_next_event", False)
         if self.hit_next_event and not hasattr(self.native, "link_native_next_prefetch"):
@@ -488,6 +492,13 @@ class NativeUpdateRuntime:
             ]
             self._add_scale(layer.w13_weight_scale_fp32, cpu_sources, sources, destinations, sizes, derived=True)
             targets["w13_weight_scale_fp32"] = (layer.w13_weight_scale_fp32, tensor_layout(layer.w13_weight_scale_fp32))
+        if getattr(self, "hit_w13", False) is True and tuple(targets) != (
+            "w13_weight",
+            "w2_weight",
+            "w13_weight_scale",
+            "w2_weight_scale",
+        ):
+            raise ValueError("early W13 requires W13, W2 and their scales in descriptor order")
         self.targets.append(targets)
         self.descriptors.append((sources, sizes, list(targets)))
         extra = (self.completion_mode,) if self.completion_mode != "stream_sync" else ()
@@ -713,7 +724,7 @@ class NativeUpdateRuntime:
             )
             prefix_slot = demand.next_slot if prefix else None
 
-            def compute_hits():
+            def compute_hits(*, wait_w13=None, wait_w2=None):
                 # Publish demand first. Only the GMM reads prefetched weights.
                 if done is not None:
                     stream.wait_event(done)
@@ -722,7 +733,11 @@ class NativeUpdateRuntime:
                 ordered = prefix_slot is not None and getattr(self, "hit_next_event", False)
                 if ordered:
                     next_slot = prefetch.next_slot
-                if ordered and getattr(self, "hit_prepare_tail", False):
+                if wait_w13 is not None:
+                    before_weight_wait(wait_w13=wait_w13, wait_w2=wait_w2)
+                    if not self._reported_next_event:
+                        print("[MOE-NATIVE] HIT_W13_CAPTURED", flush=True)
+                elif ordered and getattr(self, "hit_prepare_tail", False):
                     before_weight_wait(prepare_tail=True)
                     if not self._reported_next_event:
                         print("[MOE-NATIVE] HIT_PREPARE_TAIL_CAPTURED", flush=True)
@@ -745,5 +760,8 @@ class NativeUpdateRuntime:
                         print("[MOE-NATIVE] HIT_NEXT_EVENT_CAPTURED", flush=True)
                         self._reported_next_event = True
 
-            demand.launch(stream, None, args, before_wait=compute_hits)
+            if prefix_slot is not None and getattr(self, "hit_w13", False) is True:
+                demand.launch(stream, None, args, before_wait=compute_hits, split_w13=True)
+            else:
+                demand.launch(stream, None, args, before_wait=compute_hits)
         device_mapping.copy_(manager.log2phy_h, non_blocking=True)

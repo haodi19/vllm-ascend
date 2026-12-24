@@ -40,6 +40,7 @@ from analyze_native_pair_process import (
     PREP_TRIAL,
     SUM_HIT_TRIALS,
     TAIL2_TRIALS,
+    W13_TRIAL,
 )
 from moe_host_affinity import read_host_affinity, resolve_host_cpus
 from moe_host_memory import (
@@ -458,8 +459,10 @@ def verify_parallel_trial(trial, service_log):
         raise RuntimeError("demand tail2 prefix capture does not match selected trial")
     if ("[MOE-NATIVE] HIT_NEXT_PREFETCH_CAPTURED" in service_log) != (trial in NEXT_TRIALS):
         raise RuntimeError("next-layer prefetch capture does not match selected trial")
-    if ("[MOE-NATIVE] HIT_NEXT_EVENT_CAPTURED" in service_log) != (trial in (NEXT_EVENT_TRIAL, PREP_TRIAL)):
+    if ("[MOE-NATIVE] HIT_NEXT_EVENT_CAPTURED" in service_log) != (trial in (NEXT_EVENT_TRIAL, PREP_TRIAL, W13_TRIAL)):
         raise RuntimeError("next-layer event capture does not match selected trial")
+    if ("[MOE-NATIVE] HIT_W13_CAPTURED" in service_log) != (trial == W13_TRIAL):
+        raise RuntimeError("W13 capture does not match selected trial")
     if ("[MOE-NATIVE] HIT_PREPARE_TAIL_CAPTURED" in service_log) != (trial == PREP_TRIAL):
         raise RuntimeError("tail dispatch capture does not match selected trial")
     if ("[MOE-NATIVE] HIT_PREFIX4_CAPTURED" in service_log) != (trial == PREFIX_TRIAL):
@@ -588,8 +591,10 @@ def service_command(
             offload["native_hit_tail2"] = True
             if parallel_trial in NEXT_TRIALS:
                 offload["native_hit_next_prefetch"] = True
-            if parallel_trial in (NEXT_EVENT_TRIAL, PREP_TRIAL):
+            if parallel_trial in (NEXT_EVENT_TRIAL, PREP_TRIAL, W13_TRIAL):
                 offload["native_hit_next_event"] = True
+            if parallel_trial == W13_TRIAL:
+                offload["native_hit_w13"] = True
             if parallel_trial == PREP_TRIAL:
                 offload["native_hit_prepare_tail"] = True
         elif parallel_trial == ADAPTIVE_TRIAL:
@@ -897,7 +902,8 @@ def main():
                     *(["--vote"] if args.parallel_trial == "vote" else []),
                     *(["--hit-prefix4"] if args.parallel_trial == PREFIX_TRIAL else []),
                     *(["--hit-tail2"] if args.parallel_trial in TAIL2_TRIALS else []),
-                    *(["--hit-next-event"] if args.parallel_trial in (NEXT_EVENT_TRIAL, PREP_TRIAL) else []),
+                    *(["--hit-next-event"] if args.parallel_trial in (NEXT_EVENT_TRIAL, PREP_TRIAL, W13_TRIAL) else []),
+                    *(["--hit-w13"] if args.parallel_trial == W13_TRIAL else []),
                     *(["--hit-prepare-tail"] if args.parallel_trial == PREP_TRIAL else []),
                     *(["--hit-adaptive"] if args.parallel_trial == ADAPTIVE_TRIAL else []),
                     *(["--device-ordered"] if args.parallel_trial in (*EVENT_TRIALS, *LAYER_FENCES) else []),

@@ -43,8 +43,12 @@ def split_expert_compute(
 
     hit_stage = []
 
-    def compute_hits(*, prepare_tail=False):
-        if prepare_tail and (not prepare_merge or dispatch_tail is None or compute_tail is None):
+    def compute_hits(*, prepare_tail=False, wait_w13=None, wait_w2=None):
+        if (wait_w13 is None) != (wait_w2 is None) or (prepare_tail and wait_w13 is not None):
+            raise RuntimeError("expected a single pair of projection waits")
+        if (prepare_tail or wait_w13 is not None) and (
+            not prepare_merge or dispatch_tail is None or compute_tail is None
+        ):
             raise RuntimeError("tail preparation requires split dispatch and early merge")
         if prepare_merge:
             ids = inputs.topk_ids
@@ -71,13 +75,16 @@ def split_expert_compute(
         if before_wait_tail is not None:
             before_wait_tail()
         tail = None
-        if prepare_tail:
+        if wait_w13 is not None:
+            wait_w13()
+        if prepare_tail or wait_w13 is not None:
             # The slots are fixed by this replay's demand plan. Only permute
             # activations and row indices here, after publishing the next layer.
             pending = valid & (physical <= _PENDING_BASE)
             dispatch = dispatch_tail(torch.where(pending, _PENDING_BASE - physical, slots))
             indices = dispatch.combine_metadata.expanded_row_idx.reshape(-1).abs().long()
-            tail = (dispatch, indices, pending)
+            result = compute_tail(dispatch, wait_w2=wait_w2) if wait_w2 is not None else None
+            tail = (dispatch, indices, pending, result)
         hit_stage.append((hit, (resident, first, first_event), prepared, tail))
 
     update(before_weight_wait=compute_hits)
@@ -94,9 +101,9 @@ def split_expert_compute(
             missing, second, event = run_stage(torch.where(use_miss, final, slots))
             idx = second.combine_metadata.expanded_row_idx.reshape(-1).abs().long()
         else:
-            dispatch, idx, use_miss = tail
+            dispatch, idx, use_miss, result = tail
             # update() has now waited for all weights and written the final map.
-            missing, second, event = compute_tail(dispatch)
+            missing, second, event = compute_tail(dispatch) if result is None else result
         if missing.size(0) != hit.numel():
             raise RuntimeError("hit overlap needs fixed-size AllGather dispatch")
         ordered = torch.where(use_miss.reshape(-1, 1), torch.index_select(missing, 0, idx), resident)

@@ -6,7 +6,14 @@ from collections import defaultdict
 from decimal import Decimal
 from statistics import fmean
 
-from analyze_native_pair_process import ADAPTIVE_TRIAL, NEXT_EVENT_TRIAL, PREFIX_TRIALS, PREP_TRIAL, TAIL2_TRIALS
+from analyze_native_pair_process import (
+    ADAPTIVE_TRIAL,
+    NEXT_EVENT_TRIAL,
+    PREFIX_TRIALS,
+    PREP_TRIAL,
+    TAIL2_TRIALS,
+    W13_TRIAL,
+)
 from analyze_native_parallel_gain import read_pairs
 from check_moe_cover_window import TAIL_RESERVE, stage_costs, tail_index
 from diagnose_mte_wait_timeline import HANDSHAKE
@@ -242,7 +249,27 @@ def prefix_summary(pairs, timeline, batches, *, tail2=False, adaptive=False):
     )
 
 
-def adjacent_costs(timeline, pairs, batches):
+def w13_windows(track):
+    """Index only paired demand. Unpaired first layers have no prefix wait."""
+    expected = ("publish", "wait", "gmm", "gmm", "wait", "gmm", "wait", "gmm")
+    tasks = sorted(track)
+    windows = []
+    barriers = {}
+    for i, (_, start, kind) in enumerate(tasks):
+        if kind != "publish" or i + 1 == len(tasks) or tasks[i + 1][2] != "wait":
+            continue
+        block = tasks[i : i + len(expected)]
+        if tuple(t[2] for t in block) != expected:
+            raise ValueError("invalid W13 demand sequence")
+        if any(a >= b for a, b, _ in block) or any(a[1] > b[0] for a, b in zip(block, block[1:])):
+            raise ValueError("invalid W13 device order")
+        _, prefix, up, down, gate_wait, gate, final, tail = block
+        windows.append((start, [up[:2], down[:2]], *final[:2], gate[0]))
+        barriers[start] = (prefix[1], gate_wait[1], gate[1], tail[1])
+    return windows, barriers
+
+
+def adjacent_costs(timeline, pairs, batches, *, w13=False):
     """Use only consecutive, unambiguous windows on a single demand stream."""
     tracks = [
         track
@@ -251,7 +278,12 @@ def adjacent_costs(timeline, pairs, batches):
     ]
     if len(tracks) != 1:
         raise ValueError("expected one demand compute stream")
-    windows = sorted(timeline.hit_windows())
+    if w13:
+        windows, barriers = w13_windows(tracks[0])
+        if len(windows) < len(pairs):
+            raise ValueError("incomplete W13 device windows")
+    else:
+        windows = sorted(timeline.hit_windows())
     starts = [w[0] for w in windows]
     tails = tail_index(timeline.tasks)
     if any(a[3] > b[0] for a, b in zip(windows, windows[1:])):
@@ -259,17 +291,33 @@ def adjacent_costs(timeline, pairs, batches):
     mapped = {}
     for pair in pairs:
         rows = batches.get(pair["demand_call"], [])
+        if w13:
+            loads = len(pair["demand_loaded"])
+            shifted = prefix_size(loads, tail2=True)
+            if pair.get("shifted") != shifted or len(rows) != loads * PARTS:
+                raise ValueError("inconsistent W13 demand plan or copy count")
         if not rows:
             continue
         index = bisect_right(starts, rows[0][0]) - 1
         if index < 0:
+            if w13:
+                raise ValueError("missing W13 publication")
             continue
         win = windows[index]
-        if rows[-1][1] > win[3] or (win[0], win[2]) not in timeline.prefix_waits:
+        if w13:
+            prefix_end, gate_ready, gate_end, second_end = barriers[win[0]]
+            if shifted and rows[shifted * PARTS - 1][1] > prefix_end:
+                raise ValueError("prefix wait returned before prefix completion")
+            # Last expert is submitted in W13, W13 scale, W2, W2 scale order.
+            if rows[-3][1] > gate_ready or rows[-1][1] > win[3]:
+                raise ValueError("projection wait returned before weight or scale completion")
+        elif rows[-1][1] > win[3] or (win[0], win[2]) not in timeline.prefix_waits:
             continue
         if index in mapped:
             raise ValueError("ambiguous cross-layer demand correspondence")
-        if stage_costs(win, tails) is not None:
+        if w13:
+            mapped[index] = pair, rows, second_end
+        elif stage_costs(win, tails) is not None:
             mapped[index] = pair, rows, tails[win[2], win[3]][0][-1][1]
 
     def signature(pair):
@@ -303,6 +351,8 @@ def adjacent_costs(timeline, pairs, batches):
         busy = sum(b - a for a, b, _ in copies)
         next_busy = sum(b - a for a, b, _ in pf)
         gap = pf[0][0] - copies[-1][1]
+        gate_end = barriers[start][2] if w13 else tails[wait_start, wait_end][0][0][1]
+        gate_overlap = demand.duration(second_start, gate_end)
         values = (
             first_end - start,
             next_start - first_end,
@@ -322,6 +372,10 @@ def adjacent_costs(timeline, pairs, batches):
             second_start - wait_end,
             first_end - wait_end,
             first_end - first[-1][1],
+            gate_overlap,
+            100 * (gate_overlap > 0),
+            first_end - copies[-1][1],
+            second_start - copies[-1][1],
         )
         groups[signature(current), signature(following)].append(tuple(map(float, values)))
     return groups
@@ -338,7 +392,7 @@ def check_next_event(groups):
     return f"HIT_NEXT_EVENT 下层预取早于本层末笔按需完成 {early}/{len(gaps)}，最小间隔 {min(gaps):.3f} μs。\n"
 
 
-def compare_adjacent(control, trial, *, ordered=False, prepared=False):
+def compare_adjacent(control, trial, *, ordered=False, prepared=False, w13=False):
     """Compare repeat visits with identical two-layer demand, prefetch and actual load sets."""
     shared = control.keys() & trial.keys()
     weights = {k: min(len(control[k]), len(trial[k])) for k in shared}
@@ -348,6 +402,8 @@ def compare_adjacent(control, trial, *, ordered=False, prepared=False):
     counts = [sum(map(len, side.values())) for side in (control, trial)]
     source = "tail2_next_event" if prepared else "tail2"
     target = "tail2_next_event_prep" if prepared else "tail2_next_event" if ordered else "tail2_next"
+    if w13:
+        source, target = "tail2_next_event", "tail2_next_event_w13"
     lines = [
         f"HIT_NEXT {source} → {target} 同工作量权重={n}，两组可用相邻层={counts[0]}/{counts[1]}。单位 μs。",
         "仅相邻层均有按需搬运且下一层有预取搬运的完整窗口，按两层层号、行数、需求和实搬 ID 集合分层。",
@@ -368,13 +424,20 @@ def compare_adjacent(control, trial, *, ordered=False, prepared=False):
         "上述两批拷贝占用并集",
         "上述两批之间的正间隔（含零）",
     )
-    if prepared:
+    if prepared or w13:
         labels += (
             "本层首轮末笔 GMM 结束至最终等待入口",
             "本层最终等待",
-            "本层最终等待返回至第二轮首笔 GMM 开始",
+            "第二轮首笔 GMM 起点减最终等待返回（负值为提前）" if w13 else "本层最终等待返回至第二轮首笔 GMM 开始",
             "本层最终等待返回至第二轮结束",
             "本层首轮末笔 GMM 结束至第二轮结束",
+        )
+    if w13:
+        labels += (
+            "第二轮首笔 GMM 与按需拷贝交集（含零）",
+            "第二轮首笔 GMM 与按需拷贝重叠比例（%）",
+            "按需末笔结束至第二轮结束",
+            "第二轮首笔 GMM 起点减按需末笔结束（负值为提前）",
         )
     for i, name in enumerate(labels):
         a, b = (sum(w * fmean(r[i] for r in side[k]) for k, w in weights.items()) / n for side in (control, trial))
@@ -392,6 +455,17 @@ def report(folder, *, adjacent=None):
     read_model_rows(
         folder, serial=not folder.name.startswith("parallel"), by_call=batches, observe_device=timeline.observe
     )
+    if trial == W13_TRIAL:
+        groups = adjacent_costs(timeline, pairs, batches, w13=True)
+        checked = check_next_event(groups)
+        if adjacent is not None:
+            adjacent[trial] = groups
+        visits = [row for rows in groups.values() for row in rows]
+        return (
+            f"{checked}HIT_W13 {folder.name} 相邻非空窗口 {len(visits)}，"
+            f"第二轮首笔 GMM 与按需拷贝重叠 {fmean(r[19] for r in visits):.2f}%，"
+            f"交集均值（含零）{fmean(r[18] for r in visits):.3f} μs。"
+        )
     active = timeline.inside_handshake()
     if not active.spans:
         raise ValueError("no identifiable GMM inside same-stream publish/wait")

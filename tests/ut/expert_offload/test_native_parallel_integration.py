@@ -137,6 +137,37 @@ class ParallelIntegration(unittest.TestCase):
             if demand:
                 self.assertEqual(values["worker_config"].host_sync_idle_mode, "yield")
 
+    def test_split_wait_capture_requires_both_waits_in_order(self):
+        tree = ast.parse((ROOT / "vllm_ascend/expert_offload/host_sync.py").read_text(encoding="utf-8"))
+        cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "MteHostDispatcher")
+        method = next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == "launch")
+        namespace = {}
+        exec(compile(ast.Module(body=[method], type_ignores=[]), "launch", "exec"), namespace)
+        log = []
+        dispatcher = SimpleNamespace(
+            parallel_prefetch_task=object(),
+            w13_ready=[SimpleNamespace(data_ptr=lambda: 2)],
+            _publish_task=lambda *args: (0, 1, 3, 4),
+            _completion_address=lambda slot, request: request + 512,
+            wait=lambda *args: log.append(args),
+        )
+
+        def capture(*phases):
+            def callback(**waits):
+                for key in phases:
+                    waits[key]()
+
+            namespace["launch"](dispatcher, SimpleNamespace(npu_stream=1), None, (), callback, split_w13=True)
+
+        capture("wait_w13", "wait_w2")
+        self.assertEqual(log, [(1, 2, 4), (1, 515, 4)])
+        for order in ((), ("wait_w13",), ("wait_w2",), ("wait_w13", "wait_w13"), ("wait_w13", "wait_w2", "wait_w2")):
+            with self.assertRaises(RuntimeError):
+                capture(*order)
+        dispatcher.parallel_prefetch_task = None
+        with self.assertRaisesRegex(RuntimeError, "paired demand"):
+            capture("wait_w13", "wait_w2")
+
     def test_parallel_link_preserves_legacy_arguments_and_consumes_pair_once(self):
         tree = ast.parse((ROOT / "vllm_ascend/expert_offload/host_sync.py").read_text(encoding="utf-8"))
         cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "MteHostDispatcher")
@@ -593,11 +624,25 @@ class ParallelIntegration(unittest.TestCase):
             "parallel2_multi_tail2_next_combo_hits",
             "parallel2_multi_tail2_next_event_combo_hits",
             "parallel2_multi_tail2_next_event_prep_combo_hits",
+            "parallel2_multi_tail2_next_event_w13_combo_hits",
         )
         work, routes = contrasts(groups)
         self.assertIn((groups[0], groups[1]), routes)
         self.assertNotIn((groups[0], groups[1]), work)
-        for indices in ((1, 2), (3, 4), (1, 3), (2, 4), (2, 5), (2, 6), (5, 6), (6, 7), (6, 8), (6, 9), (9, 10)):
+        for indices in (
+            (1, 2),
+            (3, 4),
+            (1, 3),
+            (2, 4),
+            (2, 5),
+            (2, 6),
+            (5, 6),
+            (6, 7),
+            (6, 8),
+            (6, 9),
+            (9, 10),
+            (9, 11),
+        ):
             comparison = tuple(groups[i] for i in indices)
             self.assertIn(comparison, work)
             self.assertIn(comparison, routes)
@@ -677,6 +722,14 @@ class ParallelIntegration(unittest.TestCase):
                 log += "[MOE-NATIVE] HIT_NEXT_EVENT_CAPTURED\n"
                 for bad in ({"native_hit_next_prefetch": False}, {"native_hit_next_event": 1}):
                     with self.assertRaisesRegex(ValueError, "next_event"):
+                        runtime.validate_native_update_config({**cfg, **bad})
+            self.assertEqual(cfg.get("native_hit_w13", False), "_w13_" in name)
+            if "_w13_" in name:
+                with self.assertRaisesRegex(RuntimeError, "W13"):
+                    verify_parallel_trial(trial, log)
+                log += "[MOE-NATIVE] HIT_W13_CAPTURED\n"
+                for bad in ({"native_hit_next_event": False}, {"native_hit_w13": 1}, {"native_hit_prepare_tail": True}):
+                    with self.assertRaisesRegex(ValueError, "hit_w13"):
                         runtime.validate_native_update_config({**cfg, **bad})
             self.assertEqual(cfg.get("native_hit_prepare_tail", False), "_prep_" in name)
             if "_prep_" in name:

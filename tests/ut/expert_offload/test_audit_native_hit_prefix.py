@@ -198,7 +198,7 @@ def test_tail2_adjacent_device_comparison():
     assert metrics[:4] == (23, 7, 23, 53)
     assert metrics[4:7] == (-9, -8, 4)
     assert metrics[11:13] == (12, 0)
-    assert metrics[13:] == (2, 10, 1, 4, 16)
+    assert metrics[13:] == (2, 10, 1, 4, 16, 0, 0, 5, 2)
     report = compare_adjacent(left, costs(19), prepared=True)
     assert "tail2_next_event → tail2_next_event_prep" in report
     assert "等待返回至第二轮首笔 GMM 开始 1.000" in report
@@ -219,3 +219,21 @@ def test_tail2_adjacent_device_comparison():
     pairs[1]["layer"] -= 1
     batches[3] = []
     assert not costs(11)
+    pairs[1]["requested"] = [2, 3]
+    batches[3] = [(a + 30, b + 30, size) for a, b, size in batches[1]]
+    batches[2] = [(Decimal(t), Decimal(t + 2), None) for t in range(19, 27, 2)]
+    for pair in pairs:
+        pair["shifted"] = 0
+    for i in (0, 30):
+        timeline.tasks[0].remove((i + 21, i + 22, "gmm"))
+        timeline.tasks[0].remove((i + 10, i + 20, "wait"))
+        timeline.tasks[0].extend([(i + 9, i + 12, "wait"), (i + 13, i + 16, "gmm"), (i + 16, i + 20, "wait")])
+    split = adjacent_costs(timeline, pairs, batches, w13=True)
+    assert next(iter(split.values()))[0][18:] == (2, 100, 5, -6)
+    assert "tail2_next_event_w13" in compare_adjacent(left, split, w13=True)
+    batches[1][1] = (9, 13, None)
+    with pytest.raises(ValueError, match="projection wait"):
+        adjacent_costs(timeline, pairs, batches, w13=True)
+    timeline.tasks[0].remove((16, 20, "wait"))
+    with pytest.raises(ValueError, match="invalid W13"):
+        adjacent_costs(timeline, pairs, batches, w13=True)

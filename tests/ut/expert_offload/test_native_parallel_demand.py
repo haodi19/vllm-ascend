@@ -399,6 +399,9 @@ class DemandPrefix(unittest.TestCase):
     def test_tail_dispatch_slots_are_private_until_completion(self):
         self.check_prefix(("tail2_prep",), following=True)
 
+    def test_w13_generation_with_and_without_loads(self):
+        self.check_prefix(("tail2_w13",), following=True)
+
     def test_tail2_and_generation(self):
         self.check_prefix(("tail2",))
 
@@ -427,16 +430,17 @@ class DemandPrefix(unittest.TestCase):
             lrc.native_update_task(policy, table, 0, np.array([[0]]), None, pf, True, 2, (source, destination)),
             lrc.native_update_task(policy, table.fork_stream(0), 0, ids, None, final, False, 2, (source, destination)),
         ]
-        signal = np.zeros(2, dtype=np.uint64)
+        signal = np.zeros(3, dtype=np.uint64)
+        mode_args = (*policy_args, signal.ctypes.data + 16) if policy_args == ("tail2_w13",) else policy_args
 
-        def link(snapshot, mode=policy_args):
+        def link(snapshot, mode=mode_args):
             return lrc.link_native_parallel_tasks(
                 *tasks,
                 completed_fastpath=True,
                 hit_prefix=(snapshot, signal.ctypes.data, signal.ctypes.data + 8, "", *mode),
             )
 
-        for mode in (("unknown",), (True,), ("tail2", "tail2")):
+        for mode in (("unknown",), (True,), ("tail2", "tail2"), ("tail2_w13",), ("tail2_w13", signal.ctypes.data)):
             with self.assertRaises(ValueError):
                 link(visible, mode)
 
@@ -504,7 +508,9 @@ class DemandPrefix(unittest.TestCase):
             self.assertEqual(np.flatnonzero(final >= 0).tolist(), ids[0].tolist())
             np.testing.assert_array_equal(destination[final[ids[0]]], source[ids[0]])
             np.testing.assert_array_equal(visible[visible >= 0], final[visible >= 0])
-            if policy_args == ("tail2_prep",):
+            if policy_args == ("tail2_w13",):
+                self.assertEqual(signal[2], gen)
+            if policy_args in (("tail2_prep",), ("tail2_w13",)):
                 pending = (visible < 0) & (final >= 0)
                 self.assertEqual(pending.sum(), min(2, n))
                 np.testing.assert_array_equal(-2 - visible[pending], final[pending])

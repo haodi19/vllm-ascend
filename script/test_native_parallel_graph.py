@@ -26,9 +26,12 @@ def run(
     hit_adaptive=False,
     hit_next_event=False,
     hit_prepare_tail=False,
+    hit_w13=False,
 ):
     if sum((hit_prefix4, hit_tail2, hit_adaptive)) > 1:
         raise ValueError("select only one demand prefix policy")
+    if hit_w13 and (not hit_next_event or hit_prepare_tail):
+        raise ValueError("--hit-w13 requires --hit-next-event without --hit-prepare-tail")
     if hit_prepare_tail and not hit_next_event:
         raise ValueError("--hit-prepare-tail requires --hit-next-event")
     if hit_next_event and not hit_tail2:
@@ -164,7 +167,13 @@ def run(
             ready.data_ptr(),
             str(path.resolve()),
         )
-        if hit_tail2:
+        if hit_w13:
+            w13_ready = torch.zeros_like(ready)
+            w13_weights = torch.empty_like(first_weights[:, :half])
+            scale_rows = half_scale // first_scales.size(2)
+            w13_scales = torch.empty_like(first_scales[:, :scale_rows])
+            options["hit_prefix"] += ("tail2_w13", w13_ready.data_ptr())
+        elif hit_tail2:
             options["hit_prefix"] += ("tail2_prep" if hit_prepare_tail else "tail2",)
         elif hit_adaptive:
             options["hit_prefix"] += ("adaptive",)
@@ -270,6 +279,11 @@ def run(
             first_scales.copy_(scale_storage.transpose(1, 2).index_select(0, slots))
         if hit_next_event:
             publish(int(compute.npu_stream), next_alias, next_state.data_ptr())
+        if hit_w13:
+            wait(int(compute.npu_stream), w13_ready.data_ptr(), states[1].data_ptr())
+            pending_slots = torch.where(visible <= -2, -2 - visible, capacity).long()
+            w13_weights.copy_(storage[:, :half].index_select(0, pending_slots))
+            w13_scales.copy_(scale_storage.transpose(1, 2)[:, :scale_rows].index_select(0, pending_slots))
         wait(int(compute.npu_stream), aliases[1] + 512, states[1].data_ptr())
         if hit_next_event:
             wait(int(compute.npu_stream), next_alias + 512, next_state.data_ptr())
@@ -373,7 +387,11 @@ def run(
             moved_counts.add(shifted)
             expected = maps[1].clone()
             pending = missing[shifted:]
-            expected[pending] = -2 - maps[1][pending] if hit_prepare_tail else -1
+            expected[pending] = -2 - maps[1][pending] if hit_prepare_tail or hit_w13 else -1
+            if hit_w13:
+                for e in pending:
+                    torch.testing.assert_close(w13_weights[e].cpu(), source[e, :half], rtol=0, atol=0)
+                    torch.testing.assert_close(w13_scales[e].cpu(), scales[e].T[:scale_rows], rtol=0, atol=0)
             torch.testing.assert_close(visible.cpu(), expected, rtol=0, atol=0)
             for e, slot in enumerate(expected.tolist()):
                 if slot >= 0:
@@ -422,6 +440,7 @@ if __name__ == "__main__":
     parser.add_argument("--hit-tail2", action="store_true")
     parser.add_argument("--hit-adaptive", action="store_true")
     parser.add_argument("--hit-next-event", action="store_true")
+    parser.add_argument("--hit-w13", action="store_true")
     parser.add_argument("--hit-prepare-tail", action="store_true")
     args = parser.parse_args()
     try:
@@ -439,6 +458,7 @@ if __name__ == "__main__":
             args.hit_adaptive,
             args.hit_next_event,
             args.hit_prepare_tail,
+            args.hit_w13,
         )
     except BaseException:
         traceback.print_exc()

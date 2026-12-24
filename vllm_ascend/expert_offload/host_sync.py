@@ -443,6 +443,8 @@ class MteHostDispatcher:
         if self.hit_prefix:
             self.prefix_library = str(library_path)
             self.prefix_ready = torch.zeros_like(self.states)
+            if getattr(native, "hit_w13", False) is True:
+                self.w13_ready = torch.zeros_like(self.states)
             self.prefix_maps = torch.empty(
                 (self.SLOT_CAPACITY, manager.log2phy_h.numel()), dtype=manager.log2phy_h.dtype, pin_memory=True
             )
@@ -786,6 +788,8 @@ class MteHostDispatcher:
                     )
                     if self.hit_adaptive:
                         options["hit_prefix"] += ("adaptive",)
+                    elif getattr(native, "hit_w13", False) is True:
+                        options["hit_prefix"] += ("tail2_w13", self.w13_ready[slot].data_ptr())
                     elif self.hit_tail2:
                         prep = getattr(native, "hit_prepare_tail", False) is True
                         options["hit_prefix"] += ("tail2_prep" if prep else "tail2",)
@@ -867,8 +871,26 @@ class MteHostDispatcher:
         self.wait(pointer, self.prefix_ready[slot].data_ptr(), self.state_base + slot * self.STATE_BYTES)
         device_mapping.copy_(self.prefix_maps[slot], non_blocking=True)
 
-    def launch(self, stream, callback, args, before_wait=None):
+    def launch(self, stream, callback, args, before_wait=None, *, split_w13=False):
+        if split_w13 and (before_wait is None or not hasattr(self, "w13_ready") or self.parallel_prefetch_task is None):
+            raise RuntimeError("W13 waits require a paired demand with a compute callback")
         slot, pointer, request, state = self._publish_task(stream, callback, args)
+        if split_w13:
+            # Graph capture only. Both waits use the same request generation.
+            addresses = (self.w13_ready[slot].data_ptr(), self._completion_address(slot, request))
+            phase = 0
+
+            def insert_wait(index):
+                nonlocal phase
+                if phase != index or int(stream.npu_stream) != pointer:
+                    raise RuntimeError("invalid W13/W2 capture order or stream")
+                self.wait(pointer, addresses[index], state)
+                phase += 1
+
+            before_wait(wait_w13=lambda: insert_wait(0), wait_w2=lambda: insert_wait(1))
+            if phase != len(addresses):
+                raise RuntimeError("missing final demand wait in W13 capture")
+            return
         if before_wait is not None:
             before_wait()
             # Drain Torch submission before inserting the strict ACL wait.

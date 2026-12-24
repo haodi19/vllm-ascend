@@ -88,7 +88,7 @@ class NativeTransfers {
   }
   // Decode descriptors start with w13 and w2, followed by scale components.
   static constexpr size_t kWeightParts = 2;
-  template <class Record = std::nullptr_t, class Prefix = std::nullptr_t>
+  template <bool SplitW13 = false, class Record = std::nullptr_t, class Prefix = std::nullptr_t>
   void enqueue_impl(const std::vector<std::pair<Id, Id>>& loads,
                     NativeRanges* ranges = nullptr, const std::string& context = "",
                     Record record_after_weights = nullptr,
@@ -99,12 +99,22 @@ class NativeTransfers {
       if constexpr (!std::is_same_v<Prefix, std::nullptr_t>) {
         if (!prefix_count) signal();  // Also release a replay with zero demand misses.
       }
+      if constexpr (SplitW13) {
+        if (loads.empty()) record_after_weights();
+      }
       for (const auto& load : loads) {
         auto [slot, eid] = load;
         if (slot < 0 || static_cast<size_t>(slot) >= destinations.size() ||
             eid < 0 || static_cast<size_t>(eid) >= sources.size())
           throw std::runtime_error("native copy expert/slot outside table");
-        for (size_t part = 0; part < sizes.size(); ++part) {
+        for (size_t ordinal = 0; ordinal < sizes.size(); ++ordinal) {
+          size_t part = ordinal;
+          if constexpr (SplitW13) {
+            // Only the last expert changes order. Earlier tail experts
+            // already have both projections and both scales on this stream.
+            constexpr size_t order[] = {0, 2, 1, 3};
+            if (&load == &loads.back()) part = order[ordinal];
+          }
           void* dst = reinterpret_cast<void*>(destinations[slot][part]);
           const void* src = reinterpret_cast<void*>(sources[eid][part]);
           if (cpu) std::memcpy(dst, src, sizes[part]);
@@ -112,7 +122,7 @@ class NativeTransfers {
           ++copies;
           bytes += sizes[part];
           if constexpr (!std::is_same_v<Record, std::nullptr_t>) {
-            if (&load == &loads.back() && part + 1 == kWeightParts) record_after_weights();
+            if (&load == &loads.back() && ordinal + 1 == kWeightParts) record_after_weights();
           }
         }
         if constexpr (!std::is_same_v<Prefix, std::nullptr_t>) {
@@ -393,6 +403,7 @@ struct NativeHitPrefix {
   py::array owner;
   NativeArray visible;
   uintptr_t request, ready;
+  uintptr_t w13_ready = 0;
   void* library = nullptr;
   using Complete = void (*)(void*, void*, uint64_t);
   Complete complete = nullptr;
@@ -425,9 +436,13 @@ struct NativeHitPrefix {
   void publish(void* stream) {
     auto generation = reinterpret_cast<std::atomic<uint64_t>*>(request)->load(std::memory_order_acquire);
     if (!generation || generation != last + 1) throw std::runtime_error("stale demand prefix generation");
-    if (complete) complete(stream, reinterpret_cast<void*>(ready), generation);
-    else reinterpret_cast<std::atomic<uint64_t>*>(ready)->store(generation, std::memory_order_release);
     last = generation;
+    notify(stream, ready);
+  }
+
+  void notify(void* stream, uintptr_t address) {
+    if (complete) complete(stream, reinterpret_cast<void*>(address), last);
+    else reinterpret_cast<std::atomic<uint64_t>*>(address)->store(last, std::memory_order_release);
   }
 };
 
@@ -751,8 +766,13 @@ class NativeUpdate {
             for (size_t i = prefix->count; i < n; ++i)
               first.write(work.loads[i].second, NativeHitPrefix::kPendingBase - work.loads[i].first);
           }
-          transfer->enqueue_impl(work.loads, ranges, context, nullptr, prefix->count,
-                                 [&] { prefix->publish(transfer->stream); });
+          auto signal = [&] { prefix->publish(transfer->stream); };
+          if (prefix->w13_ready) {
+            transfer->enqueue_impl<true>(work.loads, ranges, context,
+                [&] { prefix->notify(transfer->stream, prefix->w13_ready); }, prefix->count, signal);
+          } else {
+            transfer->enqueue_impl(work.loads, ranges, context, nullptr, prefix->count, signal);
+          }
           if (next_fence) next_fence->issue(transfer, prefix->last, n != 0);
           transfer->finish(ranges, context);
         } else {
@@ -1000,15 +1020,23 @@ inline void bind_native_update(py::module_& m) {
     if (!hit_prefix.is_none()) {
       auto config = hit_prefix.cast<py::tuple>();
       if (!completed_fastpath || stage_demand_copy || device_ordered || vote_third || reuse_plan ||
-          (config.size() != 4 && config.size() != 5) || d->transfer->sizes.size() != 4)
+          (config.size() < 4 || config.size() > 6) || d->transfer->sizes.size() != 4)
         throw std::invalid_argument("demand prefix requires direct fast path and four expert fields");
       // Legacy four-field tuples retain the cap of four. Never silently
       // accept a different policy on either side of a captured graph.
       auto policy = NativeHitPrefix::Policy::Prefix4;
       bool prepare_tail = false;
-      if (config.size() == 5) {
+      uintptr_t w13_ready = 0;
+      if (config.size() >= 5) {
         const auto mode = py::isinstance<py::str>(config[4]) ? config[4].cast<std::string>() : "";
-        prepare_tail = mode == "tail2_prep";
+        if (config.size() == 6) {
+          if (mode != "tail2_w13") throw std::invalid_argument("unexpected extra demand prefix field");
+          w13_ready = config[5].cast<uintptr_t>();
+          if (!w13_ready || w13_ready % alignof(uint64_t) ||
+              w13_ready == config[1].cast<uintptr_t>() || w13_ready == config[2].cast<uintptr_t>())
+            throw std::invalid_argument("invalid W13 signal");
+        }
+        prepare_tail = mode == "tail2_prep" || w13_ready;
         if (mode == "tail2" || prepare_tail) policy = NativeHitPrefix::Policy::Tail2;
         else if (mode == "adaptive") policy = NativeHitPrefix::Policy::Adaptive;
         else throw std::invalid_argument("unknown demand prefix policy");
@@ -1023,6 +1051,7 @@ inline void bind_native_update(py::module_& m) {
           d->transfer->cpu, config[3].cast<std::string>());
       d->prefix->policy = policy;
       d->prefix->prepare_tail = prepare_tail;
+      d->prefix->w13_ready = w13_ready;
     }
     p->parallel = d->parallel = state;
     return state;

@@ -20,6 +20,7 @@ from analyze_native_pair_process import (
     TAIL2_TRIAL,
     TAIL2_TRIALS,
     TRIAL_COMPARISONS,
+    W13_TRIAL,
     analyze_group,
     render_suite,
 )
@@ -127,7 +128,9 @@ def summarize(root, *, retest=False):
     ]
     if retest:
         sections = ["NATIVE_RETEST 仅复测正式时延和输出一致性。每组预热 5 次，计时 20 次，不采集 profile。\n"]
-    if any((root / f"token{n}" / f"parallel2_{PREP_TRIAL}").is_dir() for n in (5, 128)):
+    if any((root / f"token{n}" / f"parallel2_{W13_TRIAL}").is_dir() for n in (5, 128)):
+        sections.insert(0, "优化一 · 动态划分两轮专家计算。保留 tail2 和跨层 Event，第二轮 W13 计算与 W2 搬运并行。\n")
+    elif any((root / f"token{n}" / f"parallel2_{PREP_TRIAL}").is_dir() for n in (5, 128)):
         sections.insert(0, "优化一 · 动态划分两轮专家计算。保留 tail2 和跨层 Event，提前整理第二轮输入。\n")
     elif any((root / f"token{n}" / f"parallel2_{NEXT_EVENT_TRIAL}").is_dir() for n in (5, 128)):
         sections.insert(
@@ -384,14 +387,18 @@ def main():
                 report.write(f"\ntoken{tokens} {line}\n")
         for tokens, sides in cross.items():
             for target in targets:
-                control = NEXT_EVENT_TRIAL if target == PREP_TRIAL else TAIL2_TRIAL
+                control = NEXT_EVENT_TRIAL if target in (PREP_TRIAL, W13_TRIAL) else TAIL2_TRIAL
                 if f"parallel2_{control}" not in args.variant:
                     continue
                 try:
                     if not comparable or control not in sides or target not in sides:
                         raise ValueError("missing profile or inconsistent timed results")
                     line = compare_adjacent(
-                        sides[control], sides[target], ordered=target == NEXT_EVENT_TRIAL, prepared=target == PREP_TRIAL
+                        sides[control],
+                        sides[target],
+                        ordered=target == NEXT_EVENT_TRIAL,
+                        prepared=target == PREP_TRIAL,
+                        w13=target == W13_TRIAL,
                     )
                 except ValueError as exc:
                     failed = True

@@ -260,11 +260,14 @@ class AllGatherCommImpl(MoECommMethod):
             # to both GMMs. A zero count never redirects a dummy row to slot 0.
             return replace(out, group_list=out.group_list[:slots])
 
-        def compute_stage(out):
+        def compute_stage(out, *, wait_w2=None):
             mlp = build_mlp_compute_input(
                 fused_experts_input=inputs, token_dispatch_output=out, use_fusion_ops=self.use_fusion_ops
             )
-            hidden, event = self._apply_mlp(mlp)
+            if wait_w2 is None:
+                hidden, event = self._apply_mlp(mlp)
+            else:
+                hidden, event = unified_apply_mlp(mlp_compute_input=mlp, before_down=wait_w2)
             return hidden, out, event
 
         ordered, metadata, counts, event = split_expert_compute(

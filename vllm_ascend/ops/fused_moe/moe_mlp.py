@@ -268,7 +268,14 @@ def quant_apply_mlp(
     swiglu_alpha: float = 1.0,
     swiglu_beta: float = 0.0,
     use_w4a8_per_channel_gmm_swiglu: bool = False,
+    before_down=None,
 ) -> torch.Tensor:
+    if before_down is not None and (
+        isinstance(activation, SituActivationConfig)
+        or w1_offset is not None
+        or _EXTRA_CTX.moe_comm_type == MoECommType.MC2
+    ):
+        raise ValueError("W13 overlap requires the standard quantized AllGather MLP")
     input_hidden_dtype = hidden_states.dtype
     situ_activation = activation if isinstance(activation, SituActivationConfig) else None
     if situ_activation is not None and mxfp_quant_dtype == QuantType.W4A16MXFP:
@@ -613,6 +620,8 @@ def quant_apply_mlp(
             else:
                 hidden_states = torch_npu.npu_swiglu(hidden_states)
                 hidden_states, swiglu_out_scale = torch_npu.npu_dynamic_quant(hidden_states)
+        if before_down is not None:
+            before_down()
         before_gmm2_evt = torch.npu.current_stream().record_event()
         # gmm2: down_proj
         hidden_states = DeviceOperator.npu_grouped_matmul_gmm2(
@@ -761,7 +770,7 @@ def unquant_apply_mlp(
     return hidden_states, None
 
 
-def unified_apply_mlp(*, mlp_compute_input: MoEMlpComputeInput) -> torch.Tensor:
+def unified_apply_mlp(*, mlp_compute_input: MoEMlpComputeInput, before_down=None) -> torch.Tensor:
     """
     Unified MoE MLP entry.
     Quant path is dispatched by DeviceOperator with explicit typed kernel flags.
@@ -790,6 +799,8 @@ def unified_apply_mlp(*, mlp_compute_input: MoEMlpComputeInput) -> torch.Tensor:
     swiglu_beta = mlp_compute_input.swiglu_beta
 
     if not mlp_compute_input.quant.is_quant:
+        if before_down is not None:
+            raise ValueError("W13 overlap requires quantized experts")
         return unquant_apply_mlp(
             hidden_states=hidden_states,
             w1=w1,
@@ -832,6 +843,7 @@ def unified_apply_mlp(*, mlp_compute_input: MoEMlpComputeInput) -> torch.Tensor:
         use_bf16 = mxfp.use_bf16
 
     return quant_apply_mlp(
+        before_down=before_down,
         hidden_states=hidden_states,
         w1=w1,
         w1_scale=w1_scale,
