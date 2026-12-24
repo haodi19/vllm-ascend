@@ -195,7 +195,7 @@ def test_early_prediction_isolated_until_publication(parallel):
     )
     mapping = torch.full((3,), -1)
     layer = object()
-    next_layer = SimpleNamespace(log2phy=torch.tensor([1, 0, -1]))
+    next_layer = SimpleNamespace(index=1, log2phy=torch.tensor([1, 0, -1]))
     manager = SimpleNamespace(
         _native_update=native,
         _skip_prefill=False,
@@ -234,6 +234,35 @@ def test_early_prediction_isolated_until_publication(parallel):
     prepare()
     publish()
     assert len(log) == 3 and log[-1] == "joined"
+    if parallel:
+        manager.offload_config.native_hit_next_prefetch = True
+        manager._host_dispatcher.deferred_prefetch = {}
+        with pytest.raises(RuntimeError, match="parallel tail2"):
+            manager.hit_prefetch_hooks(layer, None)
+        native.hit_tail2 = True
+        current = SimpleNamespace(index=0, log2phy=torch.tensor([1, 0, -1]))
+        manager.moe_layers[0] = current
+        # The unpaired first layer retains its post-wait publication.
+        prepare, publish = manager.hit_prefetch_hooks(current, None)
+        assert publish is not None
+        manager._host_dispatcher.deferred_prefetch[0] = object()
+        prepare, publish = manager.hit_prefetch_hooks(current, None)
+        manager._host_dispatcher.deferred_prefetch.clear()
+        assert publish is None
+        prepare()
+        assert log[-2] == "joined" and log[-1][4] is next_layer
+        assert manager.topk_ids_h.tolist() == [[7, 7]]
+        assert manager.topk_weights_h.tolist() == [[8, 8]]
+        manager._host_dispatcher.deferred_prefetch[1] = object()
+        prepare, publish = manager.hit_prefetch_hooks(next_layer, None)
+        assert publish is None
+        prepare()
+        assert log[-1] == "joined"
+        manager._host_dispatcher.deferred_prefetch = {0: object()}
+        next_layer.log2phy = current.log2phy
+        prepare, _ = manager.hit_prefetch_hooks(current, None)
+        with pytest.raises(RuntimeError, match="aliases"):
+            prepare()
     native.early_prediction = False
     with pytest.raises(RuntimeError, match="separate staging"):
         manager.hit_prefetch_hooks(layer, None)

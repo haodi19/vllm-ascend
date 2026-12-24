@@ -115,6 +115,11 @@ def validate_native_update_config(config):
         or completion != "stream_sync"
     ):
         raise ValueError("native_hit_prefix4, tail2 or adaptive requires the parallel2_multi_combo_hits configuration")
+    early_publish = config.get("native_hit_next_prefetch", False)
+    if type(early_publish) is not bool or (
+        early_publish and not (tail2 and parallel and config.get("host_sync_diagnose_prefetch_wait_at_join"))
+    ):
+        raise ValueError("native_hit_next_prefetch requires tail2 with deferred prefetch join")
     extra = config.get("native_prefetch_extra_layers")
     fence = config.get("native_parallel_layer_fence", "off")
     if fence not in ("off", "full", "weights") or (

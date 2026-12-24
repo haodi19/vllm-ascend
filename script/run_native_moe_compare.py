@@ -34,9 +34,10 @@ from analyze_native_pair_process import (
     LAYER_TRIALS,
     MERGE_TRIALS,
     MULTI_HIT_TRIALS,
+    NEXT_TRIAL,
     PREFIX_TRIAL,
     SUM_HIT_TRIALS,
-    TAIL2_TRIAL,
+    TAIL2_TRIALS,
 )
 from moe_host_affinity import read_host_affinity, resolve_host_cpus
 from moe_host_memory import (
@@ -451,8 +452,10 @@ def base_trial(trial):
 def verify_parallel_trial(trial, service_log):
     if ("[MOE-NATIVE] HIT_ADAPTIVE_CAPTURED" in service_log) != (trial == ADAPTIVE_TRIAL):
         raise RuntimeError("adaptive prefix capture does not match selected trial")
-    if ("[MOE-NATIVE] HIT_TAIL2_CAPTURED" in service_log) != (trial == TAIL2_TRIAL):
+    if ("[MOE-NATIVE] HIT_TAIL2_CAPTURED" in service_log) != (trial in TAIL2_TRIALS):
         raise RuntimeError("demand tail2 prefix capture does not match selected trial")
+    if ("[MOE-NATIVE] HIT_NEXT_PREFETCH_CAPTURED" in service_log) != (trial == NEXT_TRIAL):
+        raise RuntimeError("next-layer prefetch capture does not match selected trial")
     if ("[MOE-NATIVE] HIT_PREFIX4_CAPTURED" in service_log) != (trial == PREFIX_TRIAL):
         raise RuntimeError("demand prefix capture does not match selected trial")
     marker = "[MOE-NATIVE] PREFETCH_EXTRA_LAYERS="
@@ -575,8 +578,10 @@ def service_command(
         offload["native_overlap_hits"] = True
         if parallel_trial == PREFIX_TRIAL:
             offload["native_hit_prefix4"] = True
-        elif parallel_trial == TAIL2_TRIAL:
+        elif parallel_trial in TAIL2_TRIALS:
             offload["native_hit_tail2"] = True
+            if parallel_trial == NEXT_TRIAL:
+                offload["native_hit_next_prefetch"] = True
         elif parallel_trial == ADAPTIVE_TRIAL:
             offload["native_hit_adaptive"] = True
         if parallel_trial in SUM_HIT_TRIALS:
@@ -881,7 +886,7 @@ def main():
                     *(["--reuse-plan"] if args.parallel_trial in ("lean", "both") else []),
                     *(["--vote"] if args.parallel_trial == "vote" else []),
                     *(["--hit-prefix4"] if args.parallel_trial == PREFIX_TRIAL else []),
-                    *(["--hit-tail2"] if args.parallel_trial == TAIL2_TRIAL else []),
+                    *(["--hit-tail2"] if args.parallel_trial in TAIL2_TRIALS else []),
                     *(["--hit-adaptive"] if args.parallel_trial == ADAPTIVE_TRIAL else []),
                     *(["--device-ordered"] if args.parallel_trial in (*EVENT_TRIALS, *LAYER_FENCES) else []),
                     *(["--scale-tail"] if LAYER_FENCES.get(args.parallel_trial) == "weights" else []),

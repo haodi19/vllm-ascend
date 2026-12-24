@@ -558,11 +558,12 @@ class ParallelIntegration(unittest.TestCase):
             "parallel2_multi_prefix4_combo_hits",
             "parallel2_multi_tail2_combo_hits",
             "parallel2_multi_adaptive_combo_hits",
+            "parallel2_multi_tail2_next_combo_hits",
         )
         work, routes = contrasts(groups)
         self.assertIn((groups[0], groups[1]), routes)
         self.assertNotIn((groups[0], groups[1]), work)
-        for indices in ((1, 2), (3, 4), (1, 3), (2, 4), (2, 5), (2, 6), (5, 6), (6, 7)):
+        for indices in ((1, 2), (3, 4), (1, 3), (2, 4), (2, 5), (2, 6), (5, 6), (6, 7), (6, 8)):
             comparison = tuple(groups[i] for i in indices)
             self.assertIn(comparison, work)
             self.assertIn(comparison, routes)
@@ -623,6 +624,18 @@ class ParallelIntegration(unittest.TestCase):
                 if "adaptive" in name:
                     marker = "HIT_ADAPTIVE"
                 log += f"[MOE-NATIVE] {marker}_CAPTURED\n"
+            self.assertEqual(cfg.get("native_hit_next_prefetch", False), "_next_" in name)
+            if "_next_" in name:
+                with self.assertRaisesRegex(RuntimeError, "next-layer"):
+                    verify_parallel_trial(trial, log)
+                log += "[MOE-NATIVE] HIT_NEXT_PREFETCH_CAPTURED\n"
+                for bad in (
+                    {"native_hit_tail2": False},
+                    {"native_hit_next_prefetch": 1},
+                    {"host_sync_diagnose_prefetch_wait_at_join": False},
+                ):
+                    with self.assertRaisesRegex(ValueError, "next_prefetch"):
+                        runtime.validate_native_update_config({**cfg, **bad})
             extra = "[MOE-NATIVE] SUM_PREFETCH_SCORES_CAPTURED\n"
             verify_parallel_trial(trial, log + (extra if summed else ""))
             with self.assertRaisesRegex(RuntimeError, "ranking"):

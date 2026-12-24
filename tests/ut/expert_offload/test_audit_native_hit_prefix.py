@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 import sys
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "script"))
 import audit_native_hit_prefix as audit  # noqa: E402
+from analyze_native_hit_overlap import adjacent_costs, compare_adjacent  # noqa: E402
 
 
 def capture(prefix):
@@ -156,3 +158,54 @@ def test_adaptive_audit_buckets_and_validation(capsys):
     assert "改变策略（按需2至6个） 共同权重=3" in output
     assert "策略相同（按需1个或超过6个） 共同权重=3" in output
     assert "按需6个 共同权重=1" in output
+
+
+def test_tail2_adjacent_device_comparison():
+    timeline = audit.HitTimeline(prefix=True)
+    pairs, batches = [], {}
+    for i in range(2):
+        for start, end, kind in (
+            (0, 1, "publish"),
+            (3, 4, "wait"),
+            (5, 6, "gmm"),
+            (7, 8, "gmm"),
+            (10, 20, "wait"),
+            (21, 22, "gmm"),
+            (23, 24, "gmm"),
+        ):
+            timeline.tasks[0].append((Decimal(start + i * 30), Decimal(end + i * 30), kind))
+        pairs.append(
+            dict(
+                pid="1",
+                layer=i + 1,
+                prefetch_call=i * 2,
+                demand_call=i * 2 + 1,
+                demand_rows=3,
+                prefetch_rows=3,
+                requested=[2, 3],
+                prefetch_loaded=[2],
+                demand_loaded=[3],
+            )
+        )
+        batches[2 * i + 1] = [(Decimal(t + i * 30), Decimal(t + 2 + i * 30), None) for t in (5, 9, 13, 17)]
+
+    def costs(start):
+        batches[2] = [(Decimal(t), Decimal(t + 2), None) for t in range(start, start + 8, 2)]
+        return adjacent_costs(timeline, pairs, batches)
+
+    left, right = costs(21), costs(11)
+    metrics = next(iter(right.values()))[0]
+    assert metrics[:4] == (23, 7, 23, 53)
+    assert metrics[4:7] == (-9, -8, 4)
+    assert metrics[-2:] == (12, 0)
+    assert "同工作量权重=1" in compare_adjacent(left, right)
+    with pytest.raises(ValueError, match="order"):
+        costs(7)
+    pairs[1]["requested"] = [2, 3, 4]
+    with pytest.raises(ValueError, match="no common"):
+        compare_adjacent(left, costs(11))
+    pairs[1]["layer"] += 1
+    assert not costs(11)
+    pairs[1]["layer"] -= 1
+    batches[3] = []
+    assert not costs(11)

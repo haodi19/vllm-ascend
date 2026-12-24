@@ -3711,7 +3711,7 @@ class ExpertOffloadManager:
         return topk_weights, topk_ids
 
     def hit_prefetch_hooks(self, layer, hidden_states):
-        """Capture next-layer prediction behind the current prefetch join, without early H2D."""
+        """Capture next-layer prediction behind the current prefetch join and choose when to publish it."""
         if not getattr(self.offload_config, "native_hit_early_prediction", False):
             return None, lambda: self.trigger_next_layer_prefetch(layer, hidden_states)
         native = getattr(self, "_native_update", None)
@@ -3736,6 +3736,26 @@ class ExpertOffloadManager:
             if staged is not None:
                 self._publish_staged_prefetch(staged)
 
+        if getattr(self.offload_config, "native_hit_next_prefetch", False):
+            if not native.parallel_demand or not getattr(native, "hit_tail2", False):
+                raise RuntimeError("early next-layer publication requires parallel tail2")
+            # Inspect the pairing before update_parallel consumes the deferred join.
+            # Keep the original order on the unpaired first layer. The previous
+            # prefetch has joined by compute_hits, so its staging buffers are free.
+            if self.moe_layers.index(layer) in self._host_dispatcher.deferred_prefetch:
+
+                def prepare_and_publish():
+                    prepare()
+                    staged = pending.pop()
+                    if staged is None:
+                        return
+                    target = staged[4]
+                    if target is layer or target.log2phy is layer.log2phy:
+                        raise RuntimeError("next-layer prefetch aliases the current residency map")
+                    self._publish_staged_prefetch(staged)
+                    logger.info_once("[MOE-NATIVE] HIT_NEXT_PREFETCH_CAPTURED")
+
+                return prepare_and_publish, None
         return prepare, publish
 
     def trigger_next_layer_prefetch(

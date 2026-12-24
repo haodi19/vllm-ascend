@@ -25,12 +25,15 @@ SUM_HIT_TRIALS = ("serial_sum_combo_hits", "sum_combo_hits")
 PREFIX_TRIAL = "multi_prefix4_combo_hits"
 TAIL2_TRIAL = "multi_tail2_combo_hits"
 ADAPTIVE_TRIAL = "multi_adaptive_combo_hits"
-PREFIX_TRIALS = (PREFIX_TRIAL, TAIL2_TRIAL, ADAPTIVE_TRIAL)
+NEXT_TRIAL = "multi_tail2_next_combo_hits"
+TAIL2_TRIALS = (TAIL2_TRIAL, NEXT_TRIAL)
+PREFIX_TRIALS = (PREFIX_TRIAL, *TAIL2_TRIALS, ADAPTIVE_TRIAL)
 MULTI_HIT_TRIALS = ("serial_multi_combo_hits", "multi_combo_hits", *PREFIX_TRIALS, *SUM_HIT_TRIALS)
 HIT_TRIALS = (*BASE_HIT_TRIALS, *LAYER_HIT_TRIALS, *MULTI_HIT_TRIALS)
 MERGE_TRIALS = ("serial_merge_hits", "serial_combo_hits", *LAYER_COMBO_TRIALS, *MULTI_HIT_TRIALS)
 EARLY_TRIALS = ("serial_early_hits", "serial_combo_hits", *LAYER_COMBO_TRIALS, *MULTI_HIT_TRIALS)
 MULTI_HIT_COMPARISONS = (
+    (f"parallel2_{TAIL2_TRIAL}", f"parallel2_{NEXT_TRIAL}"),
     (f"parallel2_{TAIL2_TRIAL}", f"parallel2_{ADAPTIVE_TRIAL}"),
     (f"parallel2_{PREFIX_TRIAL}", f"parallel2_{TAIL2_TRIAL}"),
     ("parallel2_multi_combo_hits", f"parallel2_{TAIL2_TRIAL}"),
@@ -183,8 +186,9 @@ def callback_identity(pid, tid, meta):
 def verified_trailing_prefetch(hosts, executions):
     """Recognize only a lone final prefetch after a complete parallel prefix.
 
-    The two workers can enter in either order. A subsequent layer cannot
-    start until both tasks of the previous layer have joined.
+    The two workers can enter in either order. With early next-layer
+    publication both callbacks must have started (prefetch joined and
+    demand prefix signalled), though demand can still be running.
     """
     ordered = sorted(hosts, key=lambda row: row[1])
     if not ordered or len({row[0] for row in ordered}) != 1:

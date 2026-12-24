@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Measure GMM/H2D overlap in actual Decode captures, on the device clock only."""
 
+from bisect import bisect_right
 from collections import defaultdict
 from decimal import Decimal
 from statistics import fmean
 
-from analyze_native_pair_process import ADAPTIVE_TRIAL, PREFIX_TRIALS, TAIL2_TRIAL
+from analyze_native_pair_process import ADAPTIVE_TRIAL, PREFIX_TRIALS, TAIL2_TRIALS
 from analyze_native_parallel_gain import read_pairs
 from check_moe_cover_window import TAIL_RESERVE, stage_costs, tail_index
 from diagnose_mte_wait_timeline import HANDSHAKE
@@ -241,7 +242,121 @@ def prefix_summary(pairs, timeline, batches, *, tail2=False, adaptive=False):
     )
 
 
-def report(folder):
+def adjacent_costs(timeline, pairs, batches):
+    """Use only consecutive, unambiguous windows on a single demand stream."""
+    tracks = [
+        track
+        for track in timeline.tasks.values()
+        if any(kind == "gmm" for _, _, kind in track) and any(kind == "publish" for _, _, kind in track)
+    ]
+    if len(tracks) != 1:
+        raise ValueError("expected one demand compute stream")
+    windows = sorted(timeline.hit_windows())
+    starts = [w[0] for w in windows]
+    tails = tail_index(timeline.tasks)
+    if any(a[3] > b[0] for a, b in zip(windows, windows[1:])):
+        raise ValueError("overlapping demand windows")
+    mapped = {}
+    for pair in pairs:
+        rows = batches.get(pair["demand_call"], [])
+        if not rows:
+            continue
+        index = bisect_right(starts, rows[0][0]) - 1
+        if index < 0:
+            continue
+        win = windows[index]
+        if rows[-1][1] > win[3] or (win[0], win[2]) not in timeline.prefix_waits:
+            continue
+        if index in mapped:
+            raise ValueError("ambiguous cross-layer demand correspondence")
+        if stage_costs(win, tails) is not None:
+            mapped[index] = pair, rows, tails[win[2], win[3]][0][-1][1]
+
+    def signature(pair):
+        return (
+            pair["layer"],
+            pair["demand_rows"],
+            pair["prefetch_rows"],
+            tuple(pair["requested"]),
+            tuple(pair["prefetch_loaded"]),
+            tuple(pair["demand_loaded"]),
+        )
+
+    groups = defaultdict(list)
+    for index, (current, copies, first_end) in mapped.items():
+        if index + 1 not in mapped:
+            continue
+        following, _, second_end = mapped[index + 1]
+        if following["pid"] != current["pid"] or following["layer"] != current["layer"] + 1:
+            continue
+        pf = batches.get(following["prefetch_call"], [])
+        if len(pf) != PARTS * len(following["prefetch_loaded"]):
+            raise ValueError("next prefetch copy count mismatch")
+        if not pf:
+            continue
+        start, first, _, wait_end, _ = windows[index]
+        next_start, next_first, *_ = windows[index + 1]
+        if not (first[-1][1] <= pf[0][0] and pf[-1][1] <= next_first[0][0] and first_end <= next_start):
+            raise ValueError("invalid next-layer prefetch or computation order")
+        demand = Activity([(a, b) for a, b, _ in copies])
+        overlap = sum((demand.duration(a, b) for a, b, _ in pf), Decimal(0))
+        busy = sum(b - a for a, b, _ in copies)
+        next_busy = sum(b - a for a, b, _ in pf)
+        gap = pf[0][0] - copies[-1][1]
+        values = (
+            first_end - start,
+            next_start - first_end,
+            second_end - next_start,
+            second_end - start,
+            pf[0][0] - wait_end,
+            gap,
+            overlap,
+            max(0, pf[-1][1] - next_start),
+            100 * (gap < 0),
+            busy,
+            next_busy,
+            busy + next_busy - overlap,
+            max(0, gap),
+        )
+        groups[signature(current), signature(following)].append(tuple(map(float, values)))
+    return groups
+
+
+def compare_adjacent(control, trial):
+    """Compare repeat visits with identical two-layer demand, prefetch and actual load sets."""
+    shared = control.keys() & trial.keys()
+    weights = {k: min(len(control[k]), len(trial[k])) for k in shared}
+    n = sum(weights.values())
+    if not n:
+        raise ValueError("no common adjacent demand and prefetch workloads")
+    counts = [sum(map(len, side.values())) for side in (control, trial)]
+    lines = [
+        f"HIT_NEXT tail2 → tail2_next 同工作量权重={n}，两组可用相邻层={counts[0]}/{counts[1]}。单位 μs。",
+        "仅相邻层均有按需搬运且下一层有预取搬运的完整窗口，按两层层号、行数、需求和实搬 ID 集合分层。",
+        "前三项相加为两层总时长。相邻窗口会重复覆盖中间层，不能累加为 Decode。交集按设备拷贝逐笔计算。",
+    ]
+    labels = (
+        "本层发布结束至第二轮结束",
+        "本层第二轮结束至下层按需发布结束",
+        "下层发布结束至第二轮结束",
+        "两层总时长",
+        "下层预取首拷贝起点减本层最终等待返回",
+        "下层预取首拷贝起点减本层末拷贝结束",
+        "本层按需与下层预取拷贝交集",
+        "下层按需发布后预取剩余跨度（含零）",
+        "下层预取在本层按需搬完前启动（%）",
+        "本层按需拷贝占用",
+        "下层预取拷贝占用",
+        "上述两批拷贝占用并集",
+        "上述两批之间的正间隔（含零）",
+    )
+    for i, name in enumerate(labels):
+        a, b = (sum(w * fmean(r[i] for r in side[k]) for k, w in weights.items()) / n for side in (control, trial))
+        lines.append(f"{name} {a:.3f} → {b:.3f} Δ{b - a:+.3f}")
+    return "\n".join(lines)
+
+
+def report(folder, *, adjacent=None):
     pairs = read_pairs(folder, cache_only=True)["pairs"]
     if not pairs:
         raise ValueError("no paired Decode calls")
@@ -268,7 +383,9 @@ def report(folder):
         total += sum((b - a for a, b, _ in rows), Decimal(0))
     prefix = ""
     if timeline.prefix:
-        prefix = prefix_summary(pairs, timeline, batches, tail2=trial == TAIL2_TRIAL, adaptive=trial == ADAPTIVE_TRIAL)
+        prefix = prefix_summary(pairs, timeline, batches, tail2=trial in TAIL2_TRIALS, adaptive=trial == ADAPTIVE_TRIAL)
+    if adjacent is not None:
+        adjacent[trial] = adjacent_costs(timeline, pairs, batches)
     fraction = f"{shared / total:.2%}" if total else "无按需搬运"
     following = (
         f"wait 结束至下一笔 GMM 开始 {metrics['after']:.3f}，publish 结束至该 GMM 开始 {metrics['total']:.3f}"
