@@ -269,7 +269,7 @@ def w13_windows(track):
     return windows, barriers
 
 
-def adjacent_costs(timeline, pairs, batches, *, w13=False):
+def adjacent_costs(timeline, pairs, batches, *, w13=False, observe_transition=None):
     """Use only consecutive, unambiguous windows on a single demand stream."""
     tracks = [
         track
@@ -334,7 +334,7 @@ def adjacent_costs(timeline, pairs, batches, *, w13=False):
     for index, (current, copies, first_end) in mapped.items():
         if index + 1 not in mapped:
             continue
-        following, _, second_end = mapped[index + 1]
+        following, next_copies, second_end = mapped[index + 1]
         if following["pid"] != current["pid"] or following["layer"] != current["layer"] + 1:
             continue
         pf = batches.get(following["prefetch_call"], [])
@@ -377,7 +377,18 @@ def adjacent_costs(timeline, pairs, batches, *, w13=False):
             first_end - copies[-1][1],
             second_start - copies[-1][1],
         )
-        groups[signature(current), signature(following)].append(tuple(map(float, values)))
+        key = signature(current), signature(following)
+        groups[key].append(tuple(map(float, values)))
+        if observe_transition is not None:
+            observe_transition(
+                key,
+                (start, first_end),
+                (next_start, second_end),
+                batches.get(current["prefetch_call"], []),
+                copies,
+                pf,
+                next_copies,
+            )
     return groups
 
 

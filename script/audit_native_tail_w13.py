@@ -41,7 +41,7 @@ DEVICE_METRICS = (
 )
 
 
-def matched(folder, trial):
+def matched(folder, trial, *, observe_transition=None):
     trace = aligned_trace_path(one_trace(folder / "profile"))
     print("ALIGNED", trace, flush=True)
     case = load_case(folder, folder, TOKENS, trial, cache_only=False)
@@ -54,7 +54,7 @@ def matched(folder, trial):
     split = trial == W13_TRIAL
     if not split:
         prefix_summary(pairs, timeline, batches, tail2=True)
-    groups = adjacent_costs(timeline, pairs, batches, w13=split)
+    groups = adjacent_costs(timeline, pairs, batches, w13=split, observe_transition=observe_transition)
     print(check_next_event(groups).strip())
     print(f"Host 配对 {len(pairs)}，可比较的相邻窗口 {sum(map(len, groups.values()))}")
     return groups
