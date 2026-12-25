@@ -279,6 +279,19 @@ def test_early_prediction_isolated_until_publication(parallel):
         assert log[-2] == "joined" and log[-1][4] is next_layer
         assert manager.topk_ids_h.tolist() == [[7, 7]]
         assert manager.topk_weights_h.tolist() == [[8, 8]]
+        manager.topk = 2
+        native.guard_columns = 1
+        native.guard_ids = torch.empty(1, 3, dtype=torch.int32)
+        native.guard_scores = torch.empty(1, 3)
+        manager.predict_next_layer_experts_npu = lambda idx, x: (
+            torch.tensor([[0.5, 0.25, 0.125]]),
+            torch.tensor([[2, 1, 0]]),
+        )
+        extended = manager._stage_predicted_topk(0, None)
+        assert extended[0].tolist() == [[2, 1, 0]]
+        assert extended[1].tolist() == [[0.5, 0.25, 0.125]]
+        assert native.prefetch_ids.tolist() == [[2, 1]]
+        assert manager.topk_ids_h.tolist() == [[7, 7]]
         manager._host_dispatcher.deferred_prefetch[1] = object()
         prepare, publish = manager.hit_prefetch_hooks(next_layer, None)
         assert publish is None

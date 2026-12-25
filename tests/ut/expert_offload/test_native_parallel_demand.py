@@ -32,6 +32,7 @@ class ParallelDemand(unittest.TestCase):
         vote=False,
         tail=False,
         split=False,
+        guard=0,
     ):
         self.policy = lrc.Policy(1, 8, 32, 0.9, 1.0, 0.5, 0.3, 0.01, True)
         self.source = np.arange(8 * 16, dtype=np.uint8).reshape(8, 16)
@@ -52,8 +53,10 @@ class ParallelDemand(unittest.TestCase):
         self.tasks = []
         self.ids = [np.array(ids, dtype=np.int64, ndmin=2) for ids in (prefetch, demand)]
         for index in range(2):
+            guarded = guard and index == 0
+            factory = lrc.guarded_prefetch_task if guarded else lrc.native_update_task
             self.tasks.append(
-                lrc.native_update_task(
+                factory(
                     self.policy,
                     self.table if index == 0 else self.table.fork_stream(0),
                     0,
@@ -63,6 +66,7 @@ class ParallelDemand(unittest.TestCase):
                     index == 0,
                     cap,
                     (self.source, self.destination),
+                    *((guard,) if guarded else ()),
                 )
             )
         # Keep exercising the original four-argument binding in the reference variants.
@@ -181,6 +185,50 @@ class ParallelDemand(unittest.TestCase):
 
 class CompletedFastPath(ParallelDemand):
     completed_fastpath = True
+
+    def test_guard_keeps_secondary_residents_without_loading_extra_candidates(self):
+        self.fixture(
+            prefetch=((4, 5, 0, 6), (4, 5, 1, 7)),
+            demand=(4, 5, 0, 1),
+            hold=False,
+            prefetch_scores=np.array([[0.9, 0.8, 0.1, 0.05], [0.9, 0.8, 0.1, 0.05]]),
+            guard=2,
+            cap=2,
+        )
+        for task in self.tasks:
+            lrc.run_native_update_for_test(task)
+        self.assertEqual(set(np.flatnonzero(self.mapping >= 0)), {0, 1, 4, 5})
+        self.assert_weights()
+        # On replay, both primary candidates hit. The guard-only misses must stay absent.
+        for task in self.tasks:
+            lrc.run_native_update_for_test(task)
+        self.assertEqual(set(np.flatnonzero(self.mapping >= 0)), {0, 1, 4, 5})
+        self.assert_weights()
+
+    def test_guard_falls_back_to_lrc_when_all_slots_protected(self):
+        self.fixture(
+            prefetch=((4, 5, 0, 1), (4, 5, 2, 3)),
+            demand=(4, 5, 2, 3),
+            hold=False,
+            prefetch_scores=np.ones((2, 4)),
+            guard=2,
+            cap=2,
+        )
+        for task in self.tasks:
+            lrc.run_native_update_for_test(task)
+        self.assertEqual(set(np.flatnonzero(self.mapping >= 0)), {2, 3, 4, 5})
+        self.assert_weights()
+
+    def test_guard_does_not_override_primary_exclusions(self):
+        self.fixture(prefetch=(4, 1, 0, 2), demand=(4, 1), hold=False, prefetch_scores=np.ones((1, 4)), guard=2, cap=2)
+        for task in self.tasks:
+            lrc.run_native_update_for_test(task)
+        self.assertEqual(set(np.flatnonzero(self.mapping >= 0)), {0, 1, 2, 4})
+        self.assert_weights()
+
+    def test_guard_rejects_empty_primary_set(self):
+        with self.assertRaisesRegex(ValueError, "guard columns"):
+            self.fixture(prefetch=(4, 5), prefetch_scores=np.ones((1, 2)), guard=2)
 
     def test_event_gates_demand_until_record_and_skips_empty_prefetch(self):
         self.fixture(event=True)

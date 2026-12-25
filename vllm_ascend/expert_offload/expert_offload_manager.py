@@ -3621,7 +3621,9 @@ class ExpertOffloadManager:
             hidden_states: [num_tokens, hidden_dim] NPU tensor.
 
         Returns:
-            (topk_weights, topk_ids), both [n_tok, topk] NPU tensors where
+            (topk_weights, topk_ids), normally [n_tok, topk]. Guarded graph
+            prediction appends soft guard columns only on learned layers.
+            For both paths,
             n_tok = min(expert_prefetch_tokens, forward rows), or None if
             prediction is not possible. CHANGE: was "[1, topk], first token
             only" — that stopped being true when expert_prefetch_tokens landed.
@@ -3700,7 +3702,12 @@ class ExpertOffloadManager:
                 self._reported_prediction_scoring = True
             return selected.values, selected.indices
         probs = router_logits.softmax(dim=-1)
-        topk_weights, topk_ids = probs.topk(self.topk, dim=-1)
+        # Only the original top-k per row may trigger a load. Extra columns
+        # only inform the victim choice and stay in separate pinned buffers.
+        width = self.topk
+        if _EXTRA_CTX.capturing:
+            width += getattr(getattr(self, "_native_update", None), "guard_columns", 0)
+        topk_weights, topk_ids = probs.topk(width, dim=-1)
         if getattr(self, "_sum_prefetch_scores", False) and _EXTRA_CTX.capturing and n_tok > 1:
             # Retain each row's candidate IDs for slot protection. Native planning
             # takes the max per ID, so give each occurrence the same aggregate
@@ -3916,6 +3923,9 @@ class ExpertOffloadManager:
         )
         ids_buffer = native.prefetch_ids if separate else self.topk_ids_h
         scores_buffer = native.prefetch_scores if separate else self.topk_weights_h
+        if separate and getattr(native, "guard_columns", 0) and k_ids > self.topk:
+            ids_buffer, scores_buffer = native.guard_ids, native.guard_scores
+            logger.info_once("[MOE-NATIVE] PREFETCH_GUARD_CAPTURED")
         topk_ids_h = ids_buffer[:num_tokens, :k_ids]
         topk_ids_h.copy_(topk_ids.to(torch.int32), non_blocking=_EXTRA_CTX.capturing)
         # staged whenever the predictor produced weights, was gated on

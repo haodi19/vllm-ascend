@@ -457,6 +457,7 @@ class NativeUpdate {
   NativeArray ids, mapping;
   std::unique_ptr<NativeArray> scores;
   Id layer, cap;
+  Id guard_columns = 0;  // Additional low-ranked IDs are never load candidates.
   bool prefetch;
   std::shared_ptr<NativeParallelState> parallel;
   std::unique_ptr<NativeHitPrefix> prefix;
@@ -466,6 +467,7 @@ class NativeUpdate {
     std::vector<Id> victims, missing;
     Id third = -1;
     int votes = 0;
+    std::vector<Id> original_victims;  // Profile-only LRC decision before applying guards.
   };
 
   NativeUpdate(std::shared_ptr<Policy> p, std::shared_ptr<NativeTransfers> t,
@@ -585,7 +587,7 @@ class NativeUpdate {
     } else if (next_fence) {
       // A trailing prefetch may have no consumer in this capture.
       try {
-        work = plan();
+        work = plan({}, nullptr, measurement.get() != nullptr);
         next_fence->enqueue(transfer->stream);
         transfer->submit(work.loads, measurement.get(), context);
         next_fence->retire();
@@ -596,7 +598,7 @@ class NativeUpdate {
       }
     } else {
       std::lock_guard<std::recursive_mutex> guard(policy->mutex);
-      work = plan();
+      work = plan({}, nullptr, measurement.get() != nullptr);
       transfer->submit(work.loads, measurement.get(), context);
       commit(work);
     }
@@ -612,7 +614,7 @@ class NativeUpdate {
       };
       std::set<Id> requested;
       for (size_t r = 0; r < static_cast<size_t>(ids.shape[0]); ++r)
-        for (size_t c = 0; c < static_cast<size_t>(ids.shape[1]); ++c) {
+        for (size_t c = 0; c < static_cast<size_t>(ids.shape[1] - guard_columns); ++c) {
           auto e = ids.id(r, c);
           if (e >= 0 && e < mapping.shape[0]) requested.insert(e);
         }
@@ -623,6 +625,8 @@ class NativeUpdate {
           "|loaded=" + join(std::set<Id>(work.missing.begin(), work.missing.end())) +
           "|evicted=" + join(std::set<Id>(work.victims.begin(), work.victims.end())) +
           "|bytes=" + std::to_string(bytes_per_expert * work.loads.size()) +
+          (guard_columns ? "|lrc_victims=" + join(std::set<Id>(work.original_victims.begin(),
+                                                            work.original_victims.end())) : "") +
           (prefix ? "|shifted=" + std::to_string(prefix->count) : "") +
           (prefetch && parallel && parallel->vote_third ?
            "|third=" + std::to_string(work.third) + "|votes=" + std::to_string(work.votes) : ""));
@@ -644,7 +648,7 @@ class NativeUpdate {
             throw std::runtime_error("parallel prefetch reused before demand completion");
           state.ready = state.done = state.demand_copied = false;
           state.record_issued = false;
-          work = plan();
+          work = plan({}, nullptr, ranges != nullptr);
           // Reserve destination slots before releasing the planning lock.
           commit(work);
           state.mapping.resize(mapping.shape[0]);
@@ -822,7 +826,7 @@ class NativeUpdate {
     size_t reused = 0;
   };
 
-  Plan plan(const std::vector<Id>& protected_inflight = {}, InflightCheck* check = nullptr) {
+  Plan plan(const std::vector<Id>& protected_inflight = {}, InflightCheck* check = nullptr, bool audit = false) {
     std::lock_guard<std::recursive_mutex> guard(policy->mutex);
     const Id n = mapping.shape[0];
     const bool use_snapshot = !prefetch && parallel && parallel->reuse_plan;
@@ -847,7 +851,7 @@ class NativeUpdate {
     std::unordered_set<Id> needed;
     std::vector<Id> candidates;
     std::vector<double> best(use_snapshot ? 0 : n, -std::numeric_limits<double>::infinity());
-    for (Id r = 0; r < ids.shape[0]; ++r) for (Id c = 0; c < ids.shape[1]; ++c) {
+    for (Id r = 0; r < ids.shape[0]; ++r) for (Id c = 0; c < ids.shape[1] - guard_columns; ++c) {
       Id e = ids.id(r, c);
       rows[r][c] = e;
       double value = scores ? scores->score(r, c) : -static_cast<double>(c * ids.shape[0] + r);
@@ -888,15 +892,39 @@ class NativeUpdate {
       missing = candidates;
     } else for (Id e : needed) if (original[e] < 0) missing.push_back(e);
     // Explicit deterministic ordering, independent of Python's hash table.
-    // Expert selection and victim ordering are unchanged; physical slot pairing
-    // can differ. The mapping is committed only after all transfers complete.
+    // Sorting affects slot assignment, not which missing experts are loaded.
     std::sort(missing.begin(), missing.end());
     needed.insert(protected_inflight.begin(), protected_inflight.end());
-    auto victims = policy->choose(layer, resident, needed, missing.size());
-    if (victims.size() != missing.size()) throw std::runtime_error("native expert cache has insufficient slots");
+    // Only prefetch can have guard columns. Keep the hard exclusions and
+    // inspect enough extra LRC victims to bypass every soft guard once.
+    const size_t extra = guard_columns * ids.shape[0];
+    auto victims = policy->choose(layer, resident, needed, missing.size() + (missing.empty() ? 0 : extra));
+    if (victims.size() < missing.size()) throw std::runtime_error("native expert cache has insufficient slots");
+    std::vector<Id> original_victims;
+    if (extra && !missing.empty()) {
+      if (audit) original_victims.assign(victims.begin(), victims.begin() + missing.size());
+      std::vector<Id> guards;
+      guards.reserve(extra);
+      for (Id r = 0; r < ids.shape[0]; ++r) for (Id c = ids.shape[1] - guard_columns; c < ids.shape[1]; ++c) {
+        Id e = ids.id(r, c);
+        if (e < 0 || e >= n) throw std::runtime_error("invalid prefetch guard ID");
+        if (original[e] >= 0) guards.push_back(e);
+      }
+      auto guarded = [&](Id id) { return std::find(guards.begin(), guards.end(), id) != guards.end(); };
+      // Replace only guarded victims with unguarded alternatives. If none
+      // remain, the regular LRC victims are still safe to use.
+      size_t next = missing.size();
+      for (size_t i = missing.size(); i > 0; --i) {
+        if (!guarded(victims[i - 1])) continue;
+        while (next < victims.size() && guarded(victims[next])) ++next;
+        if (next == victims.size()) break;
+        victims[i - 1] = victims[next++];
+      }
+      victims.resize(missing.size());
+    }
     std::vector<std::pair<Id, Id>> loads;
     for (size_t i = 0; i < missing.size(); ++i) loads.emplace_back(original[victims[i]], missing[i]);
-    return {std::move(loads), std::move(victims), std::move(missing), third, votes};
+    return {std::move(loads), std::move(victims), std::move(missing), third, votes, std::move(original_victims)};
   }
   void commit(const Plan& work) {
     for (size_t i = 0; i < work.missing.size(); ++i) {
@@ -1064,6 +1092,17 @@ inline void bind_native_update(py::module_& m) {
                                  Id layer, py::array ids, py::object scores, py::array mapping,
                                  bool prefetch, Id cap, py::object owners) {
     auto* update = new NativeUpdate(policy, table, layer, ids, scores, mapping, prefetch, cap, owners);
+    return py::capsule(&update->task, MoeNativeTask::capsule_name, [](void* ptr) {
+      delete static_cast<NativeUpdate*>(static_cast<MoeNativeTask*>(ptr)->context);
+    });
+  });
+  m.def("guarded_prefetch_task", [](std::shared_ptr<Policy> policy, std::shared_ptr<NativeTransfers> table,
+                                  Id layer, py::array ids, py::object scores, py::array mapping,
+                                  bool prefetch, Id cap, py::object owners, Id extra) {
+    if (!prefetch || ids.ndim() != 2 || extra <= 0 || extra >= ids.shape(1) || scores.is_none())
+      throw std::invalid_argument("guard columns require scored prefetch and primary IDs");
+    auto* update = new NativeUpdate(policy, table, layer, ids, scores, mapping, prefetch, cap, owners);
+    update->guard_columns = extra;
     return py::capsule(&update->task, MoeNativeTask::capsule_name, [](void* ptr) {
       delete static_cast<NativeUpdate*>(static_cast<MoeNativeTask*>(ptr)->context);
     });

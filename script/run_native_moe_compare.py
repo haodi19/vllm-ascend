@@ -29,12 +29,13 @@ from analyze_native_pair_process import (
     BASE_HIT_TRIALS,
     EARLY_TRIALS,
     EXTRA_PREFETCH_LAYERS,
+    GUARD_TRIAL,
     HIT_TRIALS,
     LAYER_FENCES,
     LAYER_TRIALS,
     MERGE_TRIALS,
     MULTI_HIT_TRIALS,
-    NEXT_EVENT_TRIAL,
+    NEXT_EVENT_TRIALS,
     NEXT_TRIALS,
     PREFIX_TRIAL,
     PREP_TRIAL,
@@ -459,8 +460,10 @@ def verify_parallel_trial(trial, service_log):
         raise RuntimeError("demand tail2 prefix capture does not match selected trial")
     if ("[MOE-NATIVE] HIT_NEXT_PREFETCH_CAPTURED" in service_log) != (trial in NEXT_TRIALS):
         raise RuntimeError("next-layer prefetch capture does not match selected trial")
-    if ("[MOE-NATIVE] HIT_NEXT_EVENT_CAPTURED" in service_log) != (trial in (NEXT_EVENT_TRIAL, PREP_TRIAL, W13_TRIAL)):
+    if ("[MOE-NATIVE] HIT_NEXT_EVENT_CAPTURED" in service_log) != (trial in NEXT_EVENT_TRIALS):
         raise RuntimeError("next-layer event capture does not match selected trial")
+    if ("[MOE-NATIVE] PREFETCH_GUARD_CAPTURED" in service_log) != (trial == GUARD_TRIAL):
+        raise RuntimeError("prefetch guard capture does not match selected trial")
     if ("[MOE-NATIVE] HIT_W13_CAPTURED" in service_log) != (trial == W13_TRIAL):
         raise RuntimeError("W13 capture does not match selected trial")
     if ("[MOE-NATIVE] HIT_PREPARE_TAIL_CAPTURED" in service_log) != (trial == PREP_TRIAL):
@@ -591,8 +594,10 @@ def service_command(
             offload["native_hit_tail2"] = True
             if parallel_trial in NEXT_TRIALS:
                 offload["native_hit_next_prefetch"] = True
-            if parallel_trial in (NEXT_EVENT_TRIAL, PREP_TRIAL, W13_TRIAL):
+            if parallel_trial in NEXT_EVENT_TRIALS:
                 offload["native_hit_next_event"] = True
+            if parallel_trial == GUARD_TRIAL:
+                offload["native_prefetch_guard"] = True
             if parallel_trial == W13_TRIAL:
                 offload["native_hit_w13"] = True
             if parallel_trial == PREP_TRIAL:
@@ -902,7 +907,7 @@ def main():
                     *(["--vote"] if args.parallel_trial == "vote" else []),
                     *(["--hit-prefix4"] if args.parallel_trial == PREFIX_TRIAL else []),
                     *(["--hit-tail2"] if args.parallel_trial in TAIL2_TRIALS else []),
-                    *(["--hit-next-event"] if args.parallel_trial in (NEXT_EVENT_TRIAL, PREP_TRIAL, W13_TRIAL) else []),
+                    *(["--hit-next-event"] if args.parallel_trial in NEXT_EVENT_TRIALS else []),
                     *(["--hit-w13"] if args.parallel_trial == W13_TRIAL else []),
                     *(["--hit-prepare-tail"] if args.parallel_trial == PREP_TRIAL else []),
                     *(["--hit-adaptive"] if args.parallel_trial == ADAPTIVE_TRIAL else []),

@@ -8,6 +8,7 @@ from statistics import fmean
 
 from analyze_native_pair_process import (
     ADAPTIVE_TRIAL,
+    GUARD_TRIAL,
     NEXT_EVENT_TRIAL,
     PREFIX_TRIALS,
     PREP_TRIAL,
@@ -403,7 +404,7 @@ def check_next_event(groups):
     return f"HIT_NEXT_EVENT 下层预取早于本层末笔按需完成 {early}/{len(gaps)}，最小间隔 {min(gaps):.3f} μs。\n"
 
 
-def compare_adjacent(control, trial, *, ordered=False, prepared=False, w13=False):
+def compare_adjacent(control, trial, *, ordered=False, prepared=False, w13=False, guard=False):
     """Compare repeat visits with identical two-layer demand, prefetch and actual load sets."""
     shared = control.keys() & trial.keys()
     weights = {k: min(len(control[k]), len(trial[k])) for k in shared}
@@ -413,6 +414,8 @@ def compare_adjacent(control, trial, *, ordered=False, prepared=False, w13=False
     counts = [sum(map(len, side.values())) for side in (control, trial)]
     source = "tail2_next_event" if prepared else "tail2"
     target = "tail2_next_event_prep" if prepared else "tail2_next_event" if ordered else "tail2_next"
+    if guard:
+        source, target = "tail2_next_event", "tail2_next_event_guard"
     if w13:
         source, target = "tail2_next_event", "tail2_next_event_w13"
     lines = [
@@ -497,7 +500,7 @@ def report(folder, *, adjacent=None):
         prefix = prefix_summary(pairs, timeline, batches, tail2=trial in TAIL2_TRIALS, adaptive=trial == ADAPTIVE_TRIAL)
     if adjacent is not None:
         groups = adjacent_costs(timeline, pairs, batches)
-        if trial in (NEXT_EVENT_TRIAL, PREP_TRIAL):
+        if trial in (NEXT_EVENT_TRIAL, PREP_TRIAL, GUARD_TRIAL):
             # Check every identifiable adjacent window, including unmatched workloads.
             prefix += check_next_event(groups)
         adjacent[trial] = groups

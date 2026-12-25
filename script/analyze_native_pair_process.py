@@ -29,7 +29,9 @@ NEXT_TRIAL = "multi_tail2_next_combo_hits"
 NEXT_EVENT_TRIAL = "multi_tail2_next_event_combo_hits"
 PREP_TRIAL = "multi_tail2_next_event_prep_combo_hits"
 W13_TRIAL = "multi_tail2_next_event_w13_combo_hits"
-NEXT_TRIALS = (NEXT_TRIAL, NEXT_EVENT_TRIAL, PREP_TRIAL, W13_TRIAL)
+GUARD_TRIAL = "multi_tail2_next_event_guard_combo_hits"
+NEXT_EVENT_TRIALS = (NEXT_EVENT_TRIAL, PREP_TRIAL, W13_TRIAL, GUARD_TRIAL)
+NEXT_TRIALS = (NEXT_TRIAL, *NEXT_EVENT_TRIALS)
 TAIL2_TRIALS = (TAIL2_TRIAL, *NEXT_TRIALS)
 PREFIX_TRIALS = (PREFIX_TRIAL, *TAIL2_TRIALS, ADAPTIVE_TRIAL)
 MULTI_HIT_TRIALS = ("serial_multi_combo_hits", "multi_combo_hits", *PREFIX_TRIALS, *SUM_HIT_TRIALS)
@@ -40,6 +42,7 @@ MULTI_HIT_COMPARISONS = (
     *((f"parallel2_{TAIL2_TRIAL}", f"parallel2_{trial}") for trial in (NEXT_TRIAL, NEXT_EVENT_TRIAL)),
     (f"parallel2_{NEXT_EVENT_TRIAL}", f"parallel2_{PREP_TRIAL}"),
     (f"parallel2_{NEXT_EVENT_TRIAL}", f"parallel2_{W13_TRIAL}"),
+    (f"parallel2_{NEXT_EVENT_TRIAL}", f"parallel2_{GUARD_TRIAL}"),
     (f"parallel2_{TAIL2_TRIAL}", f"parallel2_{ADAPTIVE_TRIAL}"),
     (f"parallel2_{PREFIX_TRIAL}", f"parallel2_{TAIL2_TRIAL}"),
     ("parallel2_multi_combo_hits", f"parallel2_{TAIL2_TRIAL}"),
@@ -313,6 +316,7 @@ def analyze(items):
                     prefetch_loaded=sorted(pl),
                     demand_loaded=sorted(dl),
                     **({"shifted": int(de["shifted"])} if "shifted" in de else {}),
+                    **({"lrc_victims": sorted(ids(pe["lrc_victims"]))} if "lrc_victims" in pe else {}),
                     prefetch_evicted=sorted(ids(pe["evicted"])) if "evicted" in pe else None,
                     prefetch_rows=int(p["meta"]["rows"]) if "rows" in p["meta"] else None,
                     demand_rows=int(d["meta"]["rows"]) if "rows" in d["meta"] else None,

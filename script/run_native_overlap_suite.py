@@ -10,6 +10,7 @@ from pathlib import Path
 from analyze_native_hit_overlap import compare_adjacent
 from analyze_native_hit_overlap import report as hit_report
 from analyze_native_pair_process import (
+    GUARD_TRIAL,
     NEXT_EVENT_TRIAL,
     NEXT_TRIAL,
     NEXT_TRIALS,
@@ -128,7 +129,9 @@ def summarize(root, *, retest=False):
     ]
     if retest:
         sections = ["NATIVE_RETEST 仅复测正式时延和输出一致性。每组预热 5 次，计时 20 次，不采集 profile。\n"]
-    if any((root / f"token{n}" / f"parallel2_{W13_TRIAL}").is_dir() for n in (5, 128)):
+    if any((root / f"token{n}" / f"parallel2_{GUARD_TRIAL}").is_dir() for n in (5, 128)):
+        sections.insert(0, "优化二 · 保留 tail2 和跨层 Event，预取时优先保留每行 Top-K 之后两个已驻留的候选专家。\n")
+    elif any((root / f"token{n}" / f"parallel2_{W13_TRIAL}").is_dir() for n in (5, 128)):
         sections.insert(0, "优化一 · 动态划分两轮专家计算。保留 tail2 和跨层 Event，第二轮 W13 计算与 W2 搬运并行。\n")
     elif any((root / f"token{n}" / f"parallel2_{PREP_TRIAL}").is_dir() for n in (5, 128)):
         sections.insert(0, "优化一 · 动态划分两轮专家计算。保留 tail2 和跨层 Event，提前整理第二轮输入。\n")
@@ -387,7 +390,7 @@ def main():
                 report.write(f"\ntoken{tokens} {line}\n")
         for tokens, sides in cross.items():
             for target in targets:
-                control = NEXT_EVENT_TRIAL if target in (PREP_TRIAL, W13_TRIAL) else TAIL2_TRIAL
+                control = NEXT_EVENT_TRIAL if target in (PREP_TRIAL, W13_TRIAL, GUARD_TRIAL) else TAIL2_TRIAL
                 if f"parallel2_{control}" not in args.variant:
                     continue
                 try:
@@ -399,6 +402,7 @@ def main():
                         ordered=target == NEXT_EVENT_TRIAL,
                         prepared=target == PREP_TRIAL,
                         w13=target == W13_TRIAL,
+                        guard=target == GUARD_TRIAL,
                     )
                 except ValueError as exc:
                     failed = True

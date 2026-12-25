@@ -61,6 +61,15 @@ class ParallelIntegration(unittest.TestCase):
         )
         original = predict(manager, 0, hidden)
         torch.testing.assert_close(original, tuple(hidden.softmax(dim=-1).topk(2)))
+        manager._native_update = SimpleNamespace(guard_columns=1)
+        expanded = predict(manager, 0, hidden)
+        for full, primary in zip(expanded, original):
+            torch.testing.assert_close(full[:, : manager.topk], primary)
+        self.assertEqual(expanded[1].shape, (3, 3))
+        context.capturing = False
+        torch.testing.assert_close(predict(manager, 0, hidden), original)
+        context.capturing = True
+        manager._native_update.guard_columns = 0
         # One high peak wins under max, repeated strong scores win under sum.
         namespace["logger"] = SimpleNamespace(info_once=lambda *_: None)
         manager._sum_prefetch_scores = True
@@ -93,6 +102,7 @@ class ParallelIntegration(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "bias"):
             predict(manager, 0, hidden)
         manager._sum_prefetch_scores = True
+        manager._native_update.guard_columns = 1
         gate.tid2eid = torch.tensor([[1, 2], [0, 2]])
         weights, experts = predict(manager, 0, hidden[:2])
         torch.testing.assert_close(experts, gate.tid2eid)
@@ -625,6 +635,7 @@ class ParallelIntegration(unittest.TestCase):
             "parallel2_multi_tail2_next_event_combo_hits",
             "parallel2_multi_tail2_next_event_prep_combo_hits",
             "parallel2_multi_tail2_next_event_w13_combo_hits",
+            "parallel2_multi_tail2_next_event_guard_combo_hits",
         )
         work, routes = contrasts(groups)
         self.assertIn((groups[0], groups[1]), routes)
@@ -642,6 +653,7 @@ class ParallelIntegration(unittest.TestCase):
             (6, 9),
             (9, 10),
             (9, 11),
+            (9, 12),
         ):
             comparison = tuple(groups[i] for i in indices)
             self.assertIn(comparison, work)
@@ -723,6 +735,14 @@ class ParallelIntegration(unittest.TestCase):
                 for bad in ({"native_hit_next_prefetch": False}, {"native_hit_next_event": 1}):
                     with self.assertRaisesRegex(ValueError, "next_event"):
                         runtime.validate_native_update_config({**cfg, **bad})
+            self.assertEqual(cfg.get("native_prefetch_guard", False), "_guard_" in name)
+            if "_guard_" in name:
+                with self.assertRaisesRegex(RuntimeError, "prefetch guard"):
+                    verify_parallel_trial(trial, log)
+                for bad in ({"native_hit_next_event": False}, {"native_prefetch_guard": 1}):
+                    with self.assertRaisesRegex(ValueError, "prefetch_guard"):
+                        runtime.validate_native_update_config({**cfg, **bad})
+                log += "[MOE-NATIVE] PREFETCH_GUARD_CAPTURED\n"
             self.assertEqual(cfg.get("native_hit_w13", False), "_w13_" in name)
             if "_w13_" in name:
                 with self.assertRaisesRegex(RuntimeError, "W13"):
@@ -747,6 +767,44 @@ class ParallelIntegration(unittest.TestCase):
                 runtime.validate_native_update_config(
                     dict(cfg, native_prefetch_sum_scores=True, expert_prefetch_tokens=1)
                 )
+
+    def test_guard_descriptor_only_for_extended_predictions(self):
+        updater = runtime.NativeUpdateRuntime.__new__(runtime.NativeUpdateRuntime)
+        updater.manager = SimpleNamespace(topk=6, prefetch_topk=2, cache_policy=Mock())
+        updater.native = Mock()
+        updater._validate_decode_targets = Mock()
+        updater.guard_columns = runtime.PREFETCH_GUARD_COLUMNS
+        updater.tables = updater.demand_tables = [None]
+        updater.extra_layers = frozenset()
+        updater.parallel_demand = True
+        ids = Mock()
+        ids.device.type = "cpu"
+        for prefetch, width in ((False, 6), (True, 6), (True, 8)):
+            ids.shape = (3, width)
+            updater.task((ids, None, None, 0, ids, prefetch))
+        self.assertEqual(updater.native.native_update_task.call_count, 2)
+        guarded = updater.native.guarded_prefetch_task
+        guarded.assert_called_once()
+        self.assertEqual(guarded.call_args.args[-1], 2)
+        ids.shape = (3, 7)
+        with self.assertRaisesRegex(ValueError, "descriptor"):
+            updater.task((ids, None, None, 0, ids, True))
+
+    def test_prefetch_guard_counts_reloads_and_displaced_hits(self):
+        from analyze_native_parallel_gain import guard_comparison
+
+        old = dict(
+            layer=1, requested=[2, 4, 5], demand_loaded=[2, 4], prefetch_evicted=[2], demand_bytes=2, prefetch_bytes=1
+        )
+        new = dict(old, demand_loaded=[4, 5], prefetch_evicted=[6], prefetch_loaded=[0], lrc_victims=[2])
+        result = guard_comparison([old], [new])
+        self.assertIn("保住当次需要的专家 1 个，另误驱逐 0 个", result)
+        self.assertIn("立即重载 1→0", result)
+        self.assertIn("按需少搬 1，新增 1，净变化 +0", result)
+        with self.assertRaisesRegex(ValueError, "no guarded"):
+            guard_comparison([old], [old])
+        with self.assertRaisesRegex(ValueError, "no common"):
+            guard_comparison([old], [dict(new, layer=2)])
 
     def test_changed_prefetch_reports_uses_only_for_matching_demands(self):
         from analyze_native_parallel_gain import changed_prefetch

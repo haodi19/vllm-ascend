@@ -16,6 +16,7 @@ from analyze_native_pair_process import (
     EXTRA_PREFETCH_LAYERS,
     FENCE_COMPARISONS,
     FILENAME,
+    GUARD_TRIAL,
     HIT_COMPARISONS,
     LAYER_FENCES,
     LAYER_TRIALS,
@@ -239,6 +240,47 @@ def route_comparison(before, after):
     old, new = [expert_metrics([index[key] for key in keys]) for index in (a, b)]
     delta = {k: new[k] - old[k] if None not in (new[k], old[k]) else None for k in old}
     return len(keys), old, new, delta
+
+
+def guard_comparison(before, after):
+    """Count both avoided and newly introduced demand copies on equal routes."""
+    left, right = by_visit(before), by_visit(after)
+    shared = left.keys() & right.keys()
+    if not shared:
+        raise ValueError("no common demand visits for guard comparison")
+    saved = added = changed = guarded = preserved = displaced = 0
+    reloads = [0, 0]
+    traffic = [0, 0]
+    for key in shared:
+        a, b = left[key], right[key]
+        if "lrc_victims" in b:
+            original = set(b["lrc_victims"])
+            actual = set(b.get("prefetch_evicted") or ())
+            need = set(b["requested"])
+            if len(original) != len(actual) or len(actual) != len(b["prefetch_loaded"]):
+                raise ValueError("invalid victim count")
+            guarded += 1
+            changed += len(original - actual)
+            preserved += len((original - actual) & need)
+            displaced += len((actual - original) & need)
+        old, new = set(a["demand_loaded"]), set(b["demand_loaded"])
+        saved += len(old - new)
+        added += len(new - old)
+        for i, pair in enumerate((a, b)):
+            if pair.get("prefetch_evicted") is None:
+                raise ValueError("missing prefetch victim IDs")
+            reloads[i] += len(set(pair["prefetch_evicted"]).intersection(pair["demand_loaded"]))
+            traffic[i] += pair["demand_bytes"] + pair["prefetch_bytes"]
+    if not guarded:
+        raise ValueError("no guarded prefetch evidence")
+    return (
+        f"PREFETCH_GUARD 同层同序同需求 {len(shared)}/{len(left)},{len(shared)}/{len(right)} 对，"
+        f"保护标记 {guarded} 对，替换对象调整 {changed} 次。"
+        f"实验组固定每次起始缓存，保住当次需要的专家 {preserved} 个，另误驱逐 {displaced} 个。"
+        f"两组实测立即重载 {reloads[0]}→{reloads[1]}，按需少搬 {saved}，新增 {added}，净变化 {added - saved:+d} 个。"
+        f"两批合计 H2D 变化 {(traffic[1] - traffic[0]) / MIB / len(shared):+.3f} MiB/对。"
+        "重载已计入按需，含此前访问留下的缓存差异。"
+    )
 
 
 def changed_prefetch(label, before, after):
@@ -466,6 +508,8 @@ def render_suite(root, *, tokens=128, baseline_source=None, cache_only=True):
                 lines.append(comparison_row(label, comparison, a["pairs"], b["pairs"]))
                 if comparison is route_comparison and second.endswith("_combo_hits"):
                     changes.append(changed_prefetch(label, a["pairs"], b["pairs"]))
+                    if second == f"parallel2_{GUARD_TRIAL}":
+                        changes.append(guard_comparison(a["pairs"], b["pairs"]))
             except (ValueError, KeyError, TypeError, ArithmeticError) as exc:
                 lines.append(f"UNAVAILABLE {label} {exc}")
     return "\n".join([*lines, *changes])

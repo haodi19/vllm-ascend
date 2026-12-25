@@ -8,6 +8,7 @@ execute native planning, ACL H2D and completion without calling Python/Torch.
 import importlib
 import json
 
+PREFETCH_GUARD_COLUMNS = 2
 NPU_BASE_SCALE_FORMATS = frozenset((0, 2))  # ACL_FORMAT_NCHW / ACL_FORMAT_ND, neither is padded.
 
 
@@ -129,6 +130,11 @@ def validate_native_update_config(config):
     split_w13 = config.get("native_hit_w13", False)
     if not isinstance(split_w13, bool) or (split_w13 and (not next_event or prepare_tail)):
         raise ValueError("native_hit_w13 requires native_hit_next_event without native_hit_prepare_tail")
+    guard = config.get("native_prefetch_guard", False)
+    if not isinstance(guard, bool) or (
+        guard and (not next_event or prepare_tail or config.get("expert_predictor", "fate") != "fate")
+    ):
+        raise ValueError("native_prefetch_guard requires tail2 Event and the standard gate predictor")
     extra = config.get("native_prefetch_extra_layers")
     fence = config.get("native_parallel_layer_fence", "off")
     if fence not in ("off", "full", "weights") or (
@@ -324,6 +330,11 @@ class NativeUpdateRuntime:
         if self.hit_next_event and not hasattr(self.native, "link_native_next_prefetch"):
             raise RuntimeError("rebuild lrc_policy for next-layer copy events")
         self._reported_next_event = False
+        self.guard_columns = (
+            PREFETCH_GUARD_COLUMNS if getattr(manager.offload_config, "native_prefetch_guard", False) else 0
+        )
+        if self.guard_columns and not hasattr(self.native, "guarded_prefetch_task"):
+            raise RuntimeError("rebuild lrc_policy for prefetch guard columns")
         self.completed_fastpath = getattr(manager.offload_config, "native_parallel_completed_fastpath", False)
         if self.completed_fastpath and not hasattr(
             getattr(self.native, "NativeParallelState", None), "completed_fastpath"
@@ -391,6 +402,16 @@ class NativeUpdateRuntime:
             # Only IDs and scores need separation. The mappings already have separate buffers.
             self.prefetch_ids = self.torch.empty_like(manager.topk_ids_h, pin_memory=True)
             self.prefetch_scores = self.torch.empty_like(manager.topk_weights_h, pin_memory=True)
+            if self.guard_columns:
+                # Hash routing still uses the original contiguous buffers.
+                width = manager.topk + self.guard_columns
+                if width > manager.num_total_experts:
+                    raise ValueError("prefetch protection width exceeds expert count")
+                shape = (manager.topk_ids_h.shape[0], width)
+                self.guard_ids = self.torch.empty(shape, dtype=manager.topk_ids_h.dtype, device="cpu", pin_memory=True)
+                self.guard_scores = self.torch.empty(
+                    shape, dtype=manager.topk_weights_h.dtype, device="cpu", pin_memory=True
+                )
         if self.parallel_demand:
             if not hasattr(self.native, "link_native_parallel_tasks"):
                 raise RuntimeError("rebuild lrc_policy for parallel demand")
@@ -658,6 +679,12 @@ class NativeUpdateRuntime:
             if getattr(self, "reference_serial", False)
             else self.native.native_update_task
         )
+        extra = ()
+        if prefetch and getattr(self, "guard_columns", 0) and ids.shape[1] != self.manager.topk:
+            if ids.shape[1] != self.manager.topk + self.guard_columns or scores is None:
+                raise ValueError("invalid guarded prefetch descriptor")
+            factory = self.native.guarded_prefetch_task
+            extra = (self.guard_columns,)
         return factory(
             self.manager.cache_policy._native,
             self.demand_tables[index]
@@ -673,6 +700,7 @@ class NativeUpdateRuntime:
             # Keep manager, staging tensors, source and destination storage alive
             # until Session.close() retires the registered capsules with the GIL.
             (self, ids, scores, mapping),
+            *extra,
         )
 
     def update_parallel(self, index, ids, scores, device_mapping, *, before_weight_wait=None):
