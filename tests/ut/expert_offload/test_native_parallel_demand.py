@@ -456,30 +456,39 @@ class DemandPrefix(unittest.TestCase):
     def test_adaptive_tail_and_generation(self):
         self.check_prefix(("adaptive",))
 
+    def test_window_chooses_tail_from_unique_requests(self):
+        self.check_prefix(("window",), following=True)
+        self.check_prefix(("window",), following=True, width=12)
+        self.check_prefix(("window",), following=True, width=13)
+
+    def test_cross_layer_event_without_prefix(self):
+        self.check_prefix(None, following=True)
+        self.check_prefix(None, following=True, trailing=True)
+
     def test_cross_layer_event(self):
         self.check_prefix(("tail2",), following=True)
 
     def test_cross_layer_trailing_prefetch(self):
         self.check_prefix(("tail2",), following=True, trailing=True)
 
-    def check_prefix(self, policy_args, following=False, trailing=False):
-        policy = lrc.Policy(2 if following else 1, 16, 32, 0.9, 1.0, 0.5, 0.3, 0.01, True)
-        source = np.arange(16 * 16, dtype=np.uint8).reshape(16, 16)
-        destination = source[:8].copy()
+    def check_prefix(self, policy_args, following=False, trailing=False, width=8):
+        policy = lrc.Policy(2 if following else 1, width * 2, 32, 0.9, 1.0, 0.5, 0.3, 0.01, True)
+        source = np.arange(width * 2 * 16, dtype=np.uint8).reshape(width * 2, 16)
+        destination = source[:width].copy()
 
         def parts(array):
             return [[row.ctypes.data + i for i in (0, 8, 12, 14)] for row in array]
 
         table = lrc.NativeTransfers(parts(source), parts(destination), [8, 4, 2, 2], 0, "", True)
-        initial = np.array(list(range(8)) + [-1] * 8, dtype=np.int32)
+        initial = np.array(list(range(width)) + [-1] * width, dtype=np.int32)
         pf, final, visible = (initial.copy() for _ in range(3))
-        ids = np.zeros((1, 8), dtype=np.int64)
+        ids = np.zeros((1, width), dtype=np.int64)
         tasks = [
             lrc.native_update_task(policy, table, 0, np.array([[0]]), None, pf, True, 2, (source, destination)),
             lrc.native_update_task(policy, table.fork_stream(0), 0, ids, None, final, False, 2, (source, destination)),
         ]
         signal = np.zeros(3, dtype=np.uint64)
-        mode_args = (*policy_args, signal.ctypes.data + 16) if policy_args == ("tail2_w13",) else policy_args
+        mode_args = (*policy_args, signal.ctypes.data + 16) if policy_args == ("tail2_w13",) else (policy_args or ())
 
         def link(snapshot, mode=mode_args):
             return lrc.link_native_parallel_tasks(
@@ -495,12 +504,15 @@ class DemandPrefix(unittest.TestCase):
         for invalid in (pf, final, visible[:-1], visible.astype(np.float32)):
             with self.assertRaises(ValueError):
                 link(invalid)
-        link(visible)
+        if policy_args is None:
+            lrc.link_native_parallel_tasks(*tasks, completed_fastpath=True)
+        else:
+            link(visible)
         if following:
-            second = source[:8].copy()
+            second = source[:width].copy()
             dest = lrc.NativeTransfers(parts(source), parts(second), [8, 4, 2, 2], 0, "", True)
             post, result = initial.copy(), initial.copy()
-            predicted = np.array([[8]], dtype=np.int64)
+            predicted = np.array([[width]], dtype=np.int64)
             nxt = lrc.native_update_task(policy, dest, 1, predicted, None, post, True, 2, (source, second))
             with self.assertRaises(ValueError):
                 lrc.link_native_next_prefetch(tasks[0], nxt)
@@ -518,14 +530,14 @@ class DemandPrefix(unittest.TestCase):
         for gen, n in enumerate((8, 0, 1, 6, 2, 3, 5, 4, 7), 1):
             signal[0] = gen
             pf[:] = initial
-            destination[:] = source[:8]
-            ids[0] = np.arange(n, n + 8)
+            destination[:] = source[:width]
+            ids[0] = np.arange(n, n + width)
             lrc.run_native_update_for_test(tasks[0])
             if following:
                 # Exercise both empty producers and empty consumers, including consumer-first scheduling.
                 post[:] = initial
-                second[:] = source[:8]
-                predicted[0, 0] = 0 if n == 2 else 8
+                second[:] = source[:width]
+                predicted[0, 0] = 0 if n == 2 else width
                 errors = []
 
                 def consume(errors=errors):
@@ -547,12 +559,18 @@ class DemandPrefix(unittest.TestCase):
                 expert = predicted[0, 0]
                 self.assertGreaterEqual(post[expert], 0)
                 np.testing.assert_array_equal(second[post[expert]], source[expert])
-            if policy_args == ("adaptive",):
+            if policy_args is None:
+                self.assertEqual(signal[1], 0)
+                np.testing.assert_array_equal(destination[final[ids[0]]], source[ids[0]])
+                continue
+            if policy_args == ("window",):
+                moved = max(0, n - (1 if width <= 12 else 2))
+            elif policy_args == ("adaptive",):
                 moved = (0, 0, 1, 2, 3, 4, 5, 5, 6)[n]
             else:
                 moved = max(0, n - 2) if policy_args else min(4, max(0, n - 2))
             self.assertEqual(signal[1], gen)
-            self.assertEqual(np.flatnonzero(visible >= 0).tolist(), list(range(n, 8 + moved)))
+            self.assertEqual(np.flatnonzero(visible >= 0).tolist(), list(range(n, width + moved)))
             self.assertEqual(np.flatnonzero(final >= 0).tolist(), ids[0].tolist())
             np.testing.assert_array_equal(destination[final[ids[0]]], source[ids[0]])
             np.testing.assert_array_equal(visible[visible >= 0], final[visible >= 0])
@@ -564,6 +582,8 @@ class DemandPrefix(unittest.TestCase):
                 np.testing.assert_array_equal(-2 - visible[pending], final[pending])
                 np.testing.assert_array_equal(visible[final < 0], -1)
                 self.assertTrue((final >= -1).all())
+        if policy_args is None:
+            return
         lrc.run_native_update_for_test(tasks[0])
         with self.assertRaisesRegex(RuntimeError, "generation"):
             lrc.run_native_update_for_test(tasks[1])

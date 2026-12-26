@@ -211,6 +211,12 @@ def test_tail2_adjacent_device_comparison():
         check_next_event({})
     with pytest.raises(ValueError, match="order"):
         costs(7)
+    with pytest.raises(ValueError, match="before demand"):
+        check_next_event(adjacent_costs(timeline, pairs, batches, early_window=True))
+    costs(19)
+    unshifted = audit.HitTimeline(prefix=False)
+    unshifted.tasks[0] = [item for item in timeline.tasks[0] if item[0] not in (3, 33)]
+    assert "0/1" in check_next_event(adjacent_costs(unshifted, pairs, batches, no_prefix=True))
     pairs[1]["requested"] = [2, 3, 4]
     with pytest.raises(ValueError, match="no common"):
         compare_adjacent(left, costs(11))

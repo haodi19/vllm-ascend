@@ -27,17 +27,24 @@ def run(
     hit_next_event=False,
     hit_prepare_tail=False,
     hit_w13=False,
+    hit_window=False,
 ):
-    if sum((hit_prefix4, hit_tail2, hit_adaptive)) > 1:
+    if sum((hit_prefix4, hit_tail2, hit_adaptive, hit_window)) > 1:
         raise ValueError("select only one demand prefix policy")
     if hit_w13 and (not hit_next_event or hit_prepare_tail):
         raise ValueError("--hit-w13 requires --hit-next-event without --hit-prepare-tail")
     if hit_prepare_tail and not hit_next_event:
         raise ValueError("--hit-prepare-tail requires --hit-next-event")
-    if hit_next_event and not hit_tail2:
-        raise ValueError("--hit-next-event requires --hit-tail2")
-    prefix = hit_prefix4 or hit_tail2 or hit_adaptive
-    capacity = 8 if hit_tail2 or hit_adaptive else 4
+    if hit_next_event and (
+        hit_adaptive or hit_prefix4 or not completed_fastpath or stage_copy or reuse_plan or device_ordered or vote
+    ):
+        raise ValueError("--hit-next-event requires direct completed fast path")
+    if (hit_w13 or hit_prepare_tail) and not hit_tail2:
+        raise ValueError("projection experiments require --hit-tail2")
+    if hit_window and not hit_next_event:
+        raise ValueError("--hit-window requires --hit-next-event")
+    prefix = hit_prefix4 or hit_tail2 or hit_adaptive or hit_window
+    capacity = 8 if hit_tail2 or hit_adaptive or hit_window else 4
     experts = 2 * capacity
     storage_rows = capacity + int(prefix)
     if prefix and (not completed_fastpath or reuse_plan or vote or stage_copy or device_ordered):
@@ -93,7 +100,7 @@ def run(
         c = (b + 1) % len(source)
         return [pf, [b, c], [a, c]]
 
-    initial_demand = list(range(capacity)) if hit_tail2 or hit_adaptive else [0, 1, 6, 7]
+    initial_demand = list(range(capacity)) if hit_tail2 or hit_adaptive or hit_window else [0, 1, 6, 7]
     device_ids = [torch.tensor(candidates([4, 5]), device="npu"), torch.tensor([initial_demand], device="npu")]
     ids = [torch.empty(t.shape, dtype=torch.int64, pin_memory=True) for t in device_ids]
     # The second row can change which misses win the two-slot budget.
@@ -107,7 +114,7 @@ def run(
     half_scale = scales[0].numel() // 2
 
     def parts(weight, scale):
-        if scale_tail or prefix:
+        if scale_tail or prefix or hit_next_event:
             return [
                 weight.data_ptr(),
                 weight.data_ptr() + weight.numel() // 2,
@@ -120,7 +127,7 @@ def run(
     table = native.NativeTransfers(
         [parts(source[e], scales[e]) for e in range(experts)],
         [parts(destination[s], target_scales[s]) for s in range(capacity)],
-        [half, half, half_scale, half_scale] if scale_tail or prefix else [source.shape[1], 256],
+        [half, half, half_scale, half_scale] if scale_tail or prefix or hit_next_event else [source.shape[1], 256],
         int(loads[0].npu_stream),
         "",
         False,
@@ -173,6 +180,8 @@ def run(
             scale_rows = half_scale // first_scales.size(2)
             w13_scales = torch.empty_like(first_scales[:, :scale_rows])
             options["hit_prefix"] += ("tail2_w13", w13_ready.data_ptr())
+        elif hit_window:
+            options["hit_prefix"] += ("window",)
         elif hit_tail2:
             options["hit_prefix"] += ("tail2_prep" if hit_prepare_tail else "tail2",)
         elif hit_adaptive:
@@ -270,14 +279,17 @@ def run(
         if not reuse_plan:
             maps[1].copy_(device_map, non_blocking=True)
         publish(int(compute.npu_stream), aliases[1], states[1].data_ptr())
-        if prefix:
+        if prefix or hit_next_event:
             compute.wait_event(done)
+        if hit_window:
+            publish(int(compute.npu_stream), next_alias, next_state.data_ptr())
+        if prefix:
             wait(int(compute.npu_stream), ready.data_ptr(), states[1].data_ptr())
             visible.copy_(prefix_map, non_blocking=True)
             slots = torch.where(visible >= 0, visible, capacity).long()
             first_weights.copy_(storage.index_select(0, slots))
             first_scales.copy_(scale_storage.transpose(1, 2).index_select(0, slots))
-        if hit_next_event:
+        if hit_next_event and not hit_window:
             publish(int(compute.npu_stream), next_alias, next_state.data_ptr())
         if hit_w13:
             wait(int(compute.npu_stream), w13_ready.data_ptr(), states[1].data_ptr())
@@ -287,7 +299,7 @@ def run(
         wait(int(compute.npu_stream), aliases[1] + 512, states[1].data_ptr())
         if hit_next_event:
             wait(int(compute.npu_stream), next_alias + 512, next_state.data_ptr())
-        if not prefix:
+        if not prefix and not hit_next_event:
             compute.wait_event(done)
         device_map.copy_(maps[1], non_blocking=True)
         events.extend((fork, gate, done))
@@ -331,7 +343,7 @@ def run(
             low, high = list(range(capacity)), list(range(capacity, experts))
             patterns = [(low[:2], low), (low[:2], high), (high[:2], high)]
         moved_counts = set()
-        if hit_adaptive:
+        if hit_adaptive or hit_window:
             # The previous eight distinct requested experts fill the whole cache.
             # Prefetch only resident IDs so we can force both sides of the cutoff.
             patterns = []
@@ -343,7 +355,7 @@ def run(
                 resident = demand
             observed_misses = set()
     for generation in range(2, 14):
-        pf, demand = patterns[generation - 2 if hit_adaptive else generation % len(patterns)]
+        pf, demand = patterns[generation - 2 if hit_adaptive or hit_window else generation % len(patterns)]
         if reuse_plan:
             maps[1].fill_(STALE_MAPPING)
         if hit_next_event:
@@ -381,6 +393,9 @@ def run(
         if prefix:
             missing = sorted(e for e in demand if maps[0][e] < 0)
             shifted = max(0, len(missing) - 2)
+            if hit_window:
+                observed_misses.add(len(missing))
+                shifted = max(0, len(missing) - 1)
             if hit_adaptive:
                 observed_misses.add(len(missing))
                 shifted = (0, 0, 1, 2, 3, 4, 5, 5, 6)[len(missing)]
@@ -404,9 +419,9 @@ def run(
             torch.testing.assert_close(destination[slot].cpu(), source[expert], rtol=0, atol=0)
             torch.testing.assert_close(target_scales[slot].cpu(), scales[expert], rtol=0, atol=0)
     graph.reset()
-    if hit_adaptive and observed_misses != set(range(capacity + 1)):
+    if (hit_adaptive or hit_window) and observed_misses != set(range(capacity + 1)):
         raise RuntimeError("adaptive graph did not exercise the full miss-count range")
-    if prefix and not {0, capacity - 2} <= moved_counts:
+    if prefix and not {0, capacity - (1 if hit_window else 2)} <= moved_counts:
         raise RuntimeError("prefix graph missed empty or nonempty replay")
     if device_ordered and pair.status()["event_waits"] < 2:
         raise RuntimeError("device event not reused across replays")
@@ -440,6 +455,7 @@ if __name__ == "__main__":
     parser.add_argument("--hit-tail2", action="store_true")
     parser.add_argument("--hit-adaptive", action="store_true")
     parser.add_argument("--hit-next-event", action="store_true")
+    parser.add_argument("--hit-window", action="store_true")
     parser.add_argument("--hit-w13", action="store_true")
     parser.add_argument("--hit-prepare-tail", action="store_true")
     args = parser.parse_args()
@@ -459,6 +475,7 @@ if __name__ == "__main__":
             args.hit_next_event,
             args.hit_prepare_tail,
             args.hit_w13,
+            args.hit_window,
         )
     except BaseException:
         traceback.print_exc()

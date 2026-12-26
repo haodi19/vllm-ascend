@@ -10,6 +10,7 @@ from pathlib import Path
 from analyze_native_hit_overlap import compare_adjacent
 from analyze_native_hit_overlap import report as hit_report
 from analyze_native_pair_process import (
+    EVENT_ONLY_TRIAL,
     GUARD_TRIAL,
     NEXT_EVENT_TRIAL,
     NEXT_TRIAL,
@@ -22,6 +23,7 @@ from analyze_native_pair_process import (
     TAIL2_TRIALS,
     TRIAL_COMPARISONS,
     W13_TRIAL,
+    WINDOW_TRIAL,
     analyze_group,
     render_suite,
 )
@@ -33,6 +35,17 @@ from summarize_native_moe_results import rebuild
 ROOT = Path(__file__).resolve().parents[1]
 VARIANTS = {"baseline": (1, False), "prefetch2": (2, False), "input_overlap": (1, True), "combined": (2, True)}
 DEFAULT_VARIANTS = tuple(VARIANTS)
+# Keep the two current-best configurations adjacent; no comparison relies
+# on results reused from a different machine or another benchmark directory.
+WINDOW_STUDY = (
+    "parallel2_multi_combo_hits",
+    f"parallel2_{TAIL2_TRIAL}",
+    f"parallel2_{NEXT_TRIAL}",
+    f"parallel2_{NEXT_EVENT_TRIAL}",
+    f"parallel2_{EVENT_ONLY_TRIAL}",
+    f"parallel2_{GUARD_TRIAL}",
+    f"parallel2_{WINDOW_TRIAL}",
+)
 VARIANTS.update({f"prefetch{cap}": (cap, False) for cap in (3, 4, 6, 8)})
 VARIANTS.update({f"parallel{cap}": (cap, False) for cap in (1, 2, 3, 4, 6, 8)})
 VARIANTS.update({name: (cap, False) for cap in (1, 2) for name in (f"query{cap}", f"parallel_query{cap}")})
@@ -110,6 +123,19 @@ def render_parallel_timing(results, signatures):
             reduction = f"{100 * (1 - after / before):+.2f}%" if match and before > 0 else "NOT_COMPARABLE"
             values.extend((f"{before:.3f}/{after:.3f}", reduction))
         lines.append(f"| {serial} | {parallel} | {match} | " + " | ".join(values) + " |")
+    factorial = (
+        "parallel2_multi_combo_hits",
+        f"parallel2_{TAIL2_TRIAL}",
+        f"parallel2_{EVENT_ONLY_TRIAL}",
+        f"parallel2_{NEXT_EVENT_TRIAL}",
+    )
+    if all(k in results for k in factorial) and len({signatures[k] for k in factorial}) == 1:
+        for metric in ("decode_ms", "tpot_ms"):
+            base, split, ordered, both = [results[k][metric]["raw"]["mean"] for k in factorial]
+            lines.append(
+                f"分组净节省 {metric}，常规发布 {base - split:+.4f}，提前发布及 Event {ordered - both:+.4f}，"
+                f"交互增益 {(ordered - both) - (base - split):+.4f}（正值表示分组在跨层调度下收益更大）"
+            )
     return "\n".join(lines) + "\n"
 
 
@@ -129,7 +155,17 @@ def summarize(root, *, retest=False):
     ]
     if retest:
         sections = ["NATIVE_RETEST 仅复测正式时延和输出一致性。每组预热 5 次，计时 20 次，不采集 profile。\n"]
-    if any((root / f"token{n}" / f"parallel2_{GUARD_TRIAL}").is_dir() for n in (5, 128)):
+
+    def included(trial):
+        return any((root / f"token{n}" / f"parallel2_{trial}").is_dir() for n in (5, 128))
+
+    if included(WINDOW_TRIAL) or included(EVENT_ONLY_TRIAL):
+        sections.insert(
+            0,
+            "优化一 · 分离计算分组与跨层调度收益。multi_next_event 保持命中优先，"
+            "window 在首轮等待前发布下层预取，按去重需求量最多留两个专家，保留 Event 和 Guard。\n",
+        )
+    elif included(GUARD_TRIAL):
         sections.insert(0, "优化二 · 保留 tail2 和跨层 Event，预取时优先保留每行 Top-K 之后两个已驻留的候选专家。\n")
     elif any((root / f"token{n}" / f"parallel2_{W13_TRIAL}").is_dir() for n in (5, 128)):
         sections.insert(0, "优化一 · 动态划分两轮专家计算。保留 tail2 和跨层 Event，第二轮 W13 计算与 W2 搬运并行。\n")
@@ -309,7 +345,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--npu", type=int, required=True)
     parser.add_argument("--tokens", type=int, choices=(5, 128), nargs="+", default=[5, 128])
-    parser.add_argument("--variant", choices=tuple(VARIANTS), nargs="+", default=list(DEFAULT_VARIANTS))
+    experiments = parser.add_mutually_exclusive_group()
+    experiments.add_argument("--variant", choices=tuple(VARIANTS), nargs="+", default=list(DEFAULT_VARIANTS))
+    experiments.add_argument(
+        "--window-study", action="store_true", help="Seven timing-only token128 controls for grouping and ordered H2D"
+    )
     parser.add_argument("--output-root", type=Path, required=True)
     parser.add_argument("--retest", action="store_true", help="Timing and output checks only, without profile")
     parser.add_argument("--port", type=int, default=8156)
@@ -318,6 +358,10 @@ def main():
     parser.add_argument("--expert-host-allocator", choices=("torch", "acl_legacy"), default="torch")
     parser.add_argument("--test-script", type=Path, default=ROOT / "script/test_graph2.sh")
     args = parser.parse_args()
+    if args.window_study:
+        args.tokens = [128]
+        args.variant = list(WINDOW_STUDY)
+        args.retest = True
     root = args.output_root.resolve()
     root.mkdir(parents=True, exist_ok=True)
     jobs = [(t, v, root / f"token{t}" / v) for t in args.tokens for v in args.variant]
@@ -371,7 +415,7 @@ def main():
             print((root / "summary.txt").read_text(encoding="utf-8"), flush=True)
             print(f"BATCH_EXIT={int(failed)} SUMMARY_FILE={root / 'summary.txt'}", flush=True)
             return int(failed)
-        targets = [trial for trial in NEXT_TRIALS if f"parallel2_{trial}" in args.variant]
+        targets = [trial for trial in NEXT_TRIALS if trial in TAIL2_TRIALS and f"parallel2_{trial}" in args.variant]
         cross = {n: {} for n in args.tokens if targets}
         for tokens, variant, output in jobs:
             if not variant.endswith("_hits"):
@@ -382,7 +426,7 @@ def main():
                 else:
                     line = hit_report(output)
             except (OSError, ValueError, KeyError) as exc:
-                if variant.removeprefix("parallel2_") in PREFIX_TRIALS:
+                if variant.removeprefix("parallel2_") in (*PREFIX_TRIALS, EVENT_ONLY_TRIAL):
                     failed = True
                 line = f"HIT_DEVICE_UNAVAILABLE {variant}: {exc}"
             print(line, flush=True)

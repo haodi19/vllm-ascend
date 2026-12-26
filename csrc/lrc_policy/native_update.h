@@ -387,14 +387,24 @@ struct NativeHitPrefix {
   // Offline replay of the two-expert tail found positive mean savings
   // for moving one more expert only in the 2..6 actual-miss buckets.
   static constexpr size_t kAdaptiveMax = 6;
-  enum class Policy { Prefix4, Tail2, Adaptive };
+  // Initial calibration for 12.75 MiB experts. The dispatch / merge allowance
+  // includes the notification margin. Prediction runs before the prefix wait.
+  static constexpr size_t kOneCopyUs = 244;
+  static constexpr size_t kFixedUs = 120;
+  static constexpr size_t kExpertUs = 11;
+  enum class Policy { Prefix4, Tail2, Adaptive, Window };
   Policy policy = Policy::Prefix4;
   bool prepare_tail = false;
   // Private stage-one snapshot only. -1 stays absent. A reserved slot
   // encodes dispatch order, never permission to read its weights.
   static constexpr Id kPendingBase = -2;
 
-  size_t prefix_size(size_t misses) const {
+  size_t prefix_size(size_t misses, size_t routes) const {
+    // routes counts distinct requested experts including prefetch hits, never
+    // the reserved destinations of speculative copies not used by this batch.
+    if (policy == Policy::Window && misses >= kRetain &&
+        kFixedUs + kExpertUs * (routes - 1) <= kOneCopyUs)
+      return misses - 1;
     if (policy == Policy::Adaptive && misses >= kRetain && misses <= kAdaptiveMax)
       return misses - 1;
     const size_t available = misses > kRetain ? misses - kRetain : 0;
@@ -468,6 +478,7 @@ class NativeUpdate {
     Id third = -1;
     int votes = 0;
     std::vector<Id> original_victims;  // Profile-only LRC decision before applying guards.
+    size_t routes = 0;
   };
 
   NativeUpdate(std::shared_ptr<Policy> p, std::shared_ptr<NativeTransfers> t,
@@ -758,7 +769,7 @@ class NativeUpdate {
         }
         if (prefix) {
           const size_t n = work.loads.size();
-          prefix->count = prefix->prefix_size(n);
+          prefix->count = prefix->prefix_size(n, work.routes);
           // mapping is this generation's post-prefetch snapshot. Hide ALL
           // overwritten slots, then expose only the complete leading experts.
           auto& first = prefix->visible;
@@ -778,6 +789,12 @@ class NativeUpdate {
             transfer->enqueue_impl(work.loads, ranges, context, nullptr, prefix->count, signal);
           }
           if (next_fence) next_fence->issue(transfer, prefix->last, n != 0);
+          transfer->finish(ranges, context);
+        } else if (next_fence && !prefetch) {
+          // Original hit-only split: no extra snapshot or readiness signal.
+          // The pair cannot advance until this demand commits under its mutex.
+          transfer->enqueue_impl(work.loads, ranges, context);
+          next_fence->issue(transfer, state.produced, !work.loads.empty());
           transfer->finish(ranges, context);
         } else {
           transfer->submit(work.loads, ranges, context);
@@ -894,6 +911,7 @@ class NativeUpdate {
     // Explicit deterministic ordering, independent of Python's hash table.
     // Sorting affects slot assignment, not which missing experts are loaded.
     std::sort(missing.begin(), missing.end());
+    const size_t routes = needed.size();
     needed.insert(protected_inflight.begin(), protected_inflight.end());
     // Only prefetch can have guard columns. Keep the hard exclusions and
     // inspect enough extra LRC victims to bypass every soft guard once.
@@ -924,7 +942,7 @@ class NativeUpdate {
     }
     std::vector<std::pair<Id, Id>> loads;
     for (size_t i = 0; i < missing.size(); ++i) loads.emplace_back(original[victims[i]], missing[i]);
-    return {std::move(loads), std::move(victims), std::move(missing), third, votes, std::move(original_victims)};
+    return {std::move(loads), std::move(victims), std::move(missing), third, votes, std::move(original_victims), routes};
   }
   void commit(const Plan& work) {
     for (size_t i = 0; i < work.missing.size(); ++i) {
@@ -1004,7 +1022,11 @@ inline void bind_native_update(py::module_& m) {
   m.def("link_native_next_prefetch", [get](py::capsule demand, py::capsule following) {
     auto* d = get(demand);
     auto* p = get(following);
-    if (d->prefetch || !p->prefetch || !d->prefix || d->prefix->policy != NativeHitPrefix::Policy::Tail2 ||
+    if (d->prefetch || !p->prefetch || !d->parallel || !d->parallel->completed_fastpath ||
+        d->parallel->device_ordered || d->parallel->stage_demand_copy || d->parallel->reuse_plan ||
+        d->parallel->vote_third || d->transfer->sizes.size() != 4 ||
+        (d->prefix && d->prefix->policy != NativeHitPrefix::Policy::Tail2 &&
+         d->prefix->policy != NativeHitPrefix::Policy::Window) ||
         d->layer + 1 != p->layer || d->policy != p->policy || d->next_fence || p->next_fence ||
         p->parallel || d->mapping.data == p->mapping.data || d->transfer->cpu != p->transfer->cpu ||
         d->transfer->sizes != p->transfer->sizes || d->transfer->destinations == p->transfer->destinations ||
@@ -1066,6 +1088,7 @@ inline void bind_native_update(py::module_& m) {
         }
         prepare_tail = mode == "tail2_prep" || w13_ready;
         if (mode == "tail2" || prepare_tail) policy = NativeHitPrefix::Policy::Tail2;
+        else if (mode == "window") policy = NativeHitPrefix::Policy::Window;
         else if (mode == "adaptive") policy = NativeHitPrefix::Policy::Adaptive;
         else throw std::invalid_argument("unknown demand prefix policy");
       }

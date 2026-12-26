@@ -8,12 +8,14 @@ from statistics import fmean
 
 from analyze_native_pair_process import (
     ADAPTIVE_TRIAL,
+    EVENT_ONLY_TRIAL,
     GUARD_TRIAL,
     NEXT_EVENT_TRIAL,
     PREFIX_TRIALS,
     PREP_TRIAL,
     TAIL2_TRIALS,
     W13_TRIAL,
+    WINDOW_TRIAL,
 )
 from analyze_native_parallel_gain import read_pairs
 from check_moe_cover_window import TAIL_RESERVE, stage_costs, tail_index
@@ -179,11 +181,18 @@ def prefix_size(n, *, tail2=False, adaptive=False):
     return available if tail2 else min(PREFIX_CAP, available)
 
 
-def prefix_summary(pairs, timeline, batches, *, tail2=False, adaptive=False):
+# Independent check of the native 244 us copy / 120 us overhead / 11 us per expert model.
+WINDOW_MAX_ROUTES = 12
+
+
+def prefix_summary(pairs, timeline, batches, *, tail2=False, adaptive=False, window_policy=False):
     """Verify the actual demand plan and the device-side prefix barrier separately."""
     moved = []
     for pair in pairs:
         count = prefix_size(len(pair["demand_loaded"]), tail2=tail2, adaptive=adaptive)
+        if window_policy:
+            reserve = 1 if len(set(pair["requested"])) <= WINDOW_MAX_ROUTES else TAIL_RESERVE
+            count = max(0, len(pair["demand_loaded"]) - reserve)
         if pair.get("shifted") != count:
             raise ValueError("missing or inconsistent native prefix plan")
         moved.append(count)
@@ -270,7 +279,9 @@ def w13_windows(track):
     return windows, barriers
 
 
-def adjacent_costs(timeline, pairs, batches, *, w13=False, observe_transition=None):
+def adjacent_costs(
+    timeline, pairs, batches, *, w13=False, observe_transition=None, no_prefix=False, early_window=False
+):
     """Use only consecutive, unambiguous windows on a single demand stream."""
     tracks = [
         track
@@ -312,7 +323,7 @@ def adjacent_costs(timeline, pairs, batches, *, w13=False, observe_transition=No
             # Last expert is submitted in W13, W13 scale, W2, W2 scale order.
             if rows[-3][1] > gate_ready or rows[-1][1] > win[3]:
                 raise ValueError("projection wait returned before weight or scale completion")
-        elif rows[-1][1] > win[3] or (win[0], win[2]) not in timeline.prefix_waits:
+        elif rows[-1][1] > win[3] or (not no_prefix and (win[0], win[2]) not in timeline.prefix_waits):
             continue
         if index in mapped:
             raise ValueError("ambiguous cross-layer demand correspondence")
@@ -345,7 +356,11 @@ def adjacent_costs(timeline, pairs, batches, *, w13=False, observe_transition=No
             continue
         start, first, wait_start, wait_end, second_start = windows[index]
         next_start, next_first, *_ = windows[index + 1]
-        if not (first[-1][1] <= pf[0][0] and pf[-1][1] <= next_first[0][0] and first_end <= next_start):
+        # Window mode publishes before the prefix wait. Its next H2D may
+        # legitimately start during this layer's first GMM. The current last
+        # H2D is still checked by check_next_event for every matched window.
+        earliest = start if early_window else first[-1][1]
+        if not (earliest <= pf[0][0] and pf[-1][1] <= next_first[0][0] and first_end <= next_start):
             raise ValueError("invalid next-layer prefetch or computation order")
         demand = Activity([(a, b) for a, b, _ in copies])
         overlap = sum((demand.duration(a, b) for a, b, _ in pf), Decimal(0))
@@ -497,8 +512,21 @@ def report(folder, *, adjacent=None):
         total += sum((b - a for a, b, _ in rows), Decimal(0))
     prefix = ""
     if timeline.prefix:
-        prefix = prefix_summary(pairs, timeline, batches, tail2=trial in TAIL2_TRIALS, adaptive=trial == ADAPTIVE_TRIAL)
-    if adjacent is not None:
+        prefix = prefix_summary(
+            pairs,
+            timeline,
+            batches,
+            tail2=trial in TAIL2_TRIALS,
+            adaptive=trial == ADAPTIVE_TRIAL,
+            window_policy=trial == WINDOW_TRIAL,
+        )
+    if trial in (WINDOW_TRIAL, EVENT_ONLY_TRIAL):
+        prefix += check_next_event(
+            adjacent_costs(
+                timeline, pairs, batches, no_prefix=trial == EVENT_ONLY_TRIAL, early_window=trial == WINDOW_TRIAL
+            )
+        )
+    elif adjacent is not None:
         groups = adjacent_costs(timeline, pairs, batches)
         if trial in (NEXT_EVENT_TRIAL, PREP_TRIAL, GUARD_TRIAL):
             # Check every identifiable adjacent window, including unmatched workloads.

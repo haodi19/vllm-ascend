@@ -43,7 +43,14 @@ def split_expert_compute(
 
     hit_stage = []
 
-    def compute_hits(*, prepare_tail=False, wait_w13=None, wait_w2=None):
+    def compute_hits(*, prepare_tail=False, wait_w13=None, wait_w2=None, wait_prefix=None):
+        if wait_prefix is not None:
+            if before_wait_tail is None or prepare_tail or wait_w13 is not None or wait_w2 is not None:
+                raise RuntimeError("window scheduling needs next-layer prediction and one prefix wait")
+            # The previous prefetch joined before this hook. Prediction uses only
+            # the input and next layer's gate. Don't read the stage map yet.
+            before_wait_tail()
+            wait_prefix()
         if (wait_w13 is None) != (wait_w2 is None) or (prepare_tail and wait_w13 is not None):
             raise RuntimeError("expected a single pair of projection waits")
         if (prepare_tail or wait_w13 is not None) and (
@@ -72,7 +79,7 @@ def split_expert_compute(
             resident = torch.where(hit.reshape(-1, 1), torch.index_select(resident, 0, idx.long()), 0)
             identity = torch.arange(hit.numel(), device=idx.device, dtype=idx.dtype)
             prepared = (address, valid & ~hit, identity)
-        if before_wait_tail is not None:
+        if before_wait_tail is not None and wait_prefix is None:
             before_wait_tail()
         tail = None
         if wait_w13 is not None:

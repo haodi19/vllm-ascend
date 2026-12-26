@@ -3744,8 +3744,10 @@ class ExpertOffloadManager:
                 self._publish_staged_prefetch(staged)
 
         if getattr(self.offload_config, "native_hit_next_prefetch", False):
-            if not native.parallel_demand or not getattr(native, "hit_tail2", False):
-                raise RuntimeError("early next-layer publication requires parallel tail2")
+            if not native.parallel_demand or not any(
+                getattr(native, key, False) for key in ("hit_tail2", "hit_event_only", "hit_window")
+            ):
+                raise RuntimeError("early next-layer publication requires parallel tail2, event_only or window")
             # Inspect the pairing before update_parallel consumes the deferred join.
             # Keep the original order on the unpaired first layer. The previous
             # prefetch has joined by compute_hits, so its staging buffers are free.

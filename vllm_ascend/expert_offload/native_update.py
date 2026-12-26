@@ -99,10 +99,12 @@ def validate_native_update_config(config):
         raise ValueError("native_parallel_demand requires native FATE prefetch without input-quant overlap")
     prefix4 = config.get("native_hit_prefix4", False)
     tail2 = config.get("native_hit_tail2", False)
-    policies = (prefix4, tail2, config.get("native_hit_adaptive", False))
+    event_only = config.get("native_hit_event_only", False)
+    window = config.get("native_hit_window", False)
+    policies = (prefix4, tail2, config.get("native_hit_adaptive", False), event_only, window)
     if any(type(flag) is not bool for flag in policies) or sum(policies) > 1:
         raise ValueError(
-            "native_hit_prefix4, native_hit_tail2 and native_hit_adaptive must be mutually exclusive booleans"
+            "native_hit_prefix4, tail2, adaptive, event_only and window must be mutually exclusive booleans"
         )
     if any(policies) and (
         not completed_fastpath
@@ -115,26 +117,33 @@ def validate_native_update_config(config):
         or any((reuse_plan, stage_copy, ordered, vote, router_scores, sum_scores))
         or completion != "stream_sync"
     ):
-        raise ValueError("native_hit_prefix4, tail2 or adaptive requires the parallel2_multi_combo_hits configuration")
+        raise ValueError(
+            "native_hit_prefix4 and other split policies require the parallel2_multi_combo_hits configuration"
+        )
     early_publish = config.get("native_hit_next_prefetch", False)
     if type(early_publish) is not bool or (
-        early_publish and not (tail2 and parallel and config.get("host_sync_diagnose_prefetch_wait_at_join"))
+        early_publish
+        and not (
+            (tail2 or event_only or window) and parallel and config.get("host_sync_diagnose_prefetch_wait_at_join")
+        )
     ):
-        raise ValueError("native_hit_next_prefetch requires tail2 with deferred prefetch join")
+        raise ValueError("native_hit_next_prefetch requires a supported parallel policy with deferred prefetch join")
     next_event = config.get("native_hit_next_event", False)
     if type(next_event) is not bool or (next_event and not early_publish):
         raise ValueError("native_hit_next_event requires native_hit_next_prefetch")
     prepare_tail = config.get("native_hit_prepare_tail", False)
-    if not isinstance(prepare_tail, bool) or (prepare_tail and not next_event):
+    if not isinstance(prepare_tail, bool) or (prepare_tail and not (next_event and tail2)):
         raise ValueError("native_hit_prepare_tail requires native_hit_next_event")
     split_w13 = config.get("native_hit_w13", False)
-    if not isinstance(split_w13, bool) or (split_w13 and (not next_event or prepare_tail)):
+    if not isinstance(split_w13, bool) or (split_w13 and (not next_event or not tail2 or prepare_tail)):
         raise ValueError("native_hit_w13 requires native_hit_next_event without native_hit_prepare_tail")
     guard = config.get("native_prefetch_guard", False)
     if not isinstance(guard, bool) or (
-        guard and (not next_event or prepare_tail or config.get("expert_predictor", "fate") != "fate")
+        guard and (not next_event or event_only or prepare_tail or config.get("expert_predictor", "fate") != "fate")
     ):
-        raise ValueError("native_prefetch_guard requires tail2 Event and the standard gate predictor")
+        raise ValueError("native_prefetch_guard requires tail2 or window with Event and the standard gate predictor")
+    if (event_only or window) and not next_event:
+        raise ValueError("event_only and window require native_hit_next_event")
     extra = config.get("native_prefetch_extra_layers")
     fence = config.get("native_parallel_layer_fence", "off")
     if fence not in ("off", "full", "weights") or (
@@ -323,6 +332,8 @@ class NativeUpdateRuntime:
         self.early_prediction = getattr(manager.offload_config, "native_hit_early_prediction", False)
         self.hit_prefix4 = getattr(manager.offload_config, "native_hit_prefix4", False)
         self.hit_tail2 = getattr(manager.offload_config, "native_hit_tail2", False)
+        self.hit_event_only = getattr(manager.offload_config, "native_hit_event_only", False)
+        self.hit_window = getattr(manager.offload_config, "native_hit_window", False)
         self.hit_adaptive = getattr(manager.offload_config, "native_hit_adaptive", False)
         self.hit_w13 = getattr(manager.offload_config, "native_hit_w13", False)
         self.hit_prepare_tail = getattr(manager.offload_config, "native_hit_prepare_tail", False)
@@ -745,23 +756,27 @@ class NativeUpdateRuntime:
             if done is not None:
                 stream.wait_event(done)
         else:
+            window = paired_task is not None and getattr(self, "hit_window", False)
             prefix = paired_task is not None and (
-                getattr(self, "hit_prefix4", False)
+                window
+                or getattr(self, "hit_prefix4", False)
                 or getattr(self, "hit_tail2", False)
                 or getattr(self, "hit_adaptive", False)
             )
-            prefix_slot = demand.next_slot if prefix else None
+            ordered = paired_task is not None and getattr(self, "hit_next_event", False)
+            demand_slot = demand.next_slot if prefix or ordered else None
 
             def compute_hits(*, wait_w13=None, wait_w2=None):
                 # Publish demand first. Only the GMM reads prefetched weights.
                 if done is not None:
                     stream.wait_event(done)
-                if prefix_slot is not None:
-                    demand.wait_hit_prefix(stream, prefix_slot, device_mapping)
-                ordered = prefix_slot is not None and getattr(self, "hit_next_event", False)
+                if prefix and not window:
+                    demand.wait_hit_prefix(stream, demand_slot, device_mapping)
                 if ordered:
                     next_slot = prefetch.next_slot
-                if wait_w13 is not None:
+                if window:
+                    before_weight_wait(wait_prefix=lambda: demand.wait_hit_prefix(stream, demand_slot, device_mapping))
+                elif wait_w13 is not None:
                     before_weight_wait(wait_w13=wait_w13, wait_w2=wait_w2)
                     if not self._reported_next_event:
                         print("[MOE-NATIVE] HIT_W13_CAPTURED", flush=True)
@@ -782,13 +797,13 @@ class NativeUpdateRuntime:
                     ):
                         raise RuntimeError("unexpected next-layer prefetch capture slot")
                     self.native.link_native_next_prefetch(
-                        demand.native_tasks[prefix_slot], prefetch.native_tasks[next_slot]
+                        demand.native_tasks[demand_slot], prefetch.native_tasks[next_slot]
                     )
                     if not self._reported_next_event:
                         print("[MOE-NATIVE] HIT_NEXT_EVENT_CAPTURED", flush=True)
                         self._reported_next_event = True
 
-            if prefix_slot is not None and getattr(self, "hit_w13", False) is True:
+            if prefix and getattr(self, "hit_w13", False) is True:
                 demand.launch(stream, None, args, before_wait=compute_hits, split_w13=True)
             else:
                 demand.launch(stream, None, args, before_wait=compute_hits)

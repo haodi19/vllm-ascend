@@ -75,6 +75,45 @@ class GroupRecoveryTests(unittest.TestCase):
             self.assertEqual(self.run_group(), 0)
         child.assert_not_called()
 
+    def test_window_study_is_timing_only(self):
+        import run_native_overlap_suite as suite
+
+        argv = ["suite", "--npu", "1", "--output-root", str(self.root), "--window-study"]
+        with (
+            patch.object(sys, "argv", argv),
+            patch.object(suite, "run_group", return_value=0) as run,
+            patch.object(suite, "analyze_group") as analyze,
+            patch.object(suite, "summarize", return_value=True),
+        ):
+            (self.root / "summary.txt").write_text("")
+            self.assertEqual(suite.main(), 0)
+            self.assertEqual(len(run.call_args_list), 7)
+            self.assertEqual(tuple(call.args[2] for call in run.call_args_list), suite.WINDOW_STUDY)
+            for call in run.call_args_list:
+                self.assertEqual(call.args[1], 128)
+                self.assertIn("--skip-profile", call.args[4])
+            analyze.assert_not_called()
+
+    def test_timing_interaction_requires_four_consistent_outputs(self):
+        import run_native_overlap_suite as suite
+
+        names = (
+            "parallel2_multi_combo_hits",
+            "parallel2_multi_tail2_combo_hits",
+            "parallel2_multi_next_event_combo_hits",
+            "parallel2_multi_tail2_next_event_combo_hits",
+        )
+        timings = {
+            n: dict(decode_ms={"raw": {"mean": x}}, tpot_ms={"raw": {"mean": x / 127}})
+            for n, x in zip(names, (100, 95, 90, 82))
+        }
+        signatures = dict.fromkeys(names, "same")
+        self.assertIn("交互增益 +3.0000", suite.render_parallel_timing(timings, signatures))
+        signatures[names[-1]] = "different"
+        self.assertNotIn("交互增益", suite.render_parallel_timing(timings, signatures))
+        del timings[names[-1]]
+        self.assertNotIn("交互增益", suite.render_parallel_timing(timings, signatures))
+
     def test_retest_has_no_profile_and_resumes_only_timing_runs(self):
         import run_native_overlap_suite as suite
 

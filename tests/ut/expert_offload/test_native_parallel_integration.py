@@ -509,6 +509,25 @@ class ParallelIntegration(unittest.TestCase):
         instance.native.link_native_next_prefetch.assert_called_once_with("current", "following")
         with self.assertRaisesRegex(RuntimeError, "capture slot"):
             capture(prepare_next)
+        instance.hit_tail2 = False
+        for window in (False, True):
+            prefetch.next_slot = 8
+            log.clear()
+            instance.hit_window = window
+            instance.native.link_native_next_prefetch.reset_mock()
+
+            def publish_next(*, wait_prefix=None):
+                log.append("next")
+                prepare_next()
+                if wait_prefix:
+                    wait_prefix()
+
+            capture(publish_next)
+            instance.native.link_native_next_prefetch.assert_called_once_with("current", "following")
+            self.assertEqual(
+                log[log.index("main_join") :],
+                ["main_join", "next", *(["prefix_3"] if window else []), "wait", "final_map_h2d"],
+            )
 
     def test_adaptive_two_misses_and_control(self):
         from analyze_native_hit_overlap import HitTimeline, prefix_size, prefix_summary
@@ -636,6 +655,8 @@ class ParallelIntegration(unittest.TestCase):
             "parallel2_multi_tail2_next_event_prep_combo_hits",
             "parallel2_multi_tail2_next_event_w13_combo_hits",
             "parallel2_multi_tail2_next_event_guard_combo_hits",
+            "parallel2_multi_next_event_combo_hits",
+            "parallel2_multi_window_next_event_guard_combo_hits",
         )
         work, routes = contrasts(groups)
         self.assertIn((groups[0], groups[1]), routes)
@@ -654,6 +675,9 @@ class ParallelIntegration(unittest.TestCase):
             (9, 10),
             (9, 11),
             (9, 12),
+            (2, 13),
+            (13, 9),
+            (12, 14),
         ):
             comparison = tuple(groups[i] for i in indices)
             self.assertIn(comparison, work)
@@ -696,7 +720,9 @@ class ParallelIntegration(unittest.TestCase):
             self.assertEqual(cfg.get("native_hit_prefix4", False), "prefix4" in name)
             self.assertEqual(cfg.get("native_hit_tail2", False), "tail2" in name)
             self.assertEqual(cfg.get("native_hit_adaptive", False), "adaptive" in name)
-            if "prefix4" in name or "tail2" in name or "adaptive" in name:
+            self.assertEqual(cfg.get("native_hit_window", False), "window" in name)
+            self.assertEqual(cfg.get("native_hit_event_only", False), name == groups[13])
+            if "prefix4" in name or "tail2" in name or "adaptive" in name or "window" in name:
                 with self.assertRaisesRegex(RuntimeError, "prefix"):
                     verify_parallel_trial(trial, log)
                 for bad in (
@@ -712,6 +738,8 @@ class ParallelIntegration(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "prefix4"):
                         runtime.validate_native_update_config({**cfg, **bad})
                 marker = "HIT_TAIL2" if "tail2" in name else "HIT_PREFIX4"
+                if "window" in name:
+                    marker = "HIT_WINDOW"
                 if "adaptive" in name:
                     marker = "HIT_ADAPTIVE"
                 log += f"[MOE-NATIVE] {marker}_CAPTURED\n"
@@ -721,7 +749,7 @@ class ParallelIntegration(unittest.TestCase):
                     verify_parallel_trial(trial, log)
                 log += "[MOE-NATIVE] HIT_NEXT_PREFETCH_CAPTURED\n"
                 for bad in (
-                    {"native_hit_tail2": False},
+                    {"native_hit_tail2": False, "native_hit_event_only": False, "native_hit_window": False},
                     {"native_hit_next_prefetch": 1},
                     {"host_sync_diagnose_prefetch_wait_at_join": False},
                 ):

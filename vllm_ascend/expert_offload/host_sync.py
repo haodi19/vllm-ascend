@@ -438,7 +438,12 @@ class MteHostDispatcher:
         self.hit_tail2 = demand_worker and getattr(native, "hit_tail2", False) is True
         self.hit_adaptive = demand_worker and getattr(native, "hit_adaptive", False) is True
         self.hit_prefix = (
-            self.hit_adaptive or self.hit_tail2 or (demand_worker and getattr(native, "hit_prefix4", False))
+            self.hit_adaptive
+            or self.hit_tail2
+            or (
+                demand_worker
+                and (getattr(native, "hit_prefix4", False) or getattr(native, "hit_window", False) is True)
+            )
         )
         if self.hit_prefix:
             self.prefix_library = str(library_path)
@@ -786,7 +791,9 @@ class MteHostDispatcher:
                         self.prefix_ready[slot].data_ptr(),
                         self.prefix_library,
                     )
-                    if self.hit_adaptive:
+                    if getattr(native, "hit_window", False) is True:
+                        options["hit_prefix"] += ("window",)
+                    elif self.hit_adaptive:
                         options["hit_prefix"] += ("adaptive",)
                     elif getattr(native, "hit_w13", False) is True:
                         options["hit_prefix"] += ("tail2_w13", self.w13_ready[slot].data_ptr())
@@ -796,7 +803,9 @@ class MteHostDispatcher:
                 pair = native.native.link_native_parallel_tasks(self.parallel_prefetch_task, task, *extra, **options)
                 if options and not self.parallel_pairs:
                     mode = "HIT_TAIL2" if self.hit_tail2 else "HIT_PREFIX4"
-                    if self.hit_adaptive:
+                    if getattr(native, "hit_window", False) is True:
+                        mode = "HIT_WINDOW"
+                    elif self.hit_adaptive:
                         mode = "HIT_ADAPTIVE"
                     print(f"[MOE-NATIVE] {mode}_CAPTURED", flush=True)
                 if gated:
