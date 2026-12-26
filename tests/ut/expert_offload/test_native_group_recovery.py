@@ -94,6 +94,59 @@ class GroupRecoveryTests(unittest.TestCase):
                 self.assertIn("--skip-profile", call.args[4])
             analyze.assert_not_called()
 
+    def test_window_split_study(self):
+        import run_native_overlap_suite as suite
+
+        argv = ["suite", "--npu", "0", "--window-split-study", "--output-root", str(self.root)]
+        with (
+            patch.object(sys, "argv", argv),
+            patch.object(suite, "run_group", return_value=0) as run,
+            patch.object(suite, "summarize", return_value=True),
+        ):
+            (self.root / "summary.txt").write_text("")
+            self.assertEqual(suite.main(), 0)
+        self.assertEqual(tuple(c.args[2] for c in run.call_args_list), suite.WINDOW_SPLIT_STUDY)
+        self.assertEqual(len(set(suite.WINDOW_SPLIT_STUDY)), 4)
+        for call in run.call_args_list:
+            self.assertEqual(call.args[1], 128)
+            self.assertIn("--skip-profile", call.args[4])
+        timings = {
+            n: dict(decode_ms={"raw": {"mean": x}}, tpot_ms={"raw": {"mean": x / 127}})
+            for n, x in zip(suite.WINDOW_SPLIT_STUDY, (82, 100, 90, 95), strict=True)
+        }
+        signatures = dict.fromkeys(timings, "same")
+        summary = suite.render_parallel_timing(timings, signatures)
+        self.assertIn("交互增益 +3.0000", summary)
+        self.assertIn("固定留二时 +10.0000", summary)
+        self.assertIn("首轮后发布时 +5.0000", summary)
+        signatures[suite.WINDOW_SPLIT_STUDY[0]] = "changed"
+        self.assertNotIn("交互增益", suite.render_parallel_timing(timings, signatures))
+        timings.pop(suite.WINDOW_SPLIT_STUDY[-1])
+        self.assertNotIn("交互增益", suite.render_parallel_timing(timings, signatures))
+
+    def test_window_split_report_checks_requests(self):
+        import run_native_overlap_suite as suite
+
+        for name, ms in zip(suite.WINDOW_SPLIT_STUDY, (82, 100, 90, 95), strict=True):
+            folder = self.root / "token128" / name / "native"
+            folder.mkdir(parents=True)
+            result = dict(
+                parallel_trial=name.removeprefix("parallel2_"),
+                output_match=True,
+                instrumentation={"mode": "disabled_at_launch"},
+                stream_samples=[dict(decode_us=1000 * ms, digest="a", usage={"completion_tokens": 128})] * 20,
+                timing=dict(decode_ms={"raw": {"mean": ms}}, tpot_ms={"raw": {"mean": ms / 127}}),
+            )
+            (folder / "timing_result.json").write_text(json.dumps(result))
+        self.assertTrue(suite.summarize(self.root, retest=True))
+        report = (self.root / "summary.txt").read_text(encoding="utf-8")
+        self.assertIn("交互增益 +3.0000", report)
+        self.assertEqual(report.count("前后半均值"), 4)
+        result["parallel_trial"] = "other"
+        (folder / "timing_result.json").write_text(json.dumps(result))
+        self.assertFalse(suite.summarize(self.root, retest=True))
+        self.assertNotIn("交互增益", (self.root / "summary.txt").read_text(encoding="utf-8"))
+
     def test_timing_interaction_requires_four_consistent_outputs(self):
         import run_native_overlap_suite as suite
 

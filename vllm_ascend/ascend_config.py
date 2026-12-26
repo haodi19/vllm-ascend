@@ -1025,7 +1025,8 @@ class ExpertOffloadConfig:
         "native_hit_next_event": False,  # Order next-layer H2D behind all current demand fields.
         "native_hit_next_prefetch": False,  # Publish the next prefetch before the tail2 demand wait.
         "native_hit_event_only": False,  # Original hit/miss grouping with ordered next prefetch.
-        "native_hit_window": False,  # Publish before prefix wait and fit the tail to distinct routes.
+        "native_hit_window": False,  # Fit the tail to distinct routes.
+        "native_hit_next_stage": "auto",  # auto preserves the publication point of each split policy.
         "native_hit_tail2": False,  # Move all but the final two demand loads to stage one.
         "native_hit_prefix4": False,  # Move up to four ready demand experts to stage one, retaining two.
         "native_hit_prepare_merge": False,  # Prepare resident rows and miss indices before demand wait.

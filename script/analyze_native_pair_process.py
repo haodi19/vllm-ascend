@@ -32,10 +32,14 @@ W13_TRIAL = "multi_tail2_next_event_w13_combo_hits"
 GUARD_TRIAL = "multi_tail2_next_event_guard_combo_hits"
 EVENT_ONLY_TRIAL = "multi_next_event_combo_hits"
 WINDOW_TRIAL = "multi_window_next_event_guard_combo_hits"
-NEXT_EVENT_TRIALS = (NEXT_EVENT_TRIAL, PREP_TRIAL, W13_TRIAL, GUARD_TRIAL, EVENT_ONLY_TRIAL, WINDOW_TRIAL)
+TAIL2_EARLY_TRIAL = "multi_tail2_next_event_guard_early_combo_hits"
+WINDOW_LATE_TRIAL = "multi_window_next_event_guard_late_combo_hits"
+WINDOW_TRIALS = (WINDOW_TRIAL, WINDOW_LATE_TRIAL)
+GUARD_TRIALS = (GUARD_TRIAL, TAIL2_EARLY_TRIAL, *WINDOW_TRIALS)
+NEXT_EVENT_TRIALS = (NEXT_EVENT_TRIAL, PREP_TRIAL, W13_TRIAL, EVENT_ONLY_TRIAL, *GUARD_TRIALS)
 NEXT_TRIALS = (NEXT_TRIAL, *NEXT_EVENT_TRIALS)
-TAIL2_TRIALS = (TAIL2_TRIAL, NEXT_TRIAL, NEXT_EVENT_TRIAL, PREP_TRIAL, W13_TRIAL, GUARD_TRIAL)
-PREFIX_TRIALS = (PREFIX_TRIAL, *TAIL2_TRIALS, ADAPTIVE_TRIAL, WINDOW_TRIAL)
+TAIL2_TRIALS = (TAIL2_TRIAL, NEXT_TRIAL, NEXT_EVENT_TRIAL, PREP_TRIAL, W13_TRIAL, GUARD_TRIAL, TAIL2_EARLY_TRIAL)
+PREFIX_TRIALS = (PREFIX_TRIAL, *TAIL2_TRIALS, ADAPTIVE_TRIAL, *WINDOW_TRIALS)
 MULTI_HIT_TRIALS = ("serial_multi_combo_hits", "multi_combo_hits", EVENT_ONLY_TRIAL, *PREFIX_TRIALS, *SUM_HIT_TRIALS)
 HIT_TRIALS = (*BASE_HIT_TRIALS, *LAYER_HIT_TRIALS, *MULTI_HIT_TRIALS)
 MERGE_TRIALS = ("serial_merge_hits", "serial_combo_hits", *LAYER_COMBO_TRIALS, *MULTI_HIT_TRIALS)
@@ -45,6 +49,10 @@ MULTI_HIT_COMPARISONS = (
     (f"parallel2_{EVENT_ONLY_TRIAL}", f"parallel2_{NEXT_EVENT_TRIAL}"),
     (f"parallel2_{NEXT_TRIAL}", f"parallel2_{NEXT_EVENT_TRIAL}"),
     (f"parallel2_{GUARD_TRIAL}", f"parallel2_{WINDOW_TRIAL}"),
+    (f"parallel2_{GUARD_TRIAL}", f"parallel2_{TAIL2_EARLY_TRIAL}"),
+    (f"parallel2_{GUARD_TRIAL}", f"parallel2_{WINDOW_LATE_TRIAL}"),
+    (f"parallel2_{TAIL2_EARLY_TRIAL}", f"parallel2_{WINDOW_TRIAL}"),
+    (f"parallel2_{WINDOW_LATE_TRIAL}", f"parallel2_{WINDOW_TRIAL}"),
     *((f"parallel2_{TAIL2_TRIAL}", f"parallel2_{trial}") for trial in (NEXT_TRIAL, NEXT_EVENT_TRIAL)),
     (f"parallel2_{NEXT_EVENT_TRIAL}", f"parallel2_{PREP_TRIAL}"),
     (f"parallel2_{NEXT_EVENT_TRIAL}", f"parallel2_{W13_TRIAL}"),

@@ -529,6 +529,20 @@ class ParallelIntegration(unittest.TestCase):
                 ["main_join", "next", *(["prefix_3"] if window else []), "wait", "final_map_h2d"],
             )
 
+        for window, stage, expected in (
+            (False, "before_prefix", ["next", "prefix_3"]),
+            (True, "after_first", ["prefix_3", "next"]),
+        ):
+            prefetch.next_slot = 8
+            log.clear()
+            instance.hit_tail2 = not window
+            instance.hit_window = window
+            instance.hit_next_stage = stage
+            instance.native.link_native_next_prefetch.reset_mock()
+            capture(publish_next)
+            instance.native.link_native_next_prefetch.assert_called_once_with("current", "following")
+            self.assertEqual(log[log.index("main_join") :], ["main_join", *expected, "wait", "final_map_h2d"])
+
     def test_adaptive_two_misses_and_control(self):
         from analyze_native_hit_overlap import HitTimeline, prefix_size, prefix_summary
 
@@ -657,6 +671,8 @@ class ParallelIntegration(unittest.TestCase):
             "parallel2_multi_tail2_next_event_guard_combo_hits",
             "parallel2_multi_next_event_combo_hits",
             "parallel2_multi_window_next_event_guard_combo_hits",
+            "parallel2_multi_tail2_next_event_guard_early_combo_hits",
+            "parallel2_multi_window_next_event_guard_late_combo_hits",
         )
         work, routes = contrasts(groups)
         self.assertIn((groups[0], groups[1]), routes)
@@ -678,6 +694,10 @@ class ParallelIntegration(unittest.TestCase):
             (2, 13),
             (13, 9),
             (12, 14),
+            (12, 15),
+            (12, 16),
+            (15, 14),
+            (16, 14),
         ):
             comparison = tuple(groups[i] for i in indices)
             self.assertIn(comparison, work)
@@ -771,6 +791,16 @@ class ParallelIntegration(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "prefetch_guard"):
                         runtime.validate_native_update_config({**cfg, **bad})
                 log += "[MOE-NATIVE] PREFETCH_GUARD_CAPTURED\n"
+                stage = {groups[15]: "before_prefix", groups[16]: "after_first"}.get(name, "auto")
+                self.assertEqual(cfg.get("native_hit_next_stage", "auto"), stage)
+                with self.assertRaisesRegex(ValueError, "next_stage"):
+                    runtime.validate_native_update_config(dict(cfg, native_hit_next_stage="wrong"))
+                if stage != "auto":
+                    with self.assertRaisesRegex(RuntimeError, "publication stage"):
+                        verify_parallel_trial(trial, log)
+                    with self.assertRaisesRegex(ValueError, "next_stage"):
+                        runtime.validate_native_update_config(dict(cfg, native_prefetch_guard=False))
+                    log += f"[MOE-NATIVE] HIT_NEXT_STAGE={stage}\n"
             self.assertEqual(cfg.get("native_hit_w13", False), "_w13_" in name)
             if "_w13_" in name:
                 with self.assertRaisesRegex(RuntimeError, "W13"):

@@ -13,9 +13,11 @@ from analyze_native_pair_process import (
     NEXT_EVENT_TRIAL,
     PREFIX_TRIALS,
     PREP_TRIAL,
+    TAIL2_EARLY_TRIAL,
     TAIL2_TRIALS,
     W13_TRIAL,
     WINDOW_TRIAL,
+    WINDOW_TRIALS,
 )
 from analyze_native_parallel_gain import read_pairs
 from check_moe_cover_window import TAIL_RESERVE, stage_costs, tail_index
@@ -518,12 +520,16 @@ def report(folder, *, adjacent=None):
             batches,
             tail2=trial in TAIL2_TRIALS,
             adaptive=trial == ADAPTIVE_TRIAL,
-            window_policy=trial == WINDOW_TRIAL,
+            window_policy=trial in WINDOW_TRIALS,
         )
-    if trial in (WINDOW_TRIAL, EVENT_ONLY_TRIAL):
+    if trial in (*WINDOW_TRIALS, TAIL2_EARLY_TRIAL, EVENT_ONLY_TRIAL):
         prefix += check_next_event(
             adjacent_costs(
-                timeline, pairs, batches, no_prefix=trial == EVENT_ONLY_TRIAL, early_window=trial == WINDOW_TRIAL
+                timeline,
+                pairs,
+                batches,
+                no_prefix=trial == EVENT_ONLY_TRIAL,
+                early_window=trial in (WINDOW_TRIAL, TAIL2_EARLY_TRIAL),
             )
         )
     elif adjacent is not None:

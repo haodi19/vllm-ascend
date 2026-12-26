@@ -144,6 +144,11 @@ def validate_native_update_config(config):
         raise ValueError("native_prefetch_guard requires tail2 or window with Event and the standard gate predictor")
     if (event_only or window) and not next_event:
         raise ValueError("event_only and window require native_hit_next_event")
+    stage = config.get("native_hit_next_stage", "auto")
+    if stage not in ("auto", "before_prefix", "after_first") or (
+        stage != "auto" and not (guard and (tail2 or window) and not split_w13)
+    ):
+        raise ValueError("native_hit_next_stage overrides require guarded tail2 or window with Event")
     extra = config.get("native_prefetch_extra_layers")
     fence = config.get("native_parallel_layer_fence", "off")
     if fence not in ("off", "full", "weights") or (
@@ -334,6 +339,7 @@ class NativeUpdateRuntime:
         self.hit_tail2 = getattr(manager.offload_config, "native_hit_tail2", False)
         self.hit_event_only = getattr(manager.offload_config, "native_hit_event_only", False)
         self.hit_window = getattr(manager.offload_config, "native_hit_window", False)
+        self.hit_next_stage = getattr(manager.offload_config, "native_hit_next_stage", "auto")
         self.hit_adaptive = getattr(manager.offload_config, "native_hit_adaptive", False)
         self.hit_w13 = getattr(manager.offload_config, "native_hit_w13", False)
         self.hit_prepare_tail = getattr(manager.offload_config, "native_hit_prepare_tail", False)
@@ -764,17 +770,21 @@ class NativeUpdateRuntime:
                 or getattr(self, "hit_adaptive", False)
             )
             ordered = paired_task is not None and getattr(self, "hit_next_event", False)
+            stage = getattr(self, "hit_next_stage", "auto")
+            publish_first = prefix and (window if stage == "auto" else stage == "before_prefix")
             demand_slot = demand.next_slot if prefix or ordered else None
 
             def compute_hits(*, wait_w13=None, wait_w2=None):
                 # Publish demand first. Only the GMM reads prefetched weights.
                 if done is not None:
                     stream.wait_event(done)
-                if prefix and not window:
+                if prefix and not publish_first:
                     demand.wait_hit_prefix(stream, demand_slot, device_mapping)
                 if ordered:
                     next_slot = prefetch.next_slot
-                if window:
+                if ordered and stage != "auto" and not self._reported_next_event:
+                    print(f"[MOE-NATIVE] HIT_NEXT_STAGE={stage}", flush=True)
+                if publish_first:
                     before_weight_wait(wait_prefix=lambda: demand.wait_hit_prefix(stream, demand_slot, device_mapping))
                 elif wait_w13 is not None:
                     before_weight_wait(wait_w13=wait_w13, wait_w2=wait_w2)

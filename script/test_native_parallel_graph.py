@@ -28,6 +28,7 @@ def run(
     hit_prepare_tail=False,
     hit_w13=False,
     hit_window=False,
+    next_stage="auto",
 ):
     if sum((hit_prefix4, hit_tail2, hit_adaptive, hit_window)) > 1:
         raise ValueError("select only one demand prefix policy")
@@ -43,6 +44,11 @@ def run(
         raise ValueError("projection experiments require --hit-tail2")
     if hit_window and not hit_next_event:
         raise ValueError("--hit-window requires --hit-next-event")
+    if next_stage != "auto" and not (
+        hit_next_event and (hit_tail2 or hit_window) and not hit_prepare_tail and not hit_w13
+    ):
+        raise ValueError("--next-stage override requires tail2 or window and next event")
+    publish_first = hit_window if next_stage == "auto" else next_stage == "before_prefix"
     prefix = hit_prefix4 or hit_tail2 or hit_adaptive or hit_window
     capacity = 8 if hit_tail2 or hit_adaptive or hit_window else 4
     experts = 2 * capacity
@@ -281,7 +287,7 @@ def run(
         publish(int(compute.npu_stream), aliases[1], states[1].data_ptr())
         if prefix or hit_next_event:
             compute.wait_event(done)
-        if hit_window:
+        if publish_first:
             publish(int(compute.npu_stream), next_alias, next_state.data_ptr())
         if prefix:
             wait(int(compute.npu_stream), ready.data_ptr(), states[1].data_ptr())
@@ -289,7 +295,7 @@ def run(
             slots = torch.where(visible >= 0, visible, capacity).long()
             first_weights.copy_(storage.index_select(0, slots))
             first_scales.copy_(scale_storage.transpose(1, 2).index_select(0, slots))
-        if hit_next_event and not hit_window:
+        if hit_next_event and not publish_first:
             publish(int(compute.npu_stream), next_alias, next_state.data_ptr())
         if hit_w13:
             wait(int(compute.npu_stream), w13_ready.data_ptr(), states[1].data_ptr())
@@ -456,6 +462,7 @@ if __name__ == "__main__":
     parser.add_argument("--hit-adaptive", action="store_true")
     parser.add_argument("--hit-next-event", action="store_true")
     parser.add_argument("--hit-window", action="store_true")
+    parser.add_argument("--next-stage", choices=("auto", "before_prefix", "after_first"), default="auto")
     parser.add_argument("--hit-w13", action="store_true")
     parser.add_argument("--hit-prepare-tail", action="store_true")
     args = parser.parse_args()
@@ -476,6 +483,7 @@ if __name__ == "__main__":
             args.hit_prepare_tail,
             args.hit_w13,
             args.hit_window,
+            args.next_stage,
         )
     except BaseException:
         traceback.print_exc()

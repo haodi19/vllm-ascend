@@ -6,6 +6,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from statistics import fmean, median, stdev
 
 from analyze_native_hit_overlap import compare_adjacent
 from analyze_native_hit_overlap import report as hit_report
@@ -19,10 +20,12 @@ from analyze_native_pair_process import (
     PREFIX_TRIALS,
     PREP_TRIAL,
     SERIAL_PARALLEL_COMPARISONS,
+    TAIL2_EARLY_TRIAL,
     TAIL2_TRIAL,
     TAIL2_TRIALS,
     TRIAL_COMPARISONS,
     W13_TRIAL,
+    WINDOW_LATE_TRIAL,
     WINDOW_TRIAL,
     analyze_group,
     render_suite,
@@ -45,6 +48,11 @@ WINDOW_STUDY = (
     f"parallel2_{EVENT_ONLY_TRIAL}",
     f"parallel2_{GUARD_TRIAL}",
     f"parallel2_{WINDOW_TRIAL}",
+)
+# Reverse the previous study's Guard/Window order. Both policies occur
+# at the same mean position in this run, although services are independent.
+WINDOW_SPLIT_STUDY = tuple(
+    f"parallel2_{trial}" for trial in (WINDOW_TRIAL, GUARD_TRIAL, TAIL2_EARLY_TRIAL, WINDOW_LATE_TRIAL)
 )
 VARIANTS.update({f"prefetch{cap}": (cap, False) for cap in (3, 4, 6, 8)})
 VARIANTS.update({f"parallel{cap}": (cap, False) for cap in (1, 2, 3, 4, 6, 8)})
@@ -136,6 +144,15 @@ def render_parallel_timing(results, signatures):
                 f"分组净节省 {metric}，常规发布 {base - split:+.4f}，提前发布及 Event {ordered - both:+.4f}，"
                 f"交互增益 {(ordered - both) - (base - split):+.4f}（正值表示分组在跨层调度下收益更大）"
             )
+    if all(k in results for k in WINDOW_SPLIT_STUDY) and len({signatures[k] for k in WINDOW_SPLIT_STUDY}) == 1:
+        for metric in ("decode_ms", "tpot_ms"):
+            early_window, tail, early_tail, window = [results[k][metric]["raw"]["mean"] for k in WINDOW_SPLIT_STUDY]
+            lines.append(
+                f"分组与发布时间 {metric}，正值表示节省。提前发布在固定留二时 {tail - early_tail:+.4f}，"
+                f"在按需求分组时 {window - early_window:+.4f}。按需求分组在首轮后发布时 {tail - window:+.4f}，"
+                f"在首轮等待前发布时 {early_tail - early_window:+.4f}。"
+                f"交互增益 {(early_tail - early_window) - (tail - window):+.4f}"
+            )
     return "\n".join(lines) + "\n"
 
 
@@ -159,7 +176,15 @@ def summarize(root, *, retest=False):
     def included(trial):
         return any((root / f"token{n}" / f"parallel2_{trial}").is_dir() for n in (5, 128))
 
-    if included(WINDOW_TRIAL) or included(EVENT_ONLY_TRIAL):
+    split_study = included(TAIL2_EARLY_TRIAL) or included(WINDOW_LATE_TRIAL)
+    if split_study:
+        sections.insert(
+            0,
+            "优化一 · 固定跨层 Event 和 Guard，分别考察第二轮专家数量和下一层预取发布时间。"
+            "tail2 固定最多留二，window 按需求量留一或二。early 和原 window 在首轮等待前发布，"
+            "late 和原 tail2 在首轮计算后发布。\n",
+        )
+    elif included(WINDOW_TRIAL) or included(EVENT_ONLY_TRIAL):
         sections.insert(
             0,
             "优化一 · 分离计算分组与跨层调度收益。multi_next_event 保持命中优先，"
@@ -210,6 +235,17 @@ def summarize(root, *, retest=False):
                 signature = {(s["digest"], json.dumps(s["usage"], sort_keys=True)) for s in samples}
                 if len(signature) != 1:
                     raise ValueError("timed outputs differ")
+                if split_study and variant in WINDOW_SPLIT_STUDY:
+                    if result.get("parallel_trial") != variant.removeprefix("parallel2_") or any(
+                        s["usage"]["completion_tokens"] != tokens for s in samples
+                    ):
+                        raise ValueError("unexpected trial or completion length")
+                    times = [s["decode_us"] / 1000 for s in samples]
+                    mid = len(times) // 2
+                    details.append(
+                        f"{variant} Decode ms 中位数 {median(times):.3f}，标准差 {stdev(times):.3f}，"
+                        f"前后半均值 {fmean(times[:mid]):.3f}/{fmean(times[mid:]):.3f}\n"
+                    )
                 signatures[variant] = signature.pop()
                 timing = result["timing"]
                 timings[variant] = timing
@@ -350,6 +386,9 @@ def main():
     experiments.add_argument(
         "--window-study", action="store_true", help="Seven timing-only token128 controls for grouping and ordered H2D"
     )
+    experiments.add_argument(
+        "--window-split-study", action="store_true", help="Four timing-only token128 controls for split vs publication"
+    )
     parser.add_argument("--output-root", type=Path, required=True)
     parser.add_argument("--retest", action="store_true", help="Timing and output checks only, without profile")
     parser.add_argument("--port", type=int, default=8156)
@@ -358,9 +397,9 @@ def main():
     parser.add_argument("--expert-host-allocator", choices=("torch", "acl_legacy"), default="torch")
     parser.add_argument("--test-script", type=Path, default=ROOT / "script/test_graph2.sh")
     args = parser.parse_args()
-    if args.window_study:
+    if args.window_study or args.window_split_study:
         args.tokens = [128]
-        args.variant = list(WINDOW_STUDY)
+        args.variant = list(WINDOW_SPLIT_STUDY if args.window_split_study else WINDOW_STUDY)
         args.retest = True
     root = args.output_root.resolve()
     root.mkdir(parents=True, exist_ok=True)
@@ -415,7 +454,11 @@ def main():
             print((root / "summary.txt").read_text(encoding="utf-8"), flush=True)
             print(f"BATCH_EXIT={int(failed)} SUMMARY_FILE={root / 'summary.txt'}", flush=True)
             return int(failed)
-        targets = [trial for trial in NEXT_TRIALS if trial in TAIL2_TRIALS and f"parallel2_{trial}" in args.variant]
+        targets = [
+            trial
+            for trial in NEXT_TRIALS
+            if trial in TAIL2_TRIALS and trial != TAIL2_EARLY_TRIAL and f"parallel2_{trial}" in args.variant
+        ]
         cross = {n: {} for n in args.tokens if targets}
         for tokens, variant, output in jobs:
             if not variant.endswith("_hits"):
