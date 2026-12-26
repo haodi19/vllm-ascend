@@ -31,12 +31,14 @@ PREP_TRIAL = "multi_tail2_next_event_prep_combo_hits"
 W13_TRIAL = "multi_tail2_next_event_w13_combo_hits"
 GUARD_TRIAL = "multi_tail2_next_event_guard_combo_hits"
 MARGIN_TRIAL = "multi_tail2_next_event_guard_margin_combo_hits"
+WIDE_GUARD_TRIAL = "multi_tail2_next_event_guard_margin_wide_combo_hits"
+MARGIN_TRIALS = (MARGIN_TRIAL, WIDE_GUARD_TRIAL)
 EVENT_ONLY_TRIAL = "multi_next_event_combo_hits"
 WINDOW_TRIAL = "multi_window_next_event_guard_combo_hits"
 TAIL2_EARLY_TRIAL = "multi_tail2_next_event_guard_early_combo_hits"
 WINDOW_LATE_TRIAL = "multi_window_next_event_guard_late_combo_hits"
 WINDOW_TRIALS = (WINDOW_TRIAL, WINDOW_LATE_TRIAL)
-GUARD_TRIALS = (GUARD_TRIAL, MARGIN_TRIAL, TAIL2_EARLY_TRIAL, *WINDOW_TRIALS)
+GUARD_TRIALS = (GUARD_TRIAL, *MARGIN_TRIALS, TAIL2_EARLY_TRIAL, *WINDOW_TRIALS)
 NEXT_EVENT_TRIALS = (NEXT_EVENT_TRIAL, PREP_TRIAL, W13_TRIAL, EVENT_ONLY_TRIAL, *GUARD_TRIALS)
 NEXT_TRIALS = (NEXT_TRIAL, *NEXT_EVENT_TRIALS)
 TAIL2_TRIALS = (
@@ -46,7 +48,7 @@ TAIL2_TRIALS = (
     PREP_TRIAL,
     W13_TRIAL,
     GUARD_TRIAL,
-    MARGIN_TRIAL,
+    *MARGIN_TRIALS,
     TAIL2_EARLY_TRIAL,
 )
 PREFIX_TRIALS = (PREFIX_TRIAL, *TAIL2_TRIALS, ADAPTIVE_TRIAL, *WINDOW_TRIALS)
@@ -55,6 +57,7 @@ HIT_TRIALS = (*BASE_HIT_TRIALS, *LAYER_HIT_TRIALS, *MULTI_HIT_TRIALS)
 MERGE_TRIALS = ("serial_merge_hits", "serial_combo_hits", *LAYER_COMBO_TRIALS, *MULTI_HIT_TRIALS)
 EARLY_TRIALS = ("serial_early_hits", "serial_combo_hits", *LAYER_COMBO_TRIALS, *MULTI_HIT_TRIALS)
 MULTI_HIT_COMPARISONS = (
+    (f"parallel2_{MARGIN_TRIAL}", f"parallel2_{WIDE_GUARD_TRIAL}"),
     (f"parallel2_{GUARD_TRIAL}", f"parallel2_{MARGIN_TRIAL}"),
     ("parallel2_multi_combo_hits", f"parallel2_{EVENT_ONLY_TRIAL}"),
     (f"parallel2_{EVENT_ONLY_TRIAL}", f"parallel2_{NEXT_EVENT_TRIAL}"),

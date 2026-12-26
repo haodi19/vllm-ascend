@@ -66,6 +66,16 @@ class ParallelIntegration(unittest.TestCase):
         for full, primary in zip(expanded, original):
             torch.testing.assert_close(full[:, : manager.topk], primary)
         self.assertEqual(expanded[1].shape, (3, 3))
+        manager._gate_weights_npu[1] = torch.eye(12)
+        manager.topk = 6
+        logits = torch.arange(36, dtype=torch.float32).reshape(3, 12) / 10
+        for width in (2, 4):
+            manager._native_update.guard_columns = width
+            scores, ids = predict(manager, 0, logits)
+            self.assertEqual(ids.shape, (3, 6 + width))
+            torch.testing.assert_close((scores[:, :7], ids[:, :7]), tuple(logits.softmax(dim=-1).topk(7)))
+        manager._gate_weights_npu[1] = torch.eye(3)
+        manager.topk = 2
         context.capturing = False
         torch.testing.assert_close(predict(manager, 0, hidden), original)
         context.capturing = True
@@ -674,6 +684,7 @@ class ParallelIntegration(unittest.TestCase):
             "parallel2_multi_tail2_next_event_guard_early_combo_hits",
             "parallel2_multi_window_next_event_guard_late_combo_hits",
             "parallel2_multi_tail2_next_event_guard_margin_combo_hits",
+            "parallel2_multi_tail2_next_event_guard_margin_wide_combo_hits",
         )
         work, routes = contrasts(groups)
         self.assertIn((groups[0], groups[1]), routes)
@@ -700,6 +711,7 @@ class ParallelIntegration(unittest.TestCase):
             (15, 14),
             (16, 14),
             (12, 17),
+            (17, 18),
         ):
             comparison = tuple(groups[i] for i in indices)
             self.assertIn(comparison, work)
@@ -824,6 +836,14 @@ class ParallelIntegration(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "guard ranking"):
                     verify_parallel_trial(trial, log)
                 log += "[MOE-NATIVE] GUARD_MARGIN=True\n"
+                width = 4 if "_wide_" in name else 2
+                self.assertEqual(cfg["native_guard_columns"], width)
+                with self.assertRaisesRegex(RuntimeError, "guard width"):
+                    verify_parallel_trial(trial, log + f"[MOE-NATIVE] GUARD_COLUMNS={6 - width}\n")
+                log += f"[MOE-NATIVE] GUARD_COLUMNS={width}\n"
+                for invalid in (1, 3, True, 4.0):
+                    with self.assertRaisesRegex(ValueError, "native_guard_columns"):
+                        runtime.validate_native_update_config(dict(cfg, native_guard_columns=invalid))
                 for bad in (
                     {"native_guard_margin": 1},
                     {"native_prefetch_guard": False},
@@ -896,6 +916,10 @@ class ParallelIntegration(unittest.TestCase):
         updater.reported_guard_ranking = False
         updater.task((ids, None, None, 0, ids, True))
         updater.native.configure_guard_ranking.assert_called_once_with(guarded.return_value, True, None)
+        updater.guard_columns = runtime.WIDE_GUARD_COLUMNS
+        ids.shape = (3, 10)
+        updater.task((ids, None, None, 0, ids, True))
+        self.assertEqual(guarded.call_args.args[-1], 4)
         ids.shape = (3, 7)
         with self.assertRaisesRegex(ValueError, "descriptor"):
             updater.task((ids, None, None, 0, ids, True))

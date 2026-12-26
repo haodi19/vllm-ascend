@@ -1021,6 +1021,7 @@ class ExpertOffloadConfig:
         "native_hit_adaptive": False,  # Retain one demand expert for 2..6 misses, otherwise up to two.
         "native_hit_w13": False,  # Wait for the final down projection just before GMM2.
         "native_hit_prepare_tail": False,  # Dispatch tail rows before the final demand wait.
+        "native_guard_columns": 2,  # Soft guards per prediction row. Four is opt-in for the margin trial.
         "native_guard_margin": False,  # Rank nonresident IDs by row-relative margins over the first guard.
         "native_guard_audit_dir": "",  # Optional per-service benchmark directory for shared counters.
         "native_prefetch_guard": False,  # Soft-protect the next two resident candidates per row on tail2 Event.

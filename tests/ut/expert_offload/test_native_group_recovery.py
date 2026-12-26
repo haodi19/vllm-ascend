@@ -126,6 +126,8 @@ class GroupRecoveryTests(unittest.TestCase):
                 wins=2,
                 losses=1,
             )
+            if name == suite.GUARD_WIDTH_STUDY[1]:
+                audit.update(loaded=25, reloaded=0)
             (folder / "guard_audit.json").write_text(json.dumps(audit))
             return 0
 
@@ -136,6 +138,20 @@ class GroupRecoveryTests(unittest.TestCase):
         report = (self.root / "summary.txt").read_text(encoding="utf-8")
         self.assertIn("4700.000/4680.000", report)
         self.assertEqual(report.count("净增加 +1"), 2)
+
+        width_root = self.root / "width"
+        argv = ["suite", "--npu", "1", "--guard-width-study", "--output-root", str(width_root)]
+        with patch.object(sys, "argv", argv), patch.object(suite, "run_group", side_effect=run_group) as run:
+            self.assertEqual(suite.main(), 0)
+        self.assertEqual(tuple(c.args[2] for c in run.call_args_list), suite.GUARD_WIDTH_STUDY)
+        report = (width_root / "summary.txt").read_text(encoding="utf-8")
+        self.assertEqual(report.count("当次未使用 3"), 2)
+        self.assertIn("立即重载 -1，其他按需加载 +2", report)
+        self.assertIn("预取与按需总搬运 +1", report)
+        path = width_root / "token128" / suite.GUARD_WIDTH_STUDY[1] / "native/guard_audit.json"
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), requested=56)))
+        self.assertTrue(suite.summarize(width_root, retest=True))
+        self.assertIn("跳过搬运总量比较", (width_root / "summary.txt").read_text(encoding="utf-8"))
 
     def test_window_split_study(self):
         import run_native_overlap_suite as suite

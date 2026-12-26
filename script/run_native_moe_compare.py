@@ -35,7 +35,7 @@ from analyze_native_pair_process import (
     HIT_TRIALS,
     LAYER_FENCES,
     LAYER_TRIALS,
-    MARGIN_TRIAL,
+    MARGIN_TRIALS,
     MERGE_TRIALS,
     MULTI_HIT_TRIALS,
     NEXT_EVENT_TRIALS,
@@ -46,6 +46,7 @@ from analyze_native_pair_process import (
     TAIL2_EARLY_TRIAL,
     TAIL2_TRIALS,
     W13_TRIAL,
+    WIDE_GUARD_TRIAL,
     WINDOW_LATE_TRIAL,
     WINDOW_TRIALS,
 )
@@ -481,8 +482,12 @@ def verify_parallel_trial(trial, service_log):
         raise RuntimeError("next-layer event capture does not match selected trial")
     if ("[MOE-NATIVE] PREFETCH_GUARD_CAPTURED" in service_log) != (trial in GUARD_TRIALS):
         raise RuntimeError("prefetch guard capture does not match selected trial")
-    if ("[MOE-NATIVE] GUARD_MARGIN=True" in service_log) != (trial == MARGIN_TRIAL):
+    if ("[MOE-NATIVE] GUARD_MARGIN=True" in service_log) != (trial in MARGIN_TRIALS):
         raise RuntimeError("guard ranking does not match selected trial")
+    if trial in MARGIN_TRIALS:
+        widths = set(re.findall(r"\[MOE-NATIVE\] GUARD_COLUMNS=(\d+)", service_log))
+        if widths != ({"4"} if trial == WIDE_GUARD_TRIAL else {"2"}):
+            raise RuntimeError("guard width does not match selected trial")
     stage = publication_stage(trial)
     observed = {row.split()[0] for row in service_log.split("[MOE-NATIVE] HIT_NEXT_STAGE=")[1:] if row.strip()}
     if observed != (set() if stage == "auto" else {stage}):
@@ -627,8 +632,9 @@ def service_command(
                 offload["native_hit_next_event"] = True
             if parallel_trial in GUARD_TRIALS:
                 offload["native_prefetch_guard"] = True
-                if parallel_trial == MARGIN_TRIAL:
+                if parallel_trial in MARGIN_TRIALS:
                     offload["native_guard_margin"] = True
+                    offload["native_guard_columns"] = 4 if parallel_trial == WIDE_GUARD_TRIAL else 2
                 if guard_audit_dir is not None:
                     offload["native_guard_audit_dir"] = str(guard_audit_dir)
                 if publication_stage(parallel_trial) != "auto":
@@ -795,7 +801,7 @@ def main():
     if args.profile_only and (args.skip_profile or args.profile_only_from):
         parser.error("--profile-only cannot combine with --skip-profile or --profile-only-from")
     if args.guard_audit and not (
-        args.skip_profile and args.case == "native" and args.parallel_trial in (GUARD_TRIAL, MARGIN_TRIAL)
+        args.skip_profile and args.case == "native" and args.parallel_trial in (GUARD_TRIAL, *MARGIN_TRIALS)
     ):
         parser.error("--guard-audit requires --skip-profile and one parallel guard or margin trial")
     same_service_profile = not args.skip_profile

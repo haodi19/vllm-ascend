@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 
 PREFETCH_GUARD_COLUMNS = 2
+WIDE_GUARD_COLUMNS = 4
 GUARD_AUDIT_WORDS = 11  # GuardRanking::Counter, uint64. The first word enables the independent audit.
 
 
@@ -163,6 +164,11 @@ def validate_native_update_config(config):
     ):
         raise ValueError("native_hit_next_stage overrides require guarded tail2 or window with Event")
     margin = config.get("native_guard_margin", False)
+    width = config.get("native_guard_columns", PREFETCH_GUARD_COLUMNS)
+    if type(width) is not int or width not in (PREFETCH_GUARD_COLUMNS, WIDE_GUARD_COLUMNS):
+        raise ValueError("native_guard_columns must be 2 or 4")
+    if width == WIDE_GUARD_COLUMNS and not margin:
+        raise ValueError("four protection columns require guard ranking by margin")
     audit_dir = config.get("native_guard_audit_dir", "")
     if (
         type(margin) is not bool
@@ -369,7 +375,9 @@ class NativeUpdateRuntime:
             raise RuntimeError("rebuild lrc_policy for next-layer copy events")
         self._reported_next_event = False
         self.guard_columns = (
-            PREFETCH_GUARD_COLUMNS if getattr(manager.offload_config, "native_prefetch_guard", False) else 0
+            getattr(manager.offload_config, "native_guard_columns", PREFETCH_GUARD_COLUMNS)
+            if getattr(manager.offload_config, "native_prefetch_guard", False)
+            else 0
         )
         if self.guard_columns and not hasattr(self.native, "guarded_prefetch_task"):
             raise RuntimeError("rebuild lrc_policy for prefetch guard columns")
@@ -751,6 +759,7 @@ class NativeUpdateRuntime:
             self.native.configure_guard_ranking(task, self.guard_margin, self.guard_counts)
             if not self.reported_guard_ranking:
                 print(f"[MOE-NATIVE] GUARD_MARGIN={self.guard_margin}", flush=True)
+                print(f"[MOE-NATIVE] GUARD_COLUMNS={self.guard_columns}", flush=True)
                 self.reported_guard_ranking = True
         return task
 
