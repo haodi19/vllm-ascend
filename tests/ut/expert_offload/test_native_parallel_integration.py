@@ -892,6 +892,30 @@ class ParallelIntegration(unittest.TestCase):
                 summary("trial", dict(data, changed=2), margin=True)
             counts._mmap.close()
 
+    def test_second_slot_counter_layout_and_totals(self):
+        from guard_ranking import audit_request, budget_summary
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            counts = runtime.guard_counters(root, budget=True)
+            reference = ("digest", {"completion_tokens": 128})
+
+            def check():
+                counts[1:11] = [10, 100, 20, 40, 3, 0, 10, 10, 0, 0]
+                counts[11:15] = [1, 3, 2, 1]
+                counts[-4:] = [2, 1, 0, 0]
+                return dict(digest=reference[0], usage=reference[1])
+
+            data = audit_request(root, check, reference)
+            counts._mmap.close()
+            result = budget_summary(data)
+            self.assertIn("全部 | 全部 | 10 | 3 | 4 | 2 | 1 | +2 | -8", result)
+            self.assertIn("[0.40,+∞) | >0 | 3", result)
+            with self.assertRaisesRegex(ValueError, "histogram"):
+                budget_summary(dict(data, budget=[0] * 40))
+            with self.assertRaisesRegex(ValueError, "histogram"):
+                budget_summary(dict(data, budget=[0] * 39))
+
     def test_guard_descriptor_only_for_extended_predictions(self):
         updater = runtime.NativeUpdateRuntime.__new__(runtime.NativeUpdateRuntime)
         updater.manager = SimpleNamespace(topk=6, prefetch_topk=2, cache_policy=Mock())

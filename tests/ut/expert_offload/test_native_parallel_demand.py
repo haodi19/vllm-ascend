@@ -244,6 +244,34 @@ class CompletedFastPath(ParallelDemand):
                 )
                 np.testing.assert_array_equal(counts, expected)
 
+    def test_second_slot_audit_preserves_real_mapping_and_replays_one_slot(self):
+        # The real cap-2 path orders two misses by peak. With cap 1, ID 5
+        # wins by margin and victim 2 is chosen before 3, despite the
+        # reversed slot assignment when both 0 and 1 are protected.
+        for demand, outcome in (((5,), 0), ((4, 5), 1), ((3, 5), 2), ((3, 4, 5), 3)):
+            counts = np.zeros(51, dtype=np.uint64)
+            counts[0] = 1
+            self.fixture(
+                prefetch=((4, 0, 1), (5, 0, 1)),
+                demand=demand,
+                hold=False,
+                cap=2,
+                guard=2,
+                prefetch_scores=np.array([[0.5, 0.49, 0.01], [0.4, 0.2, 0.1]]),
+                ranking=(True, counts),
+            )
+            for task in self.tasks:
+                lrc.run_native_update_for_test(task)
+            self.assert_weights()
+            self.assertEqual(set(np.flatnonzero(self.mapping >= 0)), {0, 1, 4, 5})
+            self.assertEqual(counts[11:].sum(), 1)
+            self.assertEqual(counts[11 + outcome], 1)
+            self.assertEqual(counts[5], int(3 in demand))
+            counts[0] = 0
+            for task in self.tasks:
+                lrc.run_native_update_for_test(task)
+            self.assertEqual(counts[11:].sum(), 1)
+
     def test_guard_margin_changes_nonresident_ranking_with_identical_victims(self):
         # 4 and 5 have the highest absolute scores but nearly miss the cutoff.
         # 6 and 7 are both well clear of it in the second row.

@@ -17,12 +17,16 @@ FIELDS = (
 )
 FLAG = Struct("=Q")
 TOTALS = Struct("=" + "Q" * len(FIELDS))
+MARGIN_BANDS = ("[0,0.05)", "[0.05,0.10)", "[0.10,0.20)", "[0.20,0.40)", "[0.40,+∞)")
+BUDGET = Struct("=" + "Q" * (len(MARGIN_BANDS) * 2 * 4))
 
 
 def audit_request(directory, request, reference):
     path = directory / "guard_counts.bin"
     with path.open("r+b", buffering=0) as counters:
-        if counters.read() != bytes(FLAG.size + TOTALS.size):
+        size = path.stat().st_size
+        base = FLAG.size + TOTALS.size
+        if size not in (base, base + BUDGET.size) or counters.read() != bytes(size):
             raise ValueError("expected fresh, inactive ranking counters")
         counters.seek(0)
         counters.write(FLAG.pack(1))
@@ -33,7 +37,10 @@ def audit_request(directory, request, reference):
             counters.write(FLAG.pack(0))
         if (row["digest"], row["usage"]) != reference:
             raise ValueError("ranking audit output or usage differs from timed requests")
-        counts = dict(zip(FIELDS, TOTALS.unpack(counters.read()), strict=True))
+        counts = dict(zip(FIELDS, TOTALS.unpack(counters.read(TOTALS.size)), strict=True))
+        if size > base:
+            counts["budget"] = list(BUDGET.unpack(counters.read()))
+            budget_summary(counts)
     validate(counts)
     return counts
 
@@ -67,3 +74,45 @@ def summary(name, counts, *, margin):
         f"原/新排序选中并被使用 {counts['peak_hits']}/{counts['margin_hits']}，"
         f"净增加 {counts['margin_hits'] - counts['peak_hits']:+d}。未模拟后续缓存变化。\n"
     )
+
+
+def budget_summary(counts):
+    """Hold the cache fixed at each entry. Only the actual cap-2 policy runs."""
+    validate(counts)
+    cells = counts["budget"]
+    if len(cells) != BUDGET.size // FLAG.size or any(type(v) is not int or v < 0 for v in cells):
+        raise ValueError("invalid budget histogram")
+    pairs = sum(cells)
+    singles = counts["prefetched"] - 2 * pairs
+    hits = sum(cells[1::4]) + sum(cells[3::4])
+    reloads = sum(cells[2::4]) + sum(cells[3::4])
+    if (
+        singles < 0
+        or singles + pairs > counts["pairs"]
+        or not 0 <= counts["margin_hits"] - hits <= pairs + singles
+        or not 0 <= counts["reloaded"] - reloads <= pairs + singles
+    ):
+        raise ValueError("budget histogram disagrees with actual loads")
+    rows = [
+        "固定每对起始缓存，假设预取上限由 2 降至 1。仅统计实搬两个的配对。",
+        "第二候选是缩减预算后不再预取的专家。频次取额外被驱逐专家在预取前的 LRC 计数。",
+        "分差 | 频次 | 对数 | 两者未用 | 仅用第二候选 | 仅用被驱逐者 | 两者都用 | Δ按需 | Δ两批合计",
+    ]
+
+    def append(label, frequency, values):
+        neither, candidate, victim, both = values
+        n = sum(values)
+        delta = candidate - victim
+        if n:
+            rows.append(
+                f"{label} | {frequency} | {n} | {neither} | {candidate} | {victim} | {both} | "
+                f"{delta:+d} | {delta - n:+d}"
+            )
+
+    append("全部", "全部", [sum(cells[i::4]) for i in range(4)])
+    for band, label in enumerate(MARGIN_BANDS):
+        for index, freq in enumerate(("0", ">0")):
+            start = (band * 2 + index) * 4
+            append(label, freq, cells[start : start + 4])
+    rows.append("差值为少预取一个后减原方案，单位为专家次数。未推演后续缓存、计算掩盖或实际时延。")
+    return "\n".join(rows) + "\n"

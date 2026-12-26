@@ -174,6 +174,16 @@ def validate_native_components(library, args, step):
         ],
     )
     step("native CPU regression", [sys.executable, "-B", "tests/ut/expert_offload/test_native_update.py"])
+    if getattr(args, "guard_audit", False) and args.parallel_trial in MARGIN_TRIALS:
+        step(
+            "second slot accounting regression",
+            [
+                sys.executable,
+                "-B",
+                "tests/ut/expert_offload/test_native_parallel_demand.py",
+                "CompletedFastPath.test_second_slot_audit_preserves_real_mapping_and_replays_one_slot",
+            ],
+        )
     step("original worker regression", [sys.executable, "-B", "tests/ut/expert_offload/test_worker_polling.py"])
     step("NPU scale byte-layout parity", [sys.executable, "-B", "script/test_native_scale_copy.py"])
     step(

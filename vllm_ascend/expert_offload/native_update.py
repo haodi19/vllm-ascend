@@ -14,13 +14,15 @@ WIDE_GUARD_COLUMNS = 4
 GUARD_AUDIT_WORDS = 11  # GuardRanking::Counter, uint64. The first word enables the independent audit.
 
 
-def guard_counters(directory):
+def guard_counters(directory, *, budget=False):
+    # GuardRanking::kBudgetWords. Old peak-only audits keep the original layout.
+    words = GUARD_AUDIT_WORDS + (5 * 2 * 4 if budget else 0)
     # The coordinator toggles the flag between requests. Do not truncate an
     # existing file on restart or let multiple workers share the writer role.
     numpy = importlib.import_module("numpy")
     with (Path(directory) / "guard_counts.bin").open("x+b") as stream:
-        stream.truncate(GUARD_AUDIT_WORDS * numpy.dtype(numpy.uint64).itemsize)
-        return numpy.memmap(stream, mode="r+", dtype=numpy.uint64, shape=(GUARD_AUDIT_WORDS,))
+        stream.truncate(words * numpy.dtype(numpy.uint64).itemsize)
+        return numpy.memmap(stream, mode="r+", dtype=numpy.uint64, shape=(words,))
 
 
 NPU_BASE_SCALE_FORMATS = frozenset((0, 2))  # ACL_FORMAT_NCHW / ACL_FORMAT_ND, neither is padded.
@@ -385,7 +387,7 @@ class NativeUpdateRuntime:
         audit_dir = getattr(manager.offload_config, "native_guard_audit_dir", "")
         if (self.guard_margin or audit_dir) and not hasattr(self.native, "configure_guard_ranking"):
             raise RuntimeError("rebuild lrc_policy for guarded prefetch ranking")
-        self.guard_counts = guard_counters(audit_dir) if audit_dir else None
+        self.guard_counts = guard_counters(audit_dir, budget=self.guard_margin) if audit_dir else None
         self.reported_guard_ranking = False
         self.completed_fastpath = getattr(manager.offload_config, "native_parallel_completed_fastpath", False)
         if self.completed_fastpath and not hasattr(

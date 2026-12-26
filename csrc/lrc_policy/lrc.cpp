@@ -324,6 +324,10 @@ class Policy {
     for (Id i = 0; i < std::min(count, static_cast<Id>(keys.size())); ++i) result.push_back(std::get<2>(keys[i]));
     return result;
   }
+  bool in_recent_window(Id idx, Id e) {
+    std::lock_guard<std::recursive_mutex> guard(mutex);
+    return layer(idx).freq[expert(e)] > 0;
+  }
   double hotness(Id idx, Id e) { std::lock_guard<std::recursive_mutex> guard(mutex); return score(layer(idx), expert(e)); }
   std::vector<float> hotness_array(Id idx) {
     std::lock_guard<std::recursive_mutex> guard(mutex);

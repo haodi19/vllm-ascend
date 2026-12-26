@@ -24,7 +24,7 @@ def read_status(output):
     return json.loads((output / "native/run_status.json").read_text(encoding="utf-8"))
 
 
-def completed(output, tokens, *, retest=False):
+def completed(output, tokens, *, retest=False, expected_requests=20):
     try:
         status = read_status(output)
         timing = json.loads((output / "native/timing_result.json").read_text(encoding="utf-8"))
@@ -37,7 +37,7 @@ def completed(output, tokens, *, retest=False):
         return (
             status["exit_code"] == 0
             and timing.get("output_match") is True
-            and len(samples) == 20
+            and len(samples) == expected_requests
             and all(s["completion_tokens"] == tokens for s in samples)
             and mode_ok
         )
@@ -103,7 +103,12 @@ def run_group(args, tokens, variant, output, argv, cwd, report=print):
     label = f"token{tokens}/{variant}"
     while True:
         if output.exists():
-            if completed(output, tokens, retest=getattr(args, "retest", False)):
+            if completed(
+                output,
+                tokens,
+                retest=getattr(args, "retest", False),
+                expected_requests=2 if getattr(args, "guard_budget_study", False) else 20,
+            ):
                 report(f"SKIP_COMPLETED {label}; existing results retained")
                 return 0
             try:

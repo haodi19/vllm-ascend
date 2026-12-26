@@ -463,6 +463,11 @@ struct GuardRanking {
   // Shared with the benchmark driver. Only one demand worker writes totals.
   enum Counter { Enabled, Pairs, Requested, Prefetched, Loaded, Reloaded,
                  Changed, PeakHits, MarginHits, Wins, Losses, Count };
+  // Optional audit suffix: five margin bands x two victim histories x four demand outcomes.
+  static constexpr size_t kBudgetWords = 5 * 2 * 4;
+  bool budget = false;
+  Id second = -1, extra_victim = -1;
+  size_t bucket = 0;
   bool margin;
   py::object owner;
   volatile uint64_t* totals = nullptr;
@@ -474,7 +479,8 @@ struct GuardRanking {
       : margin(use_margin), owner(std::move(counters)), evidence(experts) {
     if (owner.is_none()) return;
     auto a = owner.cast<py::array>();
-    if (a.ndim() != 1 || a.shape(0) != Count || !a.dtype().is(py::dtype::of<uint64_t>()) ||
+    budget = margin && a.ndim() == 1 && a.shape(0) == Count + kBudgetWords;
+    if (a.ndim() != 1 || (!budget && a.shape(0) != Count) || !a.dtype().is(py::dtype::of<uint64_t>()) ||
         !a.writeable() || !(a.flags() & py::array::c_style) ||
         reinterpret_cast<uintptr_t>(a.data()) % alignof(uint64_t))
       throw std::invalid_argument("invalid guarded ranking counters");
@@ -496,7 +502,8 @@ struct GuardRanking {
       std::stable_sort(peak.begin(), peak.end(), by_peak);
       peak.resize(count);
     }
-    if (candidates.size() > count && rows.size() > 1) {
+    const bool rank_by_margin = candidates.size() > count && rows.size() > 1;
+    if (rank_by_margin || (audit && budget && count == 2)) {
       for (Id e : candidates) evidence[e] = 0;
       for (size_t row = 0; row < rows.size(); ++row) {
         // First guard is the best excluded score. Normalizing by the
@@ -510,6 +517,8 @@ struct GuardRanking {
           if (value > cutoff && std::isfinite(value)) evidence[e] += 1.0 - cutoff / value;
         }
       }
+    }
+    if (rank_by_margin) {
       std::stable_sort(candidates.begin(), candidates.end(), [&](Id a, Id b) {
         return evidence[a] != evidence[b] ? evidence[a] > evidence[b] : by_peak(a, b);
       });
@@ -520,6 +529,17 @@ struct GuardRanking {
     if (audit) {
       alternative = candidates;
       if (!margin) candidates = peak;
+      if (budget) {
+        second = extra_victim = -1;
+        if (count == 2) {
+          // With exactly two misses the live cap-2 path uses peak order.
+          // Re-evaluate the cap-1 winner without changing either real slot.
+          const bool keep_other = rows.size() > 1 && evidence[candidates[1]] > evidence[candidates[0]];
+          second = candidates[keep_other ? 0 : 1];
+          const double value = evidence[second];
+          bucket = (value >= 0.05) + (value >= 0.10) + (value >= 0.20) + (value >= 0.40);
+        }
+      }
     }
   }
 
@@ -530,6 +550,11 @@ struct GuardRanking {
     const auto a = hits(peak), b = hits(alternative);
     std::sort(peak.begin(), peak.end());
     std::sort(alternative.begin(), alternative.end());
+    if (budget && second >= 0) {
+      if (extra_victim < 0) throw std::runtime_error("missing cap-1 victim evidence");
+      const size_t outcome = requested.count(second) + 2 * requested.count(extra_victim);
+      totals[Count + 4 * bucket + outcome] += 1;
+    }
     totals[Pairs] += 1;
     totals[Requested] += requested.size();
     totals[Prefetched] += peak.size();
@@ -1024,6 +1049,14 @@ class NativeUpdate {
         if (original[e] >= 0) guards.push_back(e);
       }
       auto guarded = [&](Id id) { return std::find(guards.begin(), guards.end(), id) != guards.end(); };
+      // For one slot, Guard takes the first unguarded LRC candidate,
+      // falling back to the first candidate when all are guarded.
+      const bool compare_one = ranking && ranking->audit && ranking->budget && ranking->second >= 0;
+      Id one_victim = -1;
+      if (compare_one) {
+        const auto it = std::find_if_not(victims.begin(), victims.end(), guarded);
+        one_victim = it == victims.end() ? victims.front() : *it;
+      }
       // Replace only guarded victims with unguarded alternatives. If none
       // remain, the regular LRC victims are still safe to use.
       size_t next = missing.size();
@@ -1034,6 +1067,12 @@ class NativeUpdate {
         victims[i - 1] = victims[next++];
       }
       victims.resize(missing.size());
+      if (compare_one) {
+        if (victims.size() != 2 || (victims[0] != one_victim && victims[1] != one_victim))
+          throw std::runtime_error("inconsistent one- and two-slot Guard victims");
+        ranking->extra_victim = victims[victims[0] == one_victim ? 1 : 0];
+        ranking->bucket = 2 * ranking->bucket + policy->in_recent_window(layer, ranking->extra_victim);
+      }
     }
     if (prefetch && ranking && ranking->audit) ranking->evicted = victims;
     std::vector<std::pair<Id, Id>> loads;
