@@ -7,8 +7,21 @@ execute native planning, ACL H2D and completion without calling Python/Torch.
 
 import importlib
 import json
+from pathlib import Path
 
 PREFETCH_GUARD_COLUMNS = 2
+GUARD_AUDIT_WORDS = 11  # GuardRanking::Counter, uint64. The first word enables the independent audit.
+
+
+def guard_counters(directory):
+    # The coordinator toggles the flag between requests. Do not truncate an
+    # existing file on restart or let multiple workers share the writer role.
+    numpy = importlib.import_module("numpy")
+    with (Path(directory) / "guard_counts.bin").open("x+b") as stream:
+        stream.truncate(GUARD_AUDIT_WORDS * numpy.dtype(numpy.uint64).itemsize)
+        return numpy.memmap(stream, mode="r+", dtype=numpy.uint64, shape=(GUARD_AUDIT_WORDS,))
+
+
 NPU_BASE_SCALE_FORMATS = frozenset((0, 2))  # ACL_FORMAT_NCHW / ACL_FORMAT_ND, neither is padded.
 
 
@@ -149,6 +162,14 @@ def validate_native_update_config(config):
         stage != "auto" and not (guard and (tail2 or window) and not split_w13)
     ):
         raise ValueError("native_hit_next_stage overrides require guarded tail2 or window with Event")
+    margin = config.get("native_guard_margin", False)
+    audit_dir = config.get("native_guard_audit_dir", "")
+    if (
+        type(margin) is not bool
+        or not isinstance(audit_dir, str)
+        or ((margin or audit_dir) and not (guard and tail2 and not split_w13 and stage == "auto"))
+    ):
+        raise ValueError("guard ranking requires native_prefetch_guard with unmodified tail2 and next Event")
     extra = config.get("native_prefetch_extra_layers")
     fence = config.get("native_parallel_layer_fence", "off")
     if fence not in ("off", "full", "weights") or (
@@ -352,6 +373,12 @@ class NativeUpdateRuntime:
         )
         if self.guard_columns and not hasattr(self.native, "guarded_prefetch_task"):
             raise RuntimeError("rebuild lrc_policy for prefetch guard columns")
+        self.guard_margin = getattr(manager.offload_config, "native_guard_margin", False)
+        audit_dir = getattr(manager.offload_config, "native_guard_audit_dir", "")
+        if (self.guard_margin or audit_dir) and not hasattr(self.native, "configure_guard_ranking"):
+            raise RuntimeError("rebuild lrc_policy for guarded prefetch ranking")
+        self.guard_counts = guard_counters(audit_dir) if audit_dir else None
+        self.reported_guard_ranking = False
         self.completed_fastpath = getattr(manager.offload_config, "native_parallel_completed_fastpath", False)
         if self.completed_fastpath and not hasattr(
             getattr(self.native, "NativeParallelState", None), "completed_fastpath"
@@ -702,7 +729,7 @@ class NativeUpdateRuntime:
                 raise ValueError("invalid guarded prefetch descriptor")
             factory = self.native.guarded_prefetch_task
             extra = (self.guard_columns,)
-        return factory(
+        task = factory(
             self.manager.cache_policy._native,
             self.demand_tables[index]
             if getattr(self, "parallel_demand", False) and not prefetch
@@ -719,6 +746,13 @@ class NativeUpdateRuntime:
             (self, ids, scores, mapping),
             *extra,
         )
+
+        if extra and (getattr(self, "guard_margin", False) or getattr(self, "guard_counts", None) is not None):
+            self.native.configure_guard_ranking(task, self.guard_margin, self.guard_counts)
+            if not self.reported_guard_ranking:
+                print(f"[MOE-NATIVE] GUARD_MARGIN={self.guard_margin}", flush=True)
+                self.reported_guard_ranking = True
+        return task
 
     def update_parallel(self, index, ids, scores, device_mapping, *, before_weight_wait=None):
         """Capture demand publication at routing readiness, before prefetch join.

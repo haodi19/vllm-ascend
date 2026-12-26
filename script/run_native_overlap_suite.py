@@ -13,6 +13,7 @@ from analyze_native_hit_overlap import report as hit_report
 from analyze_native_pair_process import (
     EVENT_ONLY_TRIAL,
     GUARD_TRIAL,
+    MARGIN_TRIAL,
     NEXT_EVENT_TRIAL,
     NEXT_TRIAL,
     NEXT_TRIALS,
@@ -32,6 +33,7 @@ from analyze_native_pair_process import (
 )
 from analyze_native_pair_process import VARIANTS as PAIR_VARIANTS
 from analyze_native_parallel_gain import render_suite as render_gain
+from guard_ranking import summary as guard_summary
 from native_group_recovery import MAX_GROUP_ATTEMPTS, UnsafeRecovery, run_group
 from summarize_native_moe_results import rebuild
 
@@ -40,6 +42,7 @@ VARIANTS = {"baseline": (1, False), "prefetch2": (2, False), "input_overlap": (1
 DEFAULT_VARIANTS = tuple(VARIANTS)
 # Keep the two current-best configurations adjacent; no comparison relies
 # on results reused from a different machine or another benchmark directory.
+GUARD_STUDY = (f"parallel2_{GUARD_TRIAL}", f"parallel2_{MARGIN_TRIAL}")
 WINDOW_STUDY = (
     "parallel2_multi_combo_hits",
     f"parallel2_{TAIL2_TRIAL}",
@@ -97,6 +100,8 @@ def command(args, tokens, variant, output):
     ]
     if getattr(args, "retest", False):
         cmd.append("--skip-profile")
+    if getattr(args, "guard_study", False):
+        cmd.append("--guard-audit")
     if overlap:
         cmd.append("--overlap-input-quant")
     cmd.extend(("--expert-host-allocator", getattr(args, "expert_host_allocator", "torch")))
@@ -177,7 +182,17 @@ def summarize(root, *, retest=False):
         return any((root / f"token{n}" / f"parallel2_{trial}").is_dir() for n in (5, 128))
 
     split_study = included(TAIL2_EARLY_TRIAL) or included(WINDOW_LATE_TRIAL)
-    if split_study:
+    audit_enabled = (root / "guard_study.txt").is_file()
+    guard_study = included(MARGIN_TRIAL) or audit_enabled
+    if guard_study:
+        sections.insert(
+            0,
+            "优化二 · 保留 tail2、Next、Event 和 Guard，比较原最高分与跨行相对分差排序。"
+            "正式计时后每组额外一次诊断请求，不采集 profile。\n"
+            if audit_enabled
+            else "优化二 · 跨行相对分差排序。\n",
+        )
+    elif split_study:
         sections.insert(
             0,
             "优化一 · 固定跨层 Event 和 Guard，分别考察第二轮专家数量和下一层预取发布时间。"
@@ -235,7 +250,7 @@ def summarize(root, *, retest=False):
                 signature = {(s["digest"], json.dumps(s["usage"], sort_keys=True)) for s in samples}
                 if len(signature) != 1:
                     raise ValueError("timed outputs differ")
-                if split_study and variant in WINDOW_SPLIT_STUDY:
+                if (split_study and variant in WINDOW_SPLIT_STUDY) or (guard_study and variant in GUARD_STUDY):
                     if result.get("parallel_trial") != variant.removeprefix("parallel2_") or any(
                         s["usage"]["completion_tokens"] != tokens for s in samples
                     ):
@@ -246,6 +261,13 @@ def summarize(root, *, retest=False):
                         f"{variant} Decode ms 中位数 {median(times):.3f}，标准差 {stdev(times):.3f}，"
                         f"前后半均值 {fmean(times[:mid]):.3f}/{fmean(times[mid:]):.3f}\n"
                     )
+                if variant in GUARD_STUDY and audit_enabled:
+                    try:
+                        counts = json.loads((path / "native/guard_audit.json").read_text(encoding="utf-8"))
+                        details.append(guard_summary(variant, counts, margin=variant == GUARD_STUDY[1]))
+                    except (OSError, KeyError, ValueError, TypeError) as exc:
+                        comparable = False
+                        details.append(f"GUARD_AUDIT_UNAVAILABLE {variant} {exc}\n")
                 signatures[variant] = signature.pop()
                 timing = result["timing"]
                 timings[variant] = timing
@@ -389,6 +411,7 @@ def main():
     experiments.add_argument(
         "--window-split-study", action="store_true", help="Four timing-only token128 controls for split vs publication"
     )
+    experiments.add_argument("--guard-study", action="store_true", help="Guard vs row margins, timing and one audit")
     parser.add_argument("--output-root", type=Path, required=True)
     parser.add_argument("--retest", action="store_true", help="Timing and output checks only, without profile")
     parser.add_argument("--port", type=int, default=8156)
@@ -397,6 +420,10 @@ def main():
     parser.add_argument("--expert-host-allocator", choices=("torch", "acl_legacy"), default="torch")
     parser.add_argument("--test-script", type=Path, default=ROOT / "script/test_graph2.sh")
     args = parser.parse_args()
+    if args.guard_study:
+        args.tokens = [128]
+        args.variant = list(GUARD_STUDY)
+        args.retest = True
     if args.window_study or args.window_split_study:
         args.tokens = [128]
         args.variant = list(WINDOW_SPLIT_STUDY if args.window_split_study else WINDOW_STUDY)
@@ -418,6 +445,12 @@ def main():
             "completed groups reused; failed attempts kept in retry_history; cleanup required",
             flush=True,
         )
+        if args.guard_study:
+            marker = root / "guard_study.txt"
+            if not marker.exists():
+                if any(output.exists() for _, _, output in jobs):
+                    parser.error("use a fresh output root for the Guard study")
+                marker.write_text("guard-ranking-v1\n", encoding="utf-8")
         for tokens, variant, output in jobs:
             saved_timing = output / "native/timing_result.json"
             if saved_timing.exists():
@@ -457,7 +490,9 @@ def main():
         targets = [
             trial
             for trial in NEXT_TRIALS
-            if trial in TAIL2_TRIALS and trial != TAIL2_EARLY_TRIAL and f"parallel2_{trial}" in args.variant
+            if trial in TAIL2_TRIALS
+            and trial not in (TAIL2_EARLY_TRIAL, MARGIN_TRIAL)
+            and f"parallel2_{trial}" in args.variant
         ]
         cross = {n: {} for n in args.tokens if targets}
         for tokens, variant, output in jobs:

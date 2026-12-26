@@ -94,6 +94,49 @@ class GroupRecoveryTests(unittest.TestCase):
                 self.assertIn("--skip-profile", call.args[4])
             analyze.assert_not_called()
 
+    def test_guard_study_and_audit(self):
+        import run_native_overlap_suite as suite
+
+        def run_group(args, tokens, name, output, command, *_a, **_kw):
+            self.assertEqual(tokens, 128)
+            self.assertIn("--guard-audit", command)
+            self.assertIn("--skip-profile", command)
+            self.assertNotIn("--hit-window", command)
+            folder = output / "native"
+            folder.mkdir(parents=True)
+            ms = 4700 if name == suite.GUARD_STUDY[0] else 4680
+            result = dict(
+                parallel_trial=name.removeprefix("parallel2_"),
+                output_match=True,
+                expert_host_allocator="torch",
+                instrumentation={"mode": "disabled_at_launch"},
+                stream_samples=[dict(decode_us=ms * 1000, digest="x", usage={"completion_tokens": 128})] * 20,
+                timing=dict(decode_ms={"raw": {"mean": ms}}, tpot_ms={"raw": {"mean": ms / 127}}),
+            )
+            (folder / "timing_result.json").write_text(json.dumps(result))
+            audit = dict(
+                pairs=5,
+                requested=55,
+                prefetched=10,
+                loaded=24,
+                reloaded=1,
+                changed=3,
+                peak_hits=6,
+                margin_hits=7,
+                wins=2,
+                losses=1,
+            )
+            (folder / "guard_audit.json").write_text(json.dumps(audit))
+            return 0
+
+        argv = ["suite", "--npu", "1", "--guard-study", "--output-root", str(self.root)]
+        with patch.object(sys, "argv", argv), patch.object(suite, "run_group", side_effect=run_group) as run:
+            self.assertEqual(suite.main(), 0)
+        self.assertEqual(tuple(c.args[2] for c in run.call_args_list), suite.GUARD_STUDY)
+        report = (self.root / "summary.txt").read_text(encoding="utf-8")
+        self.assertIn("4700.000/4680.000", report)
+        self.assertEqual(report.count("净增加 +1"), 2)
+
     def test_window_split_study(self):
         import run_native_overlap_suite as suite
 

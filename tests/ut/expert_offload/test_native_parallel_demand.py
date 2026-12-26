@@ -33,6 +33,7 @@ class ParallelDemand(unittest.TestCase):
         tail=False,
         split=False,
         guard=0,
+        ranking=None,
     ):
         self.policy = lrc.Policy(1, 8, 32, 0.9, 1.0, 0.5, 0.3, 0.01, True)
         self.source = np.arange(8 * 16, dtype=np.uint8).reshape(8, 16)
@@ -69,6 +70,8 @@ class ParallelDemand(unittest.TestCase):
                     *((guard,) if guarded else ()),
                 )
             )
+        if ranking is not None:
+            lrc.configure_guard_ranking(self.tasks[0], *ranking)
         # Keep exercising the original four-argument binding in the reference variants.
         extra = (True,) if self.reuse_plan else ()
         if staged:
@@ -185,6 +188,136 @@ class ParallelDemand(unittest.TestCase):
 
 class CompletedFastPath(ParallelDemand):
     completed_fastpath = True
+
+    def test_guard_ranking_replays_actual_cache_and_both_choices(self):
+        for margin in (False, True):
+            rng = np.random.default_rng(20261226)
+            scores = np.empty((2, 4))
+            counts = np.zeros(11, dtype=np.uint64)
+            counts[0] = 1
+            expected = counts.copy()
+            self.fixture(
+                prefetch=((4, 5, 0, 2), (6, 7, 1, 3)),
+                demand=(6, 7, 2),
+                hold=False,
+                cap=2,
+                guard=2,
+                prefetch_scores=scores,
+                ranking=(margin, counts),
+            )
+            for _ in range(64):
+                self.mapping[:] = self.demand_mapping
+                old = set(np.flatnonzero(self.mapping >= 0))
+                scores[:] = np.sort(rng.random((2, 4)))[:, ::-1]
+                self.ids[1][0] = rng.integers(8, size=3)
+                need = set(self.ids[1][0])
+                peaks, margins = {}, {}
+                for row, values in zip(self.ids[0], scores, strict=True):
+                    row[:] = rng.choice(8, size=4, replace=False)
+                    for col, expert in enumerate(row[:2]):
+                        if expert not in old:
+                            peaks[expert] = max(peaks.get(expert, 0), values[col])
+                            margins[expert] = margins.get(expert, 0) + (1 - values[2] / values[col])
+                a = set(sorted(peaks, key=peaks.get, reverse=True)[:2])
+                b = set(sorted(margins, key=margins.get, reverse=True)[:2])
+                lrc.run_native_update_for_test(self.tasks[0])
+                new = set(np.flatnonzero(self.mapping >= 0))
+                self.assertEqual(new - old, b if margin else a)
+                lrc.run_native_update_for_test(self.tasks[1])
+                self.assert_weights()
+                hits_a, hits_b = len(a & need), len(b & need)
+                expected += np.array(
+                    [
+                        0,
+                        1,
+                        len(need),
+                        len(a),
+                        len(need - new),
+                        len(need & (old - new)),
+                        a != b,
+                        hits_a,
+                        hits_b,
+                        hits_b > hits_a,
+                        hits_b < hits_a,
+                    ],
+                    dtype=np.uint64,
+                )
+                np.testing.assert_array_equal(counts, expected)
+
+    def test_guard_margin_changes_nonresident_ranking_with_identical_victims(self):
+        # 4 and 5 have the highest absolute scores but nearly miss the cutoff.
+        # 6 and 7 are both well clear of it in the second row.
+        for margin, selected in ((False, {4, 5}), (True, {6, 7})):
+            counts = np.zeros(11, dtype=np.uint64)
+            counts[0] = 1
+            self.fixture(
+                prefetch=((4, 5, 0, 1), (6, 7, 0, 1)),
+                demand=(6, 7, 2),
+                hold=False,
+                cap=2,
+                guard=2,
+                prefetch_scores=np.array([[0.25, 0.23, 0.22, 0.20], [0.19, 0.18, 0.01, 0.005]]),
+                ranking=(margin, counts),
+            )
+            for task in self.tasks:
+                lrc.run_native_update_for_test(task)
+            self.assertEqual(set(np.flatnonzero(self.mapping >= 0)), {0, 1} | selected)
+            self.assert_weights()
+            self.assertEqual(list(counts), [1, 1, 3, 2, 1 if margin else 3, 1, 1, 0, 2, 1, 0])
+            before = counts.copy()
+            counts[0] = 0
+            for task in self.tasks:
+                lrc.run_native_update_for_test(task)
+            self.assert_weights()
+            np.testing.assert_array_equal(counts[1:], before[1:])
+
+    def test_guard_margin_repeated_rows_and_inflight_reuse(self):
+        # Repeated 5 wins across both rows, with each individual score lower than 4.
+        self.fixture(
+            prefetch=((4, 5, 0, 2), (1, 5, 0, 2)),
+            demand=(5, 1),
+            cap=1,
+            guard=2,
+            prefetch_scores=np.array([[0.34, 0.25, 0.10, 0.05], [0.33, 0.27, 0.12, 0.04]]),
+            ranking=(True, None),
+        )
+        self.start(0)
+        self.until(lambda: self.state.status()["ready"])
+        self.start(1)
+        self.until(lambda: self.state.status()["demand_copied"])
+        np.testing.assert_array_equal(self.destination, self.source[:4])
+        self.state.release_cpu_test()
+        self.until(lambda: self.state.status()["consumed"] == 1)
+        self.assertEqual(set(np.flatnonzero(self.mapping >= 0)), {0, 1, 2, 5})
+        self.assert_weights()
+
+    def test_guard_margin_ties_and_zero_miss_clear_old_evidence(self):
+        counts = np.zeros(11, dtype=np.uint64)
+        counts[0] = 1
+        self.fixture(
+            prefetch=((4, 5, 0, 2), (6, 7, 1, 2)),
+            demand=(4,),
+            hold=False,
+            cap=1,
+            guard=2,
+            prefetch_scores=np.ones((2, 4)),
+            ranking=(True, counts),
+        )
+        for task in self.tasks:
+            lrc.run_native_update_for_test(task)
+        self.assert_weights()
+        self.ids[0][:, :2] = (0, 4)
+        for task in self.tasks:
+            lrc.run_native_update_for_test(task)
+        self.assert_weights()
+        self.assertEqual(list(counts), [1, 2, 2, 1, 0, 0, 0, 1, 1, 0, 0])
+
+    def test_guard_ranking_validation(self):
+        with self.assertRaisesRegex(ValueError, "unlinked guarded"):
+            self.fixture(ranking=(True, None))
+        for invalid in (np.zeros(10, dtype=np.uint64), np.zeros(11, dtype=np.float32)):
+            with self.assertRaisesRegex(ValueError, "counters"):
+                self.fixture(prefetch=(4, 5), prefetch_scores=np.ones((1, 2)), guard=1, ranking=(True, invalid))
 
     def test_guard_keeps_secondary_residents_without_loading_extra_candidates(self):
         self.fixture(

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include <cmath>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -456,6 +457,93 @@ struct NativeHitPrefix {
   }
 };
 
+// Attached only to the guarded ranking experiments. The vectors belong to
+// one captured layer pair. Planning on both workers holds the pair mutex.
+struct GuardRanking {
+  // Shared with the benchmark driver. Only one demand worker writes totals.
+  enum Counter { Enabled, Pairs, Requested, Prefetched, Loaded, Reloaded,
+                 Changed, PeakHits, MarginHits, Wins, Losses, Count };
+  bool margin;
+  py::object owner;
+  volatile uint64_t* totals = nullptr;
+  std::vector<double> evidence;
+  std::vector<Id> peak, alternative, evicted;
+  bool audit = false;
+
+  GuardRanking(bool use_margin, Id experts, py::object counters)
+      : margin(use_margin), owner(std::move(counters)), evidence(experts) {
+    if (owner.is_none()) return;
+    auto a = owner.cast<py::array>();
+    if (a.ndim() != 1 || a.shape(0) != Count || !a.dtype().is(py::dtype::of<uint64_t>()) ||
+        !a.writeable() || !(a.flags() & py::array::c_style) ||
+        reinterpret_cast<uintptr_t>(a.data()) % alignof(uint64_t))
+      throw std::invalid_argument("invalid guarded ranking counters");
+    totals = static_cast<uint64_t*>(a.mutable_data());
+  }
+
+  void select(std::vector<Id>& candidates, const std::vector<double>& best, const NativeArray& scores,
+              const std::vector<std::vector<Id>>& rows, Id width, size_t cap) {
+    audit = totals && totals[Enabled] != 0;
+    const auto count = std::min(cap, candidates.size());
+    auto by_peak = [&](Id a, Id b) { return best[a] > best[b]; };
+    if (!margin && !audit) {
+      std::stable_sort(candidates.begin(), candidates.end(), by_peak);
+      candidates.resize(count);
+      return;
+    }
+    if (audit) {
+      peak = candidates;
+      std::stable_sort(peak.begin(), peak.end(), by_peak);
+      peak.resize(count);
+    }
+    if (candidates.size() > count && rows.size() > 1) {
+      for (Id e : candidates) evidence[e] = 0;
+      for (size_t row = 0; row < rows.size(); ++row) {
+        // First guard is the best excluded score. Normalizing by the
+        // candidate cancels the row softmax denominator. Ties add zero.
+        const double cutoff = scores.score(row, width);
+        if (!std::isfinite(cutoff) || cutoff < 0) throw std::runtime_error("invalid guard cutoff");
+        for (Id c = 0; c < width; ++c) {
+          const Id e = rows[row][c];
+          if (best[e] == -std::numeric_limits<double>::infinity()) continue;
+          const double value = scores.score(row, c);
+          if (value > cutoff && std::isfinite(value)) evidence[e] += 1.0 - cutoff / value;
+        }
+      }
+      std::stable_sort(candidates.begin(), candidates.end(), [&](Id a, Id b) {
+        return evidence[a] != evidence[b] ? evidence[a] > evidence[b] : by_peak(a, b);
+      });
+    } else {
+      std::stable_sort(candidates.begin(), candidates.end(), by_peak);
+    }
+    candidates.resize(count);
+    if (audit) {
+      alternative = candidates;
+      if (!margin) candidates = peak;
+    }
+  }
+
+  void observe(const std::unordered_set<Id>& requested, size_t loads) {
+    auto hits = [&](const std::vector<Id>& ids) {
+      return std::count_if(ids.begin(), ids.end(), [&](Id e) { return requested.count(e); });
+    };
+    const auto a = hits(peak), b = hits(alternative);
+    std::sort(peak.begin(), peak.end());
+    std::sort(alternative.begin(), alternative.end());
+    totals[Pairs] += 1;
+    totals[Requested] += requested.size();
+    totals[Prefetched] += peak.size();
+    totals[Loaded] += loads;
+    totals[Reloaded] += hits(evicted);
+    totals[Changed] += peak != alternative;
+    totals[PeakHits] += a;
+    totals[MarginHits] += b;
+    totals[Wins] += b > a;
+    totals[Losses] += b < a;
+    audit = false;
+  }
+};
+
 class NativeUpdate {
  public:
   MoeNativeTask task;
@@ -467,6 +555,7 @@ class NativeUpdate {
   NativeArray ids, mapping;
   std::unique_ptr<NativeArray> scores;
   Id layer, cap;
+  std::shared_ptr<GuardRanking> ranking;
   Id guard_columns = 0;  // Additional low-ranked IDs are never load candidates.
   bool prefetch;
   std::shared_ptr<NativeParallelState> parallel;
@@ -897,8 +986,12 @@ class NativeUpdate {
     Id third = -1;
     int votes = 0;
     if (prefetch) {
-      std::stable_sort(candidates.begin(), candidates.end(), [&](Id a, Id b) { return best[a] > best[b]; });
-      candidates.resize(std::min(static_cast<size_t>(cap), candidates.size()));
+      if (ranking) {
+        ranking->select(candidates, best, *scores, rows, ids.shape[1] - guard_columns, cap);
+      } else {
+        std::stable_sort(candidates.begin(), candidates.end(), [&](Id a, Id b) { return best[a] > best[b]; });
+        candidates.resize(std::min(static_cast<size_t>(cap), candidates.size()));
+      }
       if (parallel && parallel->vote_third && candidates.size() == NativeParallelState::kVoteCap) {
         // Keep the original first two misses. A row gets at most one vote.
         third = candidates.back();
@@ -911,6 +1004,8 @@ class NativeUpdate {
     // Explicit deterministic ordering, independent of Python's hash table.
     // Sorting affects slot assignment, not which missing experts are loaded.
     std::sort(missing.begin(), missing.end());
+    // Only after capacity checks succeed, before adding in-flight exclusions.
+    if (!prefetch && ranking && ranking->audit) ranking->observe(needed, missing.size());
     const size_t routes = needed.size();
     needed.insert(protected_inflight.begin(), protected_inflight.end());
     // Only prefetch can have guard columns. Keep the hard exclusions and
@@ -940,6 +1035,7 @@ class NativeUpdate {
       }
       victims.resize(missing.size());
     }
+    if (prefetch && ranking && ranking->audit) ranking->evicted = victims;
     std::vector<std::pair<Id, Id>> loads;
     for (size_t i = 0; i < missing.size(); ++i) loads.emplace_back(original[victims[i]], missing[i]);
     return {std::move(loads), std::move(victims), std::move(missing), third, votes, std::move(original_victims), routes};
@@ -1104,6 +1200,7 @@ inline void bind_native_update(py::module_& m) {
       d->prefix->prepare_tail = prepare_tail;
       d->prefix->w13_ready = w13_ready;
     }
+    d->ranking = p->ranking;
     p->parallel = d->parallel = state;
     return state;
   }, py::arg("prefetch"), py::arg("demand"), py::arg("hold_cpu_test") = false,
@@ -1118,6 +1215,12 @@ inline void bind_native_update(py::module_& m) {
     return py::capsule(&update->task, MoeNativeTask::capsule_name, [](void* ptr) {
       delete static_cast<NativeUpdate*>(static_cast<MoeNativeTask*>(ptr)->context);
     });
+  });
+  m.def("configure_guard_ranking", [get](py::capsule task, bool margin, py::object counters) {
+    auto* p = get(task);
+    if (!p->prefetch || p->guard_columns <= 0 || p->parallel || p->ranking)
+      throw std::invalid_argument("ranking requires an unlinked guarded prefetch");
+    p->ranking = std::make_shared<GuardRanking>(margin, p->mapping.shape[0], std::move(counters));
   });
   m.def("guarded_prefetch_task", [](std::shared_ptr<Policy> policy, std::shared_ptr<NativeTransfers> table,
                                   Id layer, py::array ids, py::object scores, py::array mapping,

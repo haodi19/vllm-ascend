@@ -10,6 +10,7 @@ from analyze_native_pair_process import (
     ADAPTIVE_TRIAL,
     EVENT_ONLY_TRIAL,
     GUARD_TRIAL,
+    MARGIN_TRIAL,
     NEXT_EVENT_TRIAL,
     PREFIX_TRIALS,
     PREP_TRIAL,
@@ -522,7 +523,7 @@ def report(folder, *, adjacent=None):
             adaptive=trial == ADAPTIVE_TRIAL,
             window_policy=trial in WINDOW_TRIALS,
         )
-    if trial in (*WINDOW_TRIALS, TAIL2_EARLY_TRIAL, EVENT_ONLY_TRIAL):
+    if trial in (*WINDOW_TRIALS, TAIL2_EARLY_TRIAL, EVENT_ONLY_TRIAL, MARGIN_TRIAL):
         prefix += check_next_event(
             adjacent_costs(
                 timeline,

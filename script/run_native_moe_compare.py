@@ -30,10 +30,12 @@ from analyze_native_pair_process import (
     EARLY_TRIALS,
     EVENT_ONLY_TRIAL,
     EXTRA_PREFETCH_LAYERS,
+    GUARD_TRIAL,
     GUARD_TRIALS,
     HIT_TRIALS,
     LAYER_FENCES,
     LAYER_TRIALS,
+    MARGIN_TRIAL,
     MERGE_TRIALS,
     MULTI_HIT_TRIALS,
     NEXT_EVENT_TRIALS,
@@ -47,6 +49,7 @@ from analyze_native_pair_process import (
     WINDOW_LATE_TRIAL,
     WINDOW_TRIALS,
 )
+from guard_ranking import audit_request
 from moe_host_affinity import read_host_affinity, resolve_host_cpus
 from moe_host_memory import (
     after_service_memory,
@@ -478,6 +481,8 @@ def verify_parallel_trial(trial, service_log):
         raise RuntimeError("next-layer event capture does not match selected trial")
     if ("[MOE-NATIVE] PREFETCH_GUARD_CAPTURED" in service_log) != (trial in GUARD_TRIALS):
         raise RuntimeError("prefetch guard capture does not match selected trial")
+    if ("[MOE-NATIVE] GUARD_MARGIN=True" in service_log) != (trial == MARGIN_TRIAL):
+        raise RuntimeError("guard ranking does not match selected trial")
     stage = publication_stage(trial)
     observed = {row.split()[0] for row in service_log.split("[MOE-NATIVE] HIT_NEXT_STAGE=")[1:] if row.strip()}
     if observed != (set() if stage == "auto" else {stage}):
@@ -548,6 +553,7 @@ def service_command(
     completed_fastpath=False,
     expert_host_allocator="torch",
     parallel_trial=None,
+    guard_audit_dir=None,
 ):
     match = re.search(r"(?m)^vllm\s+serve\s+", source)
     if match is None:
@@ -621,6 +627,10 @@ def service_command(
                 offload["native_hit_next_event"] = True
             if parallel_trial in GUARD_TRIALS:
                 offload["native_prefetch_guard"] = True
+                if parallel_trial == MARGIN_TRIAL:
+                    offload["native_guard_margin"] = True
+                if guard_audit_dir is not None:
+                    offload["native_guard_audit_dir"] = str(guard_audit_dir)
                 if publication_stage(parallel_trial) != "auto":
                     offload["native_hit_next_stage"] = publication_stage(parallel_trial)
             if parallel_trial == W13_TRIAL:
@@ -733,6 +743,7 @@ def main():
     parser.add_argument("--request-timeout", type=int, default=600)
     parser.add_argument("--skip-build", action="store_true")
     parser.add_argument("--library", type=Path, help="existing handshake library, required with --skip-build")
+    parser.add_argument("--guard-audit", action="store_true", help="Compare rankings on a separate untimed request")
     parser.add_argument("--skip-profile", action="store_true", help="Timing only; omit the diagnostic capture phase")
     parser.add_argument(
         "--profile-only", action="store_true", help="Warm up and capture once per service; no timing run"
@@ -783,6 +794,10 @@ def main():
         args.case, args.prefetch_experts = "both", 1
     if args.profile_only and (args.skip_profile or args.profile_only_from):
         parser.error("--profile-only cannot combine with --skip-profile or --profile-only-from")
+    if args.guard_audit and not (
+        args.skip_profile and args.case == "native" and args.parallel_trial in (GUARD_TRIAL, MARGIN_TRIAL)
+    ):
+        parser.error("--guard-audit requires --skip-profile and one parallel guard or margin trial")
     same_service_profile = not args.skip_profile
     if args.profile_only_from and args.host_cpus != "none":
         parser.error("Profile continuation preserves saved CPU bindings; do not pass --host-cpus")
@@ -897,6 +912,7 @@ def main():
                 args.parallel_completed_fastpath,
                 args.expert_host_allocator,
                 args.parallel_trial,
+                case_directory(root, case) if args.guard_audit else None,
             )
             for case in cases
         }
@@ -975,6 +991,7 @@ def main():
                 args.parallel_completed_fastpath,
                 args.expert_host_allocator,
                 args.parallel_trial,
+                case_directory(root, case) if args.guard_audit else None,
             )
             for case in cases
         }
@@ -1129,6 +1146,17 @@ def main():
                         result["parallel_trial"] = args.parallel_trial
                     (artifacts / "timing_result.json").write_text(json.dumps(result), encoding="utf-8")
                     report("RESULT " + json.dumps(result))
+                    if args.guard_audit:
+                        phase = "guard_audit"
+                        counts = audit_request(
+                            artifacts,
+                            lambda body=body: streaming_completion(
+                                opener, args.port, body, timeout=args.request_timeout
+                            ),
+                            outputs[0],
+                        )
+                        (artifacts / "guard_audit.json").write_text(json.dumps(counts), encoding="utf-8")
+                        report("GUARD_AUDIT " + json.dumps(counts))
                     if same_service_profile:
                         phase = "profile"
                         report(f"PROFILE_PHASE {case}: reuse service pid={proc.pid}; timed requests saved")
@@ -1150,6 +1178,8 @@ def main():
                     try:
                         if phase == "timing":
                             report_service_failure(case, log_path, samples, completed, proc, exc, report)
+                        elif phase == "guard_audit":
+                            report(f"GUARD_AUDIT_FAILED {case}: {exc}; completed timing_result.json retained")
                         else:
                             report(f"PROFILE_FAILED {case}: {exc}; completed timing_result.json retained")
                         log_memory(f"failure {phase}/{case}/before_cleanup", report)

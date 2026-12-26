@@ -673,6 +673,7 @@ class ParallelIntegration(unittest.TestCase):
             "parallel2_multi_window_next_event_guard_combo_hits",
             "parallel2_multi_tail2_next_event_guard_early_combo_hits",
             "parallel2_multi_window_next_event_guard_late_combo_hits",
+            "parallel2_multi_tail2_next_event_guard_margin_combo_hits",
         )
         work, routes = contrasts(groups)
         self.assertIn((groups[0], groups[1]), routes)
@@ -698,6 +699,7 @@ class ParallelIntegration(unittest.TestCase):
             (12, 16),
             (15, 14),
             (16, 14),
+            (12, 17),
         ):
             comparison = tuple(groups[i] for i in indices)
             self.assertIn(comparison, work)
@@ -817,6 +819,18 @@ class ParallelIntegration(unittest.TestCase):
                 for bad in ({"native_hit_next_event": False}, {"native_hit_prepare_tail": 1}):
                     with self.assertRaisesRegex(ValueError, "prepare_tail"):
                         runtime.validate_native_update_config({**cfg, **bad})
+            self.assertEqual(cfg.get("native_guard_margin", False), "_margin_" in name)
+            if "_margin_" in name:
+                with self.assertRaisesRegex(RuntimeError, "guard ranking"):
+                    verify_parallel_trial(trial, log)
+                log += "[MOE-NATIVE] GUARD_MARGIN=True\n"
+                for bad in (
+                    {"native_guard_margin": 1},
+                    {"native_prefetch_guard": False},
+                    {"native_hit_next_stage": "before_prefix"},
+                ):
+                    with self.assertRaisesRegex(ValueError, "guard ranking"):
+                        runtime.validate_native_update_config({**cfg, **bad})
             extra = "[MOE-NATIVE] SUM_PREFETCH_SCORES_CAPTURED\n"
             verify_parallel_trial(trial, log + (extra if summed else ""))
             with self.assertRaisesRegex(RuntimeError, "ranking"):
@@ -825,6 +839,38 @@ class ParallelIntegration(unittest.TestCase):
                 runtime.validate_native_update_config(
                     dict(cfg, native_prefetch_sum_scores=True, expert_prefetch_tokens=1)
                 )
+
+    def test_guard_audit_uses_one_extra_request_and_resets_after_errors(self):
+        from guard_ranking import audit_request, summary
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            counts = runtime.guard_counters(root)
+            with self.assertRaises(FileExistsError):
+                runtime.guard_counters(root)
+            reference = ("digest", {"completion_tokens": 128})
+
+            def check():
+                self.assertEqual(counts[0], 1)
+                counts[1:] = [10, 100, 20, 40, 2, 6, 12, 15, 4, 1]
+                return dict(digest=reference[0], usage=reference[1])
+
+            with self.assertRaisesRegex(RuntimeError, "stopped"):
+                audit_request(root, Mock(side_effect=RuntimeError("stopped")), reference)
+            self.assertEqual(counts[0], 0)
+            with self.assertRaisesRegex(ValueError, "output"):
+                audit_request(root, lambda: dict(digest="changed", usage=reference[1]), reference)
+            self.assertEqual(counts[0], 0)
+            data = audit_request(root, check, reference)
+            self.assertEqual(counts[0], 0)
+            self.assertIn("净增加 +3", summary("trial", data, margin=True))
+            self.assertIn("当次未使用 8", summary("control", data, margin=False))
+            self.assertIn("当次未使用 5", summary("trial", data, margin=True))
+            with self.assertRaisesRegex(ValueError, "fresh"):
+                audit_request(root, check, reference)
+            with self.assertRaisesRegex(ValueError, "inconsistent"):
+                summary("trial", dict(data, changed=2), margin=True)
+            counts._mmap.close()
 
     def test_guard_descriptor_only_for_extended_predictions(self):
         updater = runtime.NativeUpdateRuntime.__new__(runtime.NativeUpdateRuntime)
@@ -844,6 +890,12 @@ class ParallelIntegration(unittest.TestCase):
         guarded = updater.native.guarded_prefetch_task
         guarded.assert_called_once()
         self.assertEqual(guarded.call_args.args[-1], 2)
+        updater.native.configure_guard_ranking.assert_not_called()
+        updater.guard_margin = True
+        updater.guard_counts = None
+        updater.reported_guard_ranking = False
+        updater.task((ids, None, None, 0, ids, True))
+        updater.native.configure_guard_ranking.assert_called_once_with(guarded.return_value, True, None)
         ids.shape = (3, 7)
         with self.assertRaisesRegex(ValueError, "descriptor"):
             updater.task((ids, None, None, 0, ids, True))
