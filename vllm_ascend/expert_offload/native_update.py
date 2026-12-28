@@ -14,9 +14,10 @@ WIDE_GUARD_COLUMNS = 4
 GUARD_AUDIT_WORDS = 11  # GuardRanking::Counter, uint64. The first word enables the independent audit.
 
 
-def guard_counters(directory, *, budget=False):
-    # GuardRanking::kBudgetWords. Old peak-only audits keep the original layout.
-    words = GUARD_AUDIT_WORDS + (5 * 2 * 4 if budget else 0)
+def guard_counters(directory, *, budget=False, dynamic=False):
+    # DynamicCounter adds eligible, reduced and skipped-needed instead of the fixed-cap histogram.
+    suffix = 3 if dynamic else (5 * 2 * 4 if budget else 0)
+    words = GUARD_AUDIT_WORDS + suffix
     # The coordinator toggles the flag between requests. Do not truncate an
     # existing file on restart or let multiple workers share the writer role.
     numpy = importlib.import_module("numpy")
@@ -178,6 +179,9 @@ def validate_native_update_config(config):
         or ((margin or audit_dir) and not (guard and tail2 and not split_w13 and stage == "auto"))
     ):
         raise ValueError("guard ranking requires native_prefetch_guard with unmodified tail2 and next Event")
+    dynamic = config.get("native_guard_dynamic", False)
+    if type(dynamic) is not bool or (dynamic and (not margin or width != PREFETCH_GUARD_COLUMNS)):
+        raise ValueError("native_guard_dynamic requires margin ranking and two guards")
     extra = config.get("native_prefetch_extra_layers")
     fence = config.get("native_parallel_layer_fence", "off")
     if fence not in ("off", "full", "weights") or (
@@ -387,7 +391,10 @@ class NativeUpdateRuntime:
         audit_dir = getattr(manager.offload_config, "native_guard_audit_dir", "")
         if (self.guard_margin or audit_dir) and not hasattr(self.native, "configure_guard_ranking"):
             raise RuntimeError("rebuild lrc_policy for guarded prefetch ranking")
-        self.guard_counts = guard_counters(audit_dir, budget=self.guard_margin) if audit_dir else None
+        self.guard_dynamic = getattr(manager.offload_config, "native_guard_dynamic", False)
+        self.guard_counts = (
+            guard_counters(audit_dir, budget=self.guard_margin, dynamic=self.guard_dynamic) if audit_dir else None
+        )
         self.reported_guard_ranking = False
         self.completed_fastpath = getattr(manager.offload_config, "native_parallel_completed_fastpath", False)
         if self.completed_fastpath and not hasattr(
@@ -758,10 +765,16 @@ class NativeUpdateRuntime:
         )
 
         if extra and (getattr(self, "guard_margin", False) or getattr(self, "guard_counts", None) is not None):
-            self.native.configure_guard_ranking(task, self.guard_margin, self.guard_counts)
+            dynamic = getattr(self, "guard_dynamic", False)
+            if dynamic:
+                self.native.configure_guard_ranking(task, self.guard_margin, self.guard_counts, True)
+            else:
+                self.native.configure_guard_ranking(task, self.guard_margin, self.guard_counts)
             if not self.reported_guard_ranking:
                 print(f"[MOE-NATIVE] GUARD_MARGIN={self.guard_margin}", flush=True)
                 print(f"[MOE-NATIVE] GUARD_COLUMNS={self.guard_columns}", flush=True)
+                if dynamic:
+                    print("[MOE-NATIVE] GUARD_DYNAMIC=True", flush=True)
                 self.reported_guard_ranking = True
         return task
 

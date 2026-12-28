@@ -27,6 +27,7 @@ from pathlib import Path
 from analyze_native_pair_process import (
     ADAPTIVE_TRIAL,
     BASE_HIT_TRIALS,
+    DYNAMIC_GUARD_TRIAL,
     EARLY_TRIALS,
     EVENT_ONLY_TRIAL,
     EXTRA_PREFETCH_LAYERS,
@@ -182,6 +183,7 @@ def validate_native_components(library, args, step):
                 "-B",
                 "tests/ut/expert_offload/test_native_parallel_demand.py",
                 "CompletedFastPath.test_second_slot_audit_preserves_real_mapping_and_replays_one_slot",
+                "CompletedFastPath.test_dynamic_second_slot_live_and_diagnostic",
             ],
         )
     step("original worker regression", [sys.executable, "-B", "tests/ut/expert_offload/test_worker_polling.py"])
@@ -498,6 +500,8 @@ def verify_parallel_trial(trial, service_log):
         widths = set(re.findall(r"\[MOE-NATIVE\] GUARD_COLUMNS=(\d+)", service_log))
         if widths != ({"4"} if trial == WIDE_GUARD_TRIAL else {"2"}):
             raise RuntimeError("guard width does not match selected trial")
+    if ("[MOE-NATIVE] GUARD_DYNAMIC=True" in service_log) != (trial == DYNAMIC_GUARD_TRIAL):
+        raise RuntimeError("dynamic prefetch does not match selected trial")
     stage = publication_stage(trial)
     observed = {row.split()[0] for row in service_log.split("[MOE-NATIVE] HIT_NEXT_STAGE=")[1:] if row.strip()}
     if observed != (set() if stage == "auto" else {stage}):
@@ -645,6 +649,8 @@ def service_command(
                 if parallel_trial in MARGIN_TRIALS:
                     offload["native_guard_margin"] = True
                     offload["native_guard_columns"] = 4 if parallel_trial == WIDE_GUARD_TRIAL else 2
+                if parallel_trial == DYNAMIC_GUARD_TRIAL:
+                    offload["native_guard_dynamic"] = True
                 if guard_audit_dir is not None:
                     offload["native_guard_audit_dir"] = str(guard_audit_dir)
                 if publication_stage(parallel_trial) != "auto":

@@ -11,6 +11,7 @@ from statistics import fmean, median, stdev
 from analyze_native_hit_overlap import compare_adjacent
 from analyze_native_hit_overlap import report as hit_report
 from analyze_native_pair_process import (
+    DYNAMIC_GUARD_TRIAL,
     EVENT_ONLY_TRIAL,
     GUARD_TRIAL,
     MARGIN_TRIAL,
@@ -35,7 +36,7 @@ from analyze_native_pair_process import (
 )
 from analyze_native_pair_process import VARIANTS as PAIR_VARIANTS
 from analyze_native_parallel_gain import render_suite as render_gain
-from guard_ranking import budget_summary
+from guard_ranking import budget_summary, second_slot_estimate
 from guard_ranking import summary as guard_summary
 from native_group_recovery import MAX_GROUP_ATTEMPTS, UnsafeRecovery, run_group
 from summarize_native_moe_results import rebuild
@@ -46,7 +47,8 @@ DEFAULT_VARIANTS = tuple(VARIANTS)
 # Keep the two current-best configurations adjacent; no comparison relies
 # on results reused from a different machine or another benchmark directory.
 GUARD_STUDY = (f"parallel2_{GUARD_TRIAL}", f"parallel2_{MARGIN_TRIAL}")
-GUARD_WIDTH_STUDY = tuple(f"parallel2_{trial}" for trial in MARGIN_TRIALS)
+GUARD_WIDTH_STUDY = (f"parallel2_{MARGIN_TRIAL}", f"parallel2_{WIDE_GUARD_TRIAL}")
+GUARD_DYNAMIC_STUDY = (f"parallel2_{MARGIN_TRIAL}", f"parallel2_{DYNAMIC_GUARD_TRIAL}")
 WINDOW_STUDY = (
     "parallel2_multi_combo_hits",
     f"parallel2_{TAIL2_TRIAL}",
@@ -104,7 +106,8 @@ def command(args, tokens, variant, output):
     ]
     if getattr(args, "retest", False):
         cmd.append("--skip-profile")
-    if any(getattr(args, key, False) for key in ("guard_study", "guard_width_study", "guard_budget_study")):
+    studies = ("guard_study", "guard_width_study", "guard_budget_study", "guard_dynamic_study")
+    if any(getattr(args, key, False) for key in studies):
         cmd.append("--guard-audit")
     if overlap:
         cmd.append("--overlap-input-quant")
@@ -191,10 +194,17 @@ def summarize(root, *, retest=False):
     study = marker.read_text(encoding="utf-8").strip() if audit_enabled else ""
     width_study = study == "guard-width-v1" if audit_enabled else included(WIDE_GUARD_TRIAL)
     budget_study = study == "guard-budget-v1"
-    audit_groups = GUARD_WIDTH_STUDY if width_study else GUARD_STUDY
-    guard_study = width_study or included(MARGIN_TRIAL) or audit_enabled
+    dynamic_study = study == "guard-dynamic-v1" if audit_enabled else included(DYNAMIC_GUARD_TRIAL)
+    audit_groups = GUARD_DYNAMIC_STUDY if dynamic_study else GUARD_WIDTH_STUDY if width_study else GUARD_STUDY
+    guard_study = dynamic_study or width_study or included(MARGIN_TRIAL) or audit_enabled
     if budget_study:
         sections = ["优化二 · 固定分差排序与两名保护，预热 5 次，校验输出 2 次，独立诊断 1 次。不采集 profile。\n"]
+    elif dynamic_study:
+        sections.insert(
+            0,
+            "优化二 · 固定 tail2、跨层 Event、两名保护和分差排序。第二候选累计分差低于 0.40 时只预取一名。"
+            + ("每组计时后另跑一次诊断请求。\n" if audit_enabled else "\n"),
+        )
     elif width_study:
         sections.insert(
             0,
@@ -283,9 +293,13 @@ def summarize(root, *, retest=False):
                 if variant in audit_groups and audit_enabled:
                     try:
                         counts = json.loads((path / "native/guard_audit.json").read_text(encoding="utf-8"))
+                        if ("eligible" in counts) != (variant == GUARD_DYNAMIC_STUDY[1]):
+                            raise ValueError("wrong dynamic prefetch audit layout")
                         details.append(guard_summary(variant, counts, margin=variant != GUARD_STUDY[0]))
                         if budget_study:
                             details.append(budget_summary(counts))
+                        elif dynamic_study and variant == GUARD_DYNAMIC_STUDY[0]:
+                            details.append(second_slot_estimate(counts))
                         audits[variant] = counts
                     except (OSError, KeyError, ValueError, TypeError) as exc:
                         comparable = False
@@ -306,14 +320,19 @@ def summarize(root, *, retest=False):
             comparable &= set(audits) == {f"parallel2_{MARGIN_TRIAL}"}
             sections.extend(details)
             continue
-        if width_study and audit_enabled and match and all(name in audits for name in GUARD_WIDTH_STUDY):
-            before, after = (audits[name] for name in GUARD_WIDTH_STUDY)
+        if (width_study or dynamic_study) and audit_enabled and match and all(name in audits for name in audit_groups):
+            before, after = (audits[name] for name in audit_groups)
+            label = "动态减固定" if dynamic_study else "保护四名减保护两名"
+            if dynamic_study:
+                for key, title in (("prefetched", "预取"), ("loaded", "按需"), ("reloaded", "其中立即重载")):
+                    delta = after[key] / after["pairs"] - before[key] / before["pairs"]
+                    details.append(f"{label}，{title} {delta:+.4f} 个专家/对。\n")
             if (before["pairs"], before["requested"]) == (after["pairs"], after["requested"]):
                 reloads = after["reloaded"] - before["reloaded"]
                 demand = after["loaded"] - before["loaded"]
                 total = demand + after["prefetched"] - before["prefetched"]
                 details.append(
-                    f"保护四名减保护两名，立即重载 {reloads:+d}，其他按需加载 {demand - reloads:+d}，"
+                    f"{label}，立即重载 {reloads:+d}，其他按需加载 {demand - reloads:+d}，"
                     f"按需合计 {demand:+d}，预取与按需总搬运 {total:+d} 个专家。"
                     "两次独立诊断的总量差，未按专家 ID 配对。\n"
                 )
@@ -453,6 +472,7 @@ def main():
     experiments.add_argument("--guard-study", action="store_true", help="Guard vs row margins, timing and one audit")
     experiments.add_argument("--guard-width-study", action="store_true", help="Two vs four soft guards with margins")
     experiments.add_argument("--guard-budget-study", action="store_true", help="Audit the second prefetch slot")
+    experiments.add_argument("--guard-dynamic-study", action="store_true", help="Fixed vs margin-gated second slot")
     parser.add_argument("--output-root", type=Path, required=True)
     parser.add_argument("--retest", action="store_true", help="Timing and output checks only, without profile")
     parser.add_argument("--port", type=int, default=8156)
@@ -464,6 +484,8 @@ def main():
     guard_mode = None
     if args.guard_budget_study:
         guard_mode, args.variant = "guard-budget-v1", [f"parallel2_{MARGIN_TRIAL}"]
+    elif args.guard_dynamic_study:
+        guard_mode, args.variant = "guard-dynamic-v1", list(GUARD_DYNAMIC_STUDY)
     elif args.guard_width_study:
         guard_mode, args.variant = "guard-width-v1", list(GUARD_WIDTH_STUDY)
     elif args.guard_study:

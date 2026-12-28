@@ -465,6 +465,10 @@ struct GuardRanking {
                  Changed, PeakHits, MarginHits, Wins, Losses, Count };
   // Optional audit suffix: five margin bands x two victim histories x four demand outcomes.
   static constexpr size_t kBudgetWords = 5 * 2 * 4;
+  // A live one-or-two-slot trial has its own suffix, separate from the fixed-cap replay.
+  enum DynamicCounter { Eligible = Count, Reduced, SkippedNeeded, DynamicCount };
+  static constexpr double kSecondSlotMargin = 0.40;
+  bool dynamic;
   bool budget = false;
   Id second = -1, extra_victim = -1;
   size_t bucket = 0;
@@ -475,12 +479,13 @@ struct GuardRanking {
   std::vector<Id> peak, alternative, evicted;
   bool audit = false;
 
-  GuardRanking(bool use_margin, Id experts, py::object counters)
-      : margin(use_margin), owner(std::move(counters)), evidence(experts) {
+  GuardRanking(bool use_margin, Id experts, py::object counters, bool dynamic_budget)
+      : dynamic(dynamic_budget), margin(use_margin), owner(std::move(counters)), evidence(experts) {
     if (owner.is_none()) return;
     auto a = owner.cast<py::array>();
-    budget = margin && a.ndim() == 1 && a.shape(0) == Count + kBudgetWords;
-    if (a.ndim() != 1 || (!budget && a.shape(0) != Count) || !a.dtype().is(py::dtype::of<uint64_t>()) ||
+    budget = !dynamic && margin && a.ndim() == 1 && a.shape(0) == Count + kBudgetWords;
+    const size_t expected = dynamic ? static_cast<size_t>(DynamicCount) : Count + (budget ? kBudgetWords : 0);
+    if (a.ndim() != 1 || static_cast<size_t>(a.shape(0)) != expected || !a.dtype().is(py::dtype::of<uint64_t>()) ||
         !a.writeable() || !(a.flags() & py::array::c_style) ||
         reinterpret_cast<uintptr_t>(a.data()) % alignof(uint64_t))
       throw std::invalid_argument("invalid guarded ranking counters");
@@ -503,7 +508,8 @@ struct GuardRanking {
       peak.resize(count);
     }
     const bool rank_by_margin = candidates.size() > count && rows.size() > 1;
-    if (rank_by_margin || (audit && budget && count == 2)) {
+    const bool check_second = (dynamic || (audit && budget)) && count == 2;
+    if (rank_by_margin || check_second) {
       for (Id e : candidates) evidence[e] = 0;
       for (size_t row = 0; row < rows.size(); ++row) {
         // First guard is the best excluded score. Normalizing by the
@@ -526,20 +532,24 @@ struct GuardRanking {
       std::stable_sort(candidates.begin(), candidates.end(), by_peak);
     }
     candidates.resize(count);
+    second = extra_victim = -1;
+    if (check_second) {
+      // With exactly two misses the cap-2 path uses peak order. Use the
+      // cap-1 winner for both the fixed-cache audit and the live decision.
+      const bool keep_other = rows.size() > 1 && evidence[candidates[1]] > evidence[candidates[0]];
+      second = candidates[keep_other ? 0 : 1];
+      const double value = evidence[second];
+      if (dynamic && value < kSecondSlotMargin) {
+        candidates.front() = candidates[keep_other ? 1 : 0];
+        candidates.resize(1);  // Choose victims and reserve slots only for the actual loads.
+      }
+      if (audit && budget)
+        bucket = (value >= 0.05) + (value >= 0.10) + (value >= 0.20) + (value >= kSecondSlotMargin);
+    }
     if (audit) {
+      peak.resize(candidates.size());
       alternative = candidates;
       if (!margin) candidates = peak;
-      if (budget) {
-        second = extra_victim = -1;
-        if (count == 2) {
-          // With exactly two misses the live cap-2 path uses peak order.
-          // Re-evaluate the cap-1 winner without changing either real slot.
-          const bool keep_other = rows.size() > 1 && evidence[candidates[1]] > evidence[candidates[0]];
-          second = candidates[keep_other ? 0 : 1];
-          const double value = evidence[second];
-          bucket = (value >= 0.05) + (value >= 0.10) + (value >= 0.20) + (value >= 0.40);
-        }
-      }
     }
   }
 
@@ -554,6 +564,13 @@ struct GuardRanking {
       if (extra_victim < 0) throw std::runtime_error("missing cap-1 victim evidence");
       const size_t outcome = requested.count(second) + 2 * requested.count(extra_victim);
       totals[Count + 4 * bucket + outcome] += 1;
+    }
+    if (dynamic && second >= 0) {
+      totals[Eligible] += 1;
+      if (alternative.size() == 1) {
+        totals[Reduced] += 1;
+        totals[SkippedNeeded] += requested.count(second);
+      }
     }
     totals[Pairs] += 1;
     totals[Requested] += requested.size();
@@ -1255,12 +1272,14 @@ inline void bind_native_update(py::module_& m) {
       delete static_cast<NativeUpdate*>(static_cast<MoeNativeTask*>(ptr)->context);
     });
   });
-  m.def("configure_guard_ranking", [get](py::capsule task, bool margin, py::object counters) {
+  m.def("configure_guard_ranking", [get](py::capsule task, bool margin, py::object counters, bool dynamic) {
     auto* p = get(task);
     if (!p->prefetch || p->guard_columns <= 0 || p->parallel || p->ranking)
       throw std::invalid_argument("ranking requires an unlinked guarded prefetch");
-    p->ranking = std::make_shared<GuardRanking>(margin, p->mapping.shape[0], std::move(counters));
-  });
+    if (dynamic && (!margin || p->cap != 2 || p->guard_columns != 2))
+      throw std::invalid_argument("dynamic prefetch requires margin ranking, cap 2 and two guards");
+    p->ranking = std::make_shared<GuardRanking>(margin, p->mapping.shape[0], std::move(counters), dynamic);
+  }, py::arg("task"), py::arg("margin"), py::arg("counters"), py::arg("dynamic") = false);
   m.def("guarded_prefetch_task", [](std::shared_ptr<Policy> policy, std::shared_ptr<NativeTransfers> table,
                                   Id layer, py::array ids, py::object scores, py::array mapping,
                                   bool prefetch, Id cap, py::object owners, Id extra) {

@@ -272,6 +272,92 @@ class CompletedFastPath(ParallelDemand):
                 lrc.run_native_update_for_test(task)
             self.assertEqual(counts[11:].sum(), 1)
 
+    def test_dynamic_second_slot_live_and_diagnostic(self):
+        # ID 4 wins by peak, ID 5 wins by margin. Dropping 4 keeps resident 3.
+        # At exactly 0.40 retain both, with the original victim selection.
+        for cutoff, selected in ((0.49, {0, 1, 3, 5}), (0.30, {0, 1, 4, 5})):
+            for enabled in (None, 0, 1):
+                counts = None if enabled is None else np.zeros(14, dtype=np.uint64)
+                if counts is not None:
+                    counts[0] = enabled
+                self.fixture(
+                    prefetch=((4, 0, 1), (5, 0, 1)),
+                    demand=(4, 5),
+                    hold=False,
+                    cap=2,
+                    guard=2,
+                    prefetch_scores=np.array([[0.5, cutoff, 0.01], [0.4, 0.2, 0.1]]),
+                    ranking=(True, counts, True),
+                )
+                for task in self.tasks:
+                    lrc.run_native_update_for_test(task)
+                self.assert_weights()
+                self.assertEqual(set(np.flatnonzero(self.mapping >= 0)), selected)
+                if enabled:
+                    dropped = int(4 not in selected)
+                    self.assertEqual(list(counts[3:5]), [2 - dropped, dropped])
+                    self.assertEqual(list(counts[11:]), [1, dropped, dropped])
+                    # Replay with only resident candidates. Do not carry over the skipped ID.
+                    self.ids[0][:, 0] = 5
+                    for task in self.tasks:
+                        lrc.run_native_update_for_test(task)
+                    self.assert_weights()
+                    self.assertEqual(list(counts[11:]), [1, dropped, dropped])
+                elif counts is not None:
+                    self.assertFalse(counts.any())
+
+    def test_dynamic_prefetch_keeps_first_candidate_with_inflight_reuse(self):
+        counts = np.zeros(14, dtype=np.uint64)
+        counts[0] = 1
+        # The cumulative margins put 6 first and 5 second. Demand uses 6
+        # in flight and loads 4, leaving the suppressed candidate 5 unused.
+        self.fixture(
+            prefetch=((4, 5, 0, 1), (6, 5, 0, 1)),
+            demand=(4, 6),
+            cap=2,
+            guard=2,
+            prefetch_scores=np.array([[0.25, 0.24, 0.23, 0.1], [0.21, 0.20, 0.19, 0.1]]),
+            ranking=(True, counts, True),
+        )
+        self.start(0)
+        self.until(lambda: self.state.status()["ready"])
+        self.start(1)
+        self.until(lambda: self.state.status()["demand_copied"])
+        self.state.release_cpu_test()
+        self.until(lambda: self.state.status()["consumed"] == 1)
+        self.assert_weights()
+        self.assertEqual(set(np.flatnonzero(self.mapping >= 0)), {0, 1, 3, 6})
+        self.assertEqual(list(counts[11:]), [1, 1, 0])
+
+    def test_dynamic_single_candidate_never_skipped(self):
+        counts = np.zeros(14, dtype=np.uint64)
+        counts[0] = 1
+        self.fixture(
+            prefetch=(4, 0, 1),
+            demand=(4,),
+            cap=2,
+            hold=False,
+            guard=2,
+            prefetch_scores=np.array([[0.30, 0.29, 0.20]]),
+            ranking=(True, counts, True),
+        )
+        for task in self.tasks:
+            lrc.run_native_update_for_test(task)
+        self.assert_weights()
+        self.assertEqual(list(counts[3:5]), [1, 0])
+        self.assertEqual(list(counts[11:]), [0, 0, 0])
+
+    def test_dynamic_prefetch_validation(self):
+        for cap, margin, words in ((1, True, 14), (2, False, 14), (2, True, 51)):
+            with self.assertRaisesRegex(ValueError, "dynamic prefetch|counters"):
+                self.fixture(
+                    prefetch=(4, 5, 0, 1),
+                    prefetch_scores=np.ones((1, 4)),
+                    cap=cap,
+                    guard=2,
+                    ranking=(margin, np.zeros(words, dtype=np.uint64), True),
+                )
+
     def test_guard_margin_changes_nonresident_ranking_with_identical_victims(self):
         # 4 and 5 have the highest absolute scores but nearly miss the cutoff.
         # 6 and 7 are both well clear of it in the second row.

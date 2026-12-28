@@ -131,6 +131,11 @@ class GroupRecoveryTests(unittest.TestCase):
                 result["stream_samples"] = result["stream_samples"][:2]
                 (folder / "timing_result.json").write_text(json.dumps(result))
                 audit["budget"] = [1, 3, 1, 0] + [0] * 36
+            if args.guard_dynamic_study and name == suite.GUARD_DYNAMIC_STUDY[0]:
+                audit["budget"] = [1, 1, 0, 0] + [0] * 32 + [0, 3, 0, 0]
+            if name == suite.GUARD_DYNAMIC_STUDY[1]:
+                self.assertEqual(command[command.index("--requests") + 1], "20")
+                audit.update(prefetched=8, loaded=25, eligible=5, reduced=2, skipped_needed=1)
             if name == suite.GUARD_WIDTH_STUDY[1]:
                 audit.update(loaded=25, reloaded=0)
             (folder / "guard_audit.json").write_text(json.dumps(audit))
@@ -157,6 +162,21 @@ class GroupRecoveryTests(unittest.TestCase):
         path.write_text(json.dumps(dict(json.loads(path.read_text()), requested=56)))
         self.assertTrue(suite.summarize(width_root, retest=True))
         self.assertIn("跳过搬运总量比较", (width_root / "summary.txt").read_text(encoding="utf-8"))
+
+        dynamic_root = self.root / "dynamic"
+        argv = ["suite", "--npu", "1", "--guard-dynamic-study", "--output-root", str(dynamic_root)]
+        with patch.object(sys, "argv", argv), patch.object(suite, "run_group", side_effect=run_group) as run:
+            self.assertEqual(suite.main(), 0)
+        self.assertEqual(tuple(c.args[2] for c in run.call_args_list), suite.GUARD_DYNAMIC_STUDY)
+        report = (dynamic_root / "summary.txt").read_text(encoding="utf-8")
+        self.assertIn("预计预取 -2，按需 +1，两批合计 -1", report)
+        self.assertIn("实际减到一名 2 对", report)
+        self.assertIn("预取与按需总搬运 -1", report)
+        self.assertIn("动态减固定，按需 +0.2000", report)
+        path = dynamic_root / "token128" / suite.GUARD_DYNAMIC_STUDY[1] / "native/guard_audit.json"
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), skipped_needed=3)))
+        self.assertFalse(suite.summarize(dynamic_root, retest=True))
+        self.assertIn("GUARD_AUDIT_UNAVAILABLE", (dynamic_root / "summary.txt").read_text(encoding="utf-8"))
 
         budget_root = self.root / "budget"
         argv = ["suite", "--npu", "1", "--guard-budget-study", "--output-root", str(budget_root)]

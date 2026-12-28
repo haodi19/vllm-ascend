@@ -685,6 +685,7 @@ class ParallelIntegration(unittest.TestCase):
             "parallel2_multi_window_next_event_guard_late_combo_hits",
             "parallel2_multi_tail2_next_event_guard_margin_combo_hits",
             "parallel2_multi_tail2_next_event_guard_margin_wide_combo_hits",
+            "parallel2_multi_tail2_next_event_guard_margin_dynamic_combo_hits",
         )
         work, routes = contrasts(groups)
         self.assertIn((groups[0], groups[1]), routes)
@@ -712,6 +713,7 @@ class ParallelIntegration(unittest.TestCase):
             (16, 14),
             (12, 17),
             (17, 18),
+            (17, 19),
         ):
             comparison = tuple(groups[i] for i in indices)
             self.assertIn(comparison, work)
@@ -851,6 +853,22 @@ class ParallelIntegration(unittest.TestCase):
                 ):
                     with self.assertRaisesRegex(ValueError, "guard ranking"):
                         runtime.validate_native_update_config({**cfg, **bad})
+            self.assertEqual(cfg.get("native_guard_dynamic", False), "_dynamic_" in name)
+            dynamic_marker = "[MOE-NATIVE] GUARD_DYNAMIC=True\n"
+            if "_dynamic_" in name:
+                with self.assertRaisesRegex(RuntimeError, "dynamic prefetch"):
+                    verify_parallel_trial(trial, log)
+                log += dynamic_marker
+                for bad in (
+                    dict(native_guard_dynamic=1),
+                    dict(native_guard_margin=False),
+                    dict(native_guard_columns=4),
+                ):
+                    with self.assertRaisesRegex(ValueError, "native_guard_dynamic"):
+                        runtime.validate_native_update_config({**cfg, **bad})
+            elif "_margin_" in name:
+                with self.assertRaisesRegex(RuntimeError, "dynamic prefetch"):
+                    verify_parallel_trial(trial, log + dynamic_marker)
             extra = "[MOE-NATIVE] SUM_PREFETCH_SCORES_CAPTURED\n"
             verify_parallel_trial(trial, log + (extra if summed else ""))
             with self.assertRaisesRegex(RuntimeError, "ranking"):
@@ -916,6 +934,27 @@ class ParallelIntegration(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "histogram"):
                 budget_summary(dict(data, budget=[0] * 39))
 
+    def test_dynamic_second_slot_counters(self):
+        from guard_ranking import audit_request, summary
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            counts = runtime.guard_counters(root, budget=True, dynamic=True)
+            reference = ("digest", {"completion_tokens": 128})
+
+            def check():
+                counts[1:] = [10, 100, 16, 40, 3, 0, 10, 10, 0, 0, 9, 3, 1]
+                return dict(digest=reference[0], usage=reference[1])
+
+            data = audit_request(root, check, reference)
+            counts._mmap.close()
+            result = summary("trial", data, margin=True)
+            self.assertIn("实际减到一名 3 对", result)
+            self.assertIn("当次仍需加载 1 个", result)
+            for invalid in (dict(skipped_needed=4), dict(prefetched=17), dict(eligible=11), dict(reduced=-1)):
+                with self.assertRaisesRegex(ValueError, "dynamic prefetch"):
+                    summary("trial", {**data, **invalid}, margin=True)
+
     def test_guard_descriptor_only_for_extended_predictions(self):
         updater = runtime.NativeUpdateRuntime.__new__(runtime.NativeUpdateRuntime)
         updater.manager = SimpleNamespace(topk=6, prefetch_topk=2, cache_policy=Mock())
@@ -940,6 +979,10 @@ class ParallelIntegration(unittest.TestCase):
         updater.reported_guard_ranking = False
         updater.task((ids, None, None, 0, ids, True))
         updater.native.configure_guard_ranking.assert_called_once_with(guarded.return_value, True, None)
+        updater.guard_dynamic = True
+        updater.task((ids, None, None, 0, ids, True))
+        updater.native.configure_guard_ranking.assert_called_with(guarded.return_value, True, None, True)
+        updater.guard_dynamic = False
         updater.guard_columns = runtime.WIDE_GUARD_COLUMNS
         ids.shape = (3, 10)
         updater.task((ids, None, None, 0, ids, True))
