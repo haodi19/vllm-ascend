@@ -16,6 +16,7 @@ from pathlib import Path
 from audit_guard_history import report
 from audit_native_window import PCI_ADDRESS
 from moe_host_affinity import resolve_host_cpus
+from moe_numa_exec import launch_prefix
 
 SOURCE = Path(__file__).resolve().parent / "ascend950_probe"
 ROOT = SOURCE.parents[1]
@@ -169,24 +170,63 @@ def selection(npu, inherited, peer=None):
 
 
 def bound_command(executable, numa, cpus):
-    return ["numactl", f"--membind={numa}", "--physcpubind=" + ",".join(map(str, cpus)), str(executable)]
+    return [*launch_prefix(numa, cpus, functional=True), str(executable)]
+
+
+def sdk_layouts(env):
+    """Keep a toolkit's top-level and architecture-specific files together."""
+    keys = ("ASCEND_HOME_PATH", "ASCEND_TOOLKIT_HOME", "ASCEND_CANN_PACKAGE_PATH")
+    roots = [Path(env[key]) for key in keys if env.get(key)]
+    compiler = shutil.which("bisheng", path=env.get("PATH"))
+    if compiler:
+        roots.extend(p for p in Path(compiler).resolve().parents if (p / "include/acl/acl.h").is_file())
+    base = Path("/usr/local/Ascend")
+    roots.extend((base / "cann", base / "cann-9.1.0", base / "ascend-toolkit/latest"))
+    roots.extend(sorted(base.glob("cann-9.1.*"), reverse=True))
+    arch = f"{platform.machine()}-linux"
+    seen = set()
+    for root in roots:
+        if root.name == arch:
+            root = root.parent
+        if root.is_dir() and root.resolve() not in seen:
+            seen.add(root.resolve())
+            yield (root, root / arch)
 
 
 def sdk_paths():
-    compiler = shutil.which("bisheng")
-    roots = []
-    if os.environ.get("ASCEND_HOME_PATH"):
-        roots.append(Path(os.environ["ASCEND_HOME_PATH"]))
-    if compiler:
-        roots.extend(Path(compiler).resolve().parents)
-    roots.extend([Path("/usr/local/Ascend/cann-9.1.0"), Path("/usr/local/Ascend/ascend-toolkit/latest")])
-    for root in roots:
-        for sdk in (root, root / f"{platform.machine()}-linux"):
-            if (sdk / "include/hccl/hccl_rank_graph.h").is_file() and any(
-                (sdk / "lib64" / lib).is_file() for lib in ("libhccl.so", "libhcomm.so")
-            ):
-                return sdk / "include", sdk / "lib64"
+    for layout in sdk_layouts(os.environ):
+        inc = next((p / "include" for p in layout if (p / "include/hccl/hccl_rank_graph.h").is_file()), None)
+        lib = next(
+            (
+                p / "lib64"
+                for p in layout
+                if any((p / "lib64" / name).is_file() for name in ("libhccl.so", "libhcomm.so"))
+            ),
+            None,
+        )
+        if inc and lib:
+            return inc, lib
     return None
+
+
+def ccu_includes(inc, lib):
+    """hccl_ccu_res.h includes ccu_types.h without its installation subdirectory."""
+    root = inc.parent
+    arch = f"{platform.machine()}-linux"
+    root = root.parent if root.name == arch else root
+    includes = [inc, lib.parent / "include", root / "include", root / arch / "include"]
+    paths = []
+    for parent in dict.fromkeys(includes):
+        for child in ("", "hccl", "hcomm", "hcomm/ccu", "hccl/ccu", "ccu"):
+            path = parent / child
+            if path.is_dir():
+                paths.append(path)
+    if not any((p / "ccu_types.h").is_file() for p in paths):
+        for parent in dict.fromkeys(includes):
+            for header in parent.glob("*/**/ccu_types.h"):
+                if header.is_file() and header.parent not in paths:
+                    paths.append(header.parent)
+    return paths
 
 
 def check_links(build, npu, peer, numa, cpus):
@@ -197,12 +237,18 @@ def check_links(build, npu, peer, numa, cpus):
         return False
     inc, lib = paths
     print(f"CCU_LINKS physical_npu={npu},{peer} headers={inc} libs={lib}", flush=True)
+    includes = ccu_includes(inc, lib)
+    query = any((path / "hccl/hccl_ccu_res.h").is_file() for path in includes)
+    if query:
+        types = next((path / "ccu_types.h" for path in includes if (path / "ccu_types.h").is_file()), None)
+        print("CCU_INSTANCE ccu_types.h", types or "未在 HCOMM 开发头文件中找到，尝试编译器默认搜索路径。")
+    else:
+        print("CCU_INSTANCE SKIP 缺少 hccl/hccl_ccu_res.h，仅查询链路。")
     cmd = [
         "c++",
         "-std=c++17",
         "-O2",
-        f"-I{inc}",
-        f"-I{inc / 'hccl'}",
+        *(f"-I{path}" for path in includes),
         f"-L{lib}",
         f"-Wl,-rpath,{lib}",
         str(SOURCE / "ccu_links.cpp"),
@@ -213,7 +259,6 @@ def check_links(build, npu, peer, numa, cpus):
             cmd.append(f"-l{library}")
     binary = build / "ccu_links"
     cmd.extend(["-lascendcl", "-o", str(binary)])
-    query = (inc / "hccl/hccl_ccu_res.h").is_file()
     rc, out = execute([*cmd, "-DPROBE_CCU_INSTANCE"] if query else cmd, 60, cwd=build, env=env)
     if rc and query:
         print("CCU_INSTANCE BUILD_UNAVAILABLE", rc, out[-MAX_MESSAGE:])
@@ -233,23 +278,167 @@ def check_links(build, npu, peer, numa, cpus):
     )
 
 
+def cmake_config_dirs(layout, env):
+    """Handle both packages in cmake/asc and separate lib64/cmake/<name> layouts."""
+    dirs = {}
+    names = {
+        "ASCConfig.cmake": "ASC",
+        "asc-config.cmake": "ASC",
+        "AICPUConfig.cmake": "AICPU",
+        "aicpu-config.cmake": "AICPU",
+    }
+    for filename, name in names.items():
+        explicit = env.get(f"{name}_DIR")
+        if explicit and (Path(explicit) / filename).is_file():
+            dirs[name] = Path(explicit)
+    # Search only development directories. Do not traverse OPP, model data or user home.
+    roots = (
+        "lib64/cmake",
+        "cmake",
+        "lib/cmake",
+        "share/cmake",
+        "asc/cmake",
+        "asc/lib64/cmake",
+        "ascendc/cmake",
+        "ascendc/lib64/cmake",
+        "compiler/lib64/cmake",
+        "compiler/latest/lib64/cmake",
+        "compiler/tikcpp",
+        "tools/tikcpp",
+        "ascendc_devkit",
+        "asc-devkit",
+        "compiler/cmake",
+        "ccec_compiler/lib/cmake",
+    )
+    for sdk in layout:
+        for rel in roots:
+            for directory, children, files in os.walk(sdk / rel):
+                path = Path(directory)
+                # CANN packages can be symlinked into lib64/cmake. Do not follow
+                # arbitrary directory symlinks recursively.
+                aliases = [path / c for c in children if c.lower() in ("asc", "aicpu") and (path / c).is_symlink()]
+                for filename, name in names.items():
+                    if filename in files:
+                        dirs.setdefault(name, path)
+                    for alias in aliases:
+                        if (alias / filename).is_file():
+                            dirs.setdefault(name, alias)
+                if len(dirs) == 2:
+                    return dirs
+    return dirs
+
+
+def first_file(layout, *paths):
+    return next((p / name for p in layout for name in paths if (p / name).is_file()), None)
+
+
+def kernel_toolchain(env):
+    """Select one SDK, never pair an ASC package with a different release's AICPU package."""
+    layout = next(sdk_layouts(env), ())
+    packages = cmake_config_dirs(layout, env)
+    if layout:
+        env.setdefault("ASCEND_HOME_PATH", str(layout[0]))
+        print("AICPU_SDK", layout[0])
+    compiler = first_file(
+        layout, "bin/bisheng", "ccec_compiler/bin/bisheng", "compiler/ccec_compiler/bin/bisheng", "compiler/bin/bisheng"
+    )
+    if compiler:
+        env["PATH"] = str(compiler.parent) + os.pathsep + env.get("PATH", "")
+    for name in ("ASC", "AICPU"):
+        print(f"AICPU_SDK {name}_DIR", packages.get(name, f"未定位 {name}Config.cmake，尝试 CMake 默认搜索。"))
+    return layout, [f"-D{name}_DIR={path}" for name, path in packages.items()]
+
+
+def build_with_bisheng(build, layout, env):
+    """CANN 9.1's documented standalone build when the CMake packages are unavailable."""
+    compiler = shutil.which("bisheng", path=env.get("PATH"))
+    header = first_file(
+        layout,
+        "include/ascendc/aicpu_api/aicpu_api.h",
+        "asc/include/aicpu_api/aicpu_api.h",
+        "include/aicpu_api/aicpu_api.h",
+    )
+    archive = first_file(layout, "lib64/device/lib64/libaicpu_api.a", "lib64/device/libaicpu_api.a")
+    acl = first_file(layout, "include/acl/acl.h")
+    missing = [
+        name
+        for name, path in (
+            ("bisheng", compiler),
+            ("aicpu_api.h", header),
+            ("libaicpu_api.a", archive),
+            ("acl/acl.h", acl),
+        )
+        if not path
+    ]
+    if missing:
+        print("AICPU_BUILD UNAVAILABLE 未找到 CANN 编译组件", ", ".join(missing))
+        return False
+    print("AICPU_BUILD BiSheng", compiler, header, archive, flush=True)
+    for cmd in (
+        [
+            compiler,
+            "-O2",
+            str(SOURCE / "missing.aicpu"),
+            f"--cce-aicpu-L{archive.parent}",
+            "--cce-aicpu-laicpu_api",
+            f"-I{header.parent}",
+            "-c",
+            "-o",
+            "missing.o",
+        ],
+        [compiler, "--npu-arch=dav-3510", f"-I{acl.parent.parent}", str(SOURCE / "main.asc"), "-c", "-o", "main.o"],
+        [compiler, "missing.o", "main.o", "-o", "probe"],
+    ):
+        rc, out = execute(cmd, 90, cwd=build, env=env)
+        if rc:
+            print("AICPU_BUILD BiSheng FAILED", rc, out[-MAX_MESSAGE:])
+            return False
+    return True
+
+
 def test_kernel(build, npu, numa, cpus):
     env = selection(npu, os.environ.get("ASCEND_RT_VISIBLE_DEVICES"))
     print(f"AICPU_CHECK physical_npu={npu} logical=0 NUMA={numa} CPU={cpus}", flush=True)
+    layout, options = kernel_toolchain(env)
     for cmd in (
-        ["cmake", "-S", str(SOURCE), "-B", str(build), "-DCMAKE_BUILD_TYPE=Release"],
+        ["cmake", "-S", str(SOURCE), "-B", str(build), "-DCMAKE_BUILD_TYPE=Release", *options],
         ["cmake", "--build", str(build), "-j2"],
     ):
         rc, out = execute(cmd, 90, cwd=build, env=env)
         if rc:
-            print("AICPU_BUILD UNAVAILABLE", rc, out[-MAX_MESSAGE:])
-            return False
+            print("AICPU_BUILD CMake FAILED", rc, out[-MAX_MESSAGE:])
+            if not build_with_bisheng(build, layout, env):
+                return False
+            break
     cmd = bound_command(build / "probe", numa, cpus)
     rc, out = execute(cmd, 45, cwd=build, env=env)
     markers = {s.strip() for s in out.splitlines() if s.startswith("AICPU_")}
     print(out[-MAX_MESSAGE:].strip())
     print("AICPU_EXIT", rc)
     return rc == 0 and {"AICPU_EAGER PASS", "AICPU_GRAPH PASS"} <= markers
+
+
+def show_boards(requested):
+    # Some 950 drivers lack aclrtDeviceGetPCIBusId. Query board IDs without
+    # "-c 0" first, as in the original benchmark hardware snapshot.
+    rc, listing = execute(["npu-smi", "info", "-l"], 10)
+    devices = set(requested)
+    if not rc:
+        for line in listing.splitlines():
+            key, _, value = line.partition(":")
+            if key.strip().lower() == "npu id" and value.strip().isdecimal():
+                devices.add(int(value.strip()))
+    for device in sorted(devices):
+        for extra in ([], ["-c", "0"]):
+            rc, board = execute(["npu-smi", "info", "-t", "board", "-i", str(device), *extra], 10)
+            addresses = set(PCI_ADDRESS.findall(board)) if not rc else set()
+            if addresses:
+                break
+        if not addresses:
+            print(f"NPU {device} BOARD_UNAVAILABLE", board[-240:])
+        for address in sorted(addresses):
+            print(f"NPU {device} board", address)
+            show_path(address)
 
 
 def main():
@@ -270,7 +459,7 @@ def main():
         selection(args.npu, os.environ.get("ASCEND_RT_VISIBLE_DEVICES"), args.peer)
     except ValueError as exc:
         parser.error(str(exc))
-    print("优化二 · 核对历史时延及当前链路。950 功能验证只检查跨流传递与图重放，不测模型性能。")
+    print("优化二 · 核对原计时和链路。950 功能验证 · 固定 24 槽、BS2 形状的两轮调度及图重放，不测模型性能。")
     report(args.results, args.npu)
     inspect = [
         sys.executable,
@@ -287,10 +476,8 @@ def main():
     print(out.strip())
     if rc:
         print("ACL_INVENTORY UNAVAILABLE", rc)
-    rc, board = execute(["npu-smi", "info", "-i", str(args.npu), "-c", "0", "-t", "board"], 10)
-    for address in sorted(set(PCI_ADDRESS.findall(board))) if not rc else []:
-        print("npu-smi board", args.npu, "chip 0", address)
-        show_path(address if address.count(":") == 2 else "0000:" + address)
+    physical = {int(word[9:]) for word in out.split() if word.startswith("physical=") and word[9:].isdecimal()}
+    show_boards(physical | {d for d in (args.npu, args.peer) if d is not None})
     if args.peer is None:
         print("CCU_LINKS SKIP 未指定第二张卡，仅查询可见设备拓扑和库符号。")
     try:

@@ -47,6 +47,7 @@ __global__ __aicpu__ uint32_t classify_routes(void *args)
         out->packed[position] = route;
         out->position[route] = position;
     }
+    if (!capacity::makePlan(routes->capacityInput, out->capacityPlan)) return 1;
     out->generation = routes->generation;
     return 0;
 }

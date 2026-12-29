@@ -2,6 +2,7 @@
 #pragma once
 
 #include <stdint.h>
+#include "capacity_plan.h"
 
 constexpr uint32_t kRows = 3;
 constexpr uint32_t kTopK = 6;
@@ -20,6 +21,7 @@ struct Routes {
   uint32_t resident;  // Bit e indicates that expert e is resident.
   uint32_t ids[kRows][kTopK];
   Assignment frozen[kExperts];  // Includes slots reserved for incoming weights.
+  capacity::Input capacityInput;
 };
 
 struct Decision {
@@ -29,6 +31,7 @@ struct Decision {
   uint32_t offsets[kStages + 1];  // Half-open ranges into packed[].
   uint32_t packed[kRoutes];       // Original row * kTopK + rank in stable slot order.
   uint32_t position[kRoutes];     // Inverse permutation for restoring each route.
+  capacity::Plan capacityPlan;
 };
 
 // The launch argument is captured once. Both addresses stay fixed across replays.

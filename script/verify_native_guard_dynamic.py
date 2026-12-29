@@ -14,7 +14,9 @@ from statistics import fmean, median
 
 from audit_native_window import TIMING, TOKENS, requests, service_log, settings, snapshot
 from guard_ranking import budget_summary, summary
+from moe_decode_links import DecodeLinks
 from moe_host_affinity import resolve_host_cpus
+from moe_numa_exec import launch_prefix
 from native_group_recovery import read_status
 from run_native_overlap_suite import GUARD_DYNAMIC_STUDY, ROOT
 
@@ -165,6 +167,7 @@ def run(args):
         print(compare(results, max_tpot=args.max_tpot))
         return
     root = args.output_root.resolve()
+    print("优化二 · 常规链路下复核动态第二名，固定和动态正反顺序各一次，不采 profile。", flush=True)
     cpus = resolve_host_cpus(args.host_cpus)
     if cpus is None:
         raise ValueError("two worker cores required")
@@ -193,8 +196,7 @@ def run(args):
         with (root / f"{label}_hardware.txt").open("a", encoding="utf-8") as f:
             f.write(info.getvalue())
         cmd = [
-            "numactl",
-            f"--membind={args.numa}",
+            *launch_prefix(args.numa),
             sys.executable,
             "-u",
             "-B",
@@ -215,7 +217,15 @@ def run(args):
         ]
         if order[0] == DYNAMIC:
             cmd.append("--guard-reverse")
-        subprocess.run(cmd, cwd=ROOT, check=True)
+        with DecodeLinks(info.getvalue() if args.track_link else "") as links:
+            subprocess.run(cmd, cwd=ROOT, check=True)
+        if args.track_link:
+            for name in order:
+                timing = directory / f"token{TOKENS}" / name / TIMING
+                measured = links.report(timing)
+                print(measured, flush=True)
+                with (root / f"{label}_hardware.txt").open("a", encoding="utf-8") as f:
+                    print(measured, file=f)
         for name in order:
             r = load_group(directory, name, require_audit=True)
             if (r.config["npu"], r.config["cpus"], r.config["allocator"]) != (args.npu, cpus, plan["allocator"]):
@@ -239,6 +249,9 @@ def main():
     parser.add_argument("--host-cpus", default="auto")
     parser.add_argument("--port", type=int, default=8176)
     parser.add_argument("--timing-port", type=int, default=18176)
+    parser.add_argument(
+        "--track-link", action="store_true", help="sample PCIe sysfs once per second and report timed Decode windows"
+    )
     parser.add_argument("--max-tpot", type=float, help="optional ms/token limit, stop after an out-of-range round")
     args = parser.parse_args()
     if not args.read and (args.npu is None or args.numa is None or min(args.npu, args.numa) < 0):
