@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "aicpu_api.h"
+#include "routing.h"
+
+__global__ __aicpu__ uint32_t classify_routes(void *args)
+{
+    const auto *params = static_cast<const KernelArgs *>(args);
+    const auto *routes = static_cast<const Routes *>(params->routes);
+    auto *out = static_cast<Decision *>(params->decision);
+    for (auto &stage : out->counts) {
+        for (auto &count : stage) count = 0;
+    }
+    for (uint32_t row = 0; row < kRows; ++row) {
+        uint32_t missing = 0;
+        for (uint32_t rank = 0; rank < kTopK; ++rank) {
+            const uint32_t expert = routes->ids[row][rank];
+            if (expert >= kExperts) {
+                return 1;
+            }
+            const auto &target = routes->frozen[expert];
+            if (target.stage >= kStages || target.slot >= kSlots) {
+                return 1;
+            }
+            ++out->counts[target.stage][target.slot];
+            if ((routes->resident & (1U << expert)) == 0) {
+                missing |= 1U << rank;
+            }
+        }
+        out->missing[row] = missing;
+    }
+
+    // Stable counting sort. An empty stage has equal start and end offsets.
+    uint32_t next[kStages][kSlots];
+    uint32_t offset = 0;
+    for (uint32_t stage = 0; stage < kStages; ++stage) {
+        out->offsets[stage] = offset;
+        for (uint32_t slot = 0; slot < kSlots; ++slot) {
+            next[stage][slot] = offset;
+            offset += out->counts[stage][slot];
+        }
+    }
+    out->offsets[kStages] = offset;
+    for (uint32_t route = 0; route < kRoutes; ++route) {
+        const uint32_t expert = routes->ids[route / kTopK][route % kTopK];
+        const auto &target = routes->frozen[expert];
+        const uint32_t position = next[target.stage][target.slot]++;
+        out->packed[position] = route;
+        out->position[route] = position;
+    }
+    out->generation = routes->generation;
+    return 0;
+}
