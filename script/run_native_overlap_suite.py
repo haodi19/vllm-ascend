@@ -473,6 +473,7 @@ def main():
     experiments.add_argument("--guard-width-study", action="store_true", help="Two vs four soft guards with margins")
     experiments.add_argument("--guard-budget-study", action="store_true", help="Audit the second prefetch slot")
     experiments.add_argument("--guard-dynamic-study", action="store_true", help="Fixed vs margin-gated second slot")
+    parser.add_argument("--guard-reverse", action="store_true", help="Run the dynamic Guard study in reverse order")
     parser.add_argument("--output-root", type=Path, required=True)
     parser.add_argument("--retest", action="store_true", help="Timing and output checks only, without profile")
     parser.add_argument("--port", type=int, default=8156)
@@ -481,11 +482,15 @@ def main():
     parser.add_argument("--expert-host-allocator", choices=("torch", "acl_legacy"), default="torch")
     parser.add_argument("--test-script", type=Path, default=ROOT / "script/test_graph2.sh")
     args = parser.parse_args()
+    if args.guard_reverse and not args.guard_dynamic_study:
+        parser.error("--guard-reverse requires --guard-dynamic-study")
     guard_mode = None
     if args.guard_budget_study:
         guard_mode, args.variant = "guard-budget-v1", [f"parallel2_{MARGIN_TRIAL}"]
     elif args.guard_dynamic_study:
         guard_mode, args.variant = "guard-dynamic-v1", list(GUARD_DYNAMIC_STUDY)
+        if args.guard_reverse:
+            args.variant.reverse()
     elif args.guard_width_study:
         guard_mode, args.variant = "guard-width-v1", list(GUARD_WIDTH_STUDY)
     elif args.guard_study:
