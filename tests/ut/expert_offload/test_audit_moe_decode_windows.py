@@ -39,6 +39,16 @@ def device_window():
     return view, device
 
 
+def sample_window():
+    return [
+        audit.Signal(110, 120, "rejection_greedy_sample_triton", ("9", "4")),
+        audit.Signal(121, 123, "aclnnGather_GatherElements_GatherElements", ("9", "5")),
+        audit.Signal(123, 125, "aclnnSWhere_SelectV2AiCore_SelectV2", ("9", "5")),
+        audit.Signal(155, 160, "ArgMax", ("9", "6")),
+        audit.Signal(173, 180, "arg_max", ("9", "6")),
+    ]
+
+
 class TestDecode(unittest.TestCase):
     def test_interleaving_and_tail(self):
         records = visits()
@@ -77,19 +87,50 @@ class TestDecode(unittest.TestCase):
         head = dict(copies=[(t, t + 10, None) for t in range(200, 280, 10)], dm={4, 5}, rows=3)
         trace = [{}] * 42 + [v, head]
         device.copies = [(145, 149), (147, 154)]
-        device.signals = [(110, 120, "rejection_greedy_sample_triton"), (155, 160, "ArgMax"), (173, 180, "arg_max")]
+        device.signals = sample_window()
         rows, _, _ = audit.edge_rows(trace, device)
-        self.assertEqual((rows[0]["quiet"], rows[0]["once"], rows[0]["added"]), (71, 20, 51))
-        device.signals.append((111, 112, "ArgMax"))
-        device.signals.append((125, 126, "ArgMax"))
+        self.assertEqual((rows[0]["quiet"], rows[0]["once"], rows[0]["added"]), (71, 20, 46))
+        self.assertEqual(rows[0]["draft_gain"], 0)
+        device.signals.append(audit.Signal(111, 112, "ArgMax", ("9", "6")))
+        device.signals.append(audit.Signal(125, 126, "ArgMax", ("9", "6")))
         self.assertNotIn("once", audit.edge_rows(trace, device)[0][0])
-        device.signals.append((123, 124, "rejection_greedy_sample_triton"))
+        device.signals.append(audit.Signal(123, 124, "rejection_greedy_sample_triton", ("9", "4")))
         self.assertNotIn("quiet", audit.edge_rows(trace, device)[0][0])
 
     def test_release_capacity(self):
         head = dict(copies=[(i, i + 1, None) for i in range(4 * 14)], rows=3)
-        signals = [(98, 99, "argmax"), (99, 100, "argmax")]
-        self.assertEqual(audit.draft_limits(signals, 0, 100, head, audit.Activity([])), dict(once=0, incremental=25))
+        self.assertEqual(
+            audit.draft_limits((0, 99, 100), 100, head, audit.Activity([])),
+            dict(once=0, seed=24, incremental=25, added=25, draft_gain=1),
+        )
+
+    def test_ascend_draft_kernel_pairs(self):
+        arg = "aclnnArgMax_ArgMaxV2AiCore_ArgMaxV2"
+        cast = "aclnnArgMax_CastAiCore_Cast"
+        for sequence in ((arg, cast, arg, cast), (cast, arg, cast, arg)):
+            device = audit.Device()
+            device.signals = sample_window()[:3]
+            for i, name in enumerate(sequence):
+                device.observe(("9", "6"), name, dict(ts=140 + 10 * i, dur=4))
+            device.observe(("9", "7"), "MoeGatingTopKHash", dict(ts=180, dur=4))
+            device.observe(("9", "6"), arg, dict(ts=190, dur=4))
+            anchors, _, order = audit.draft_anchors(device.signals, 120, 200, 3)
+            self.assertEqual(anchors, (125, 154, 174))
+            self.assertEqual(order.count("C@6"), 2)
+
+    def test_ambiguous_drafts_are_not_inferred(self):
+        events = sample_window()
+        for bad in (
+            events[:-1],
+            events[2:],
+            events + [events[-1]],
+            events[:-1] + [events[-1]._replace(track=("9", "8"))],
+            events[:-1] + [events[-1]._replace(start=159)],
+            events[:-1] + [events[-1]._replace(name="aclnnArgMax_CastAiCore_Cast")],
+            [*events[:-1], events[-1]._replace(name="MoeGatingTopKHash"), events[-1]],
+        ):
+            self.assertIsNone(audit.draft_anchors(bad, 120, 200, 3)[0])
+        self.assertIsNone(audit.draft_anchors(events, 120, 200, 2)[0])
 
     def test_read_calibrated_trace_end_to_end(self):
         with TemporaryDirectory() as temp:

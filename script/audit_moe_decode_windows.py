@@ -8,6 +8,7 @@ from collections import Counter
 from decimal import Decimal
 from pathlib import Path
 from statistics import fmean, median
+from typing import NamedTuple
 
 from analyze_native_hit_overlap import HitTimeline
 from analyze_native_pair_process import DYNAMIC_GUARD_TRIAL, GUARD_TRIAL, MARGIN_TRIAL, NEXT_EVENT_TRIAL, TAIL2_TRIAL
@@ -91,6 +92,30 @@ def decode_visits(records, batches):
     return visits
 
 
+class Signal(NamedTuple):
+    start: Decimal
+    end: Decimal
+    name: str
+    track: tuple[str, str]
+
+    @property
+    def kind(self):
+        name = self.name.lower().replace("_", "")
+        if "argmax" in name:
+            if "cast" in name:
+                return "C"
+            if name in {"argmax", "argmaxv2"} or name.endswith("aicoreargmaxv2"):
+                return "A"
+            return "?"
+        if "gatherelements" in name:
+            return "G"
+        if "selectv2" in name and "cast" not in name:
+            return "S"
+        if "moegatingtopkhash" in name:
+            return "H"
+        return ""
+
+
 class Device:
     def __init__(self):
         self.timeline = HitTimeline(prefix=True)
@@ -103,7 +128,7 @@ class Device:
         if "memcpy" in lower:
             self.copies.append(interval(event))
         elif any(tag in lower for tag in ("argmax", "reject", "gather", "where", "selectv2", "topk")):
-            self.signals.append((*interval(event), name))
+            self.signals.append(Signal(*interval(event), name, track))
 
     def stages(self):
         result = []
@@ -175,20 +200,49 @@ def retirement_report(visits):
     print("假设原搬运、计算顺序和时长不变。缺少真实释放通知，不能据此直接覆盖权重。")
 
 
-def draft_limits(window, start, stop, head, transfers):
-    """Optimistic service under three candidate releases. No row IDs are inferred."""
-    argmax = [(a, b) for a, b, name in window if "argmax" in name.lower().replace("_", "") and start <= a < b <= stop]
-    if head["rows"] != MAX_ROWS or len(argmax) != 2 or argmax[0][1] > argmax[1][0]:
-        return {}
+def draft_anchors(window, start, stop, row_count):
+    """Require two real selection kernels; count their cast kernels separately."""
+    events = [e for e in window if start <= e.start < e.end <= stop and e.kind]
+    order = " ".join(f"{e.kind}@{e.track[1]}" for e in events)
+    limit = min((e.start for e in events if e.kind == "H"), default=stop)
+    candidates = [e for e in events if e.kind in {"A", "C", "?"} and e.start < limit]
+    layout = "".join(e.kind for e in candidates)
+    if row_count != MAX_ROWS:
+        return None, "非三行", order
+    if layout not in {"AA", "ACAC", "CACA"}:
+        return None, f"主核或转型数量及顺序不符({layout or '-'})", order
+    if len({e.track for e in candidates}) != 1:
+        return None, "草稿候选跨流", order
+    if candidates[-1].end > limit or any(x.end > y.start for x, y in zip(candidates, candidates[1:])):
+        return None, "候选时间重叠", order
+    # A cast can consume or prepare an ArgMax tensor. Only use a uniform
+    # repeated sequence, taking the end of each complete group as its anchor.
+    first, second = candidates[len(candidates) // 2 - 1].end, candidates[-1].end
+    prep = [e for e in events if e.kind in {"G", "S"} and e.start < candidates[0].start]
+    selects = [
+        s
+        for s in prep
+        if s.kind == "S"
+        and s.end <= candidates[0].start
+        and any(g.kind == "G" and g.track == s.track and g.end <= s.start for g in prep)
+    ]
+    if len(selects) != 1:
+        return None, "无唯一 GatherElements→SelectV2", order
+    return (selects[0].end, first, second), "已识别候选", order
+
+
+def draft_limits(anchors, stop, head, transfers):
+    """Service with three candidate releases and the original fixed misses."""
     # Even if every known row contained six distinct misses, it could not
     # bring more than its service budget forward before the next release.
     spans = [sum(b - a for a, b, _ in head["copies"][i : i + PARTS]) for i in range(0, len(head["copies"]), PARTS)]
     spans.sort(reverse=True)
-    free = [stop - t - transfers.duration(t, stop) for t in (start, argmax[0][1], argmax[1][1])]
-    return dict(
-        once=min(sum(spans), free[-1]),
-        incremental=min(sum(spans), *(sum(spans[: i * FANOUT]) + t for i, t in enumerate(free))),
-    )
+    free = [stop - t - transfers.duration(t, stop) for t in anchors]
+    once = min(sum(spans), free[-1])
+    # Control: submit only the confirmed row early, both drafts together later.
+    seed = min(sum(spans), free[0], sum(spans[:FANOUT]) + free[-1])
+    incremental = min(sum(spans), *(sum(spans[: i * FANOUT]) + t for i, t in enumerate(free)))
+    return dict(once=once, seed=seed, incremental=incremental, added=incremental - once, draft_gain=incremental - seed)
 
 
 def edge_rows(visits, device):
@@ -218,19 +272,23 @@ def edge_rows(visits, device):
                 raise ValueError("last GMM outside step edge")
             row["post_gmm"] = min(right - lower, busy)
             window = signals[bisect_left(starts, lower) : bisect_left(starts, right)]
-            counts = Counter(name for _, b, name in window if b <= right)
+            counts = Counter(e.name for e in window if e.end <= right)
             inventory.update(counts.keys())
             rejects = [
-                b for _, b, name in window if "rejectiongreedysample" in name.lower().replace("_", "") and b <= right
+                e.end for e in window if "rejectiongreedysample" in e.name.lower().replace("_", "") and e.end <= right
             ]
             if len(rejects) == 1:
                 # Upper estimate only. The final gather/where may run later.
                 after = right - rejects[0]
                 row["post_sample"] = min(after, busy)
                 row["quiet"] = min(after - transfers.duration(rejects[0], right), busy)
-                row.update(draft_limits(window, rejects[0], right, head, transfers))
-                if "once" in row:
-                    row["added"] = row["incremental"] - row["once"]
+                anchors, row["reason"], row["order"] = draft_anchors(window, rejects[0], right, head["rows"])
+                if anchors is not None:
+                    row.update(draft_limits(anchors, right, head, transfers))
+            else:
+                row["reason"] = "拒绝采样候选不唯一"
+        else:
+            row["reason"] = "缺末层计算锚点"
         result.append(row)
     return result, inventory, excluded
 
@@ -252,9 +310,11 @@ def step_report(visits, device):
         ("post_gmm", "以末层第二轮 W2 结束为起点"),
         ("post_sample", "以唯一贪心拒绝采样候选结束为起点"),
         ("quiet", "再扣所有可见 MEMCPY"),
-        ("once", "两笔 ArgMax 候选均完成后"),
+        ("once", "等两行草稿均完成"),
+        ("seed", "只提前第一行，草稿等齐"),
         ("incremental", "按3行逐步释放的乐观当量"),
-        ("added", "逐行比等齐多出的当量"),
+        ("added", "逐行−全部等齐"),
+        ("draft_gain", "逐行−只提前第一行"),
     ):
         values = [row[k] for row in edges if k in row]
         if values:
@@ -262,14 +322,19 @@ def step_report(visits, device):
         else:
             print(f"{label} | 未识别")
     print("采样候选及其他算子出现的边界数", names.most_common(12))
+    print("候选判定", dict(Counter(row["reason"] for row in edges)))
+    print("拒绝采样后 G=GatherElements S=SelectV2 A=ArgMax主核 C=ArgMax转型 H=哈希路由 ?=未知ArgMax，@后为流号")
+    for order, count in Counter(row["order"] for row in edges if "order" in row).most_common(6):
+        print("STEP_ORDER", count, order or "无候选")
     print(
-        "从第四行起逐边界以第0层搬运占用封顶，各行不可相加。采样候选不等于输入或草稿 ID 已就绪。"
-        "最后三行仅限3行且存在唯一拒绝采样后恰两笔不重叠 ArgMax 的窗口，排除其他可见拷贝。"
-        "假设依次得到3行 ID，每行最多增加6个缺失专家，允许拆分，未扣提交和依赖开销。"
+        "第4行起按第0层搬运量封顶，各行不可相加。末5行仅用同一批三行窗口。"
+        "以 G→S 的 S 结束和同流两组 A（含配套 C）结束为锚点，不能证明 ID 就绪或请求继续。"
+        "固定原缺失集合，每行最多6名，扣其他可见拷贝，可拆分。差值是两种乐观排程的差，"
+        "未模拟写回、缓存替换、依赖及提交，不代表可实现的收益。"
     )
 
 
-def audit(folder):
+def audit(folder, *, step_only=False):
     timing = json.loads((folder / "native/timing_result.json").read_text(encoding="utf-8"))
     if folder.name != "parallel2_" + timing["parallel_trial"] or timing["parallel_trial"] not in TRIALS:
         raise ValueError("wrong group or unsupported protocol")
@@ -279,11 +344,13 @@ def audit(folder):
     _, info = read_model_rows(folder, by_call=batches, observe_device=device.observe, evidence=evidence)
     visits = decode_visits(evidence, batches)
     map_stages(visits, device.stages())
-    if not any("slack_us" in row for row in visits):
+    if not step_only and not any("slack_us" in row for row in visits):
         raise ValueError("no unique Tail2 match with at least three demand loads")
     print(*info, sep="\n")
     print(f"HOST_VISITS {len(visits)}，每轮层序0..42，末轮允许截断。")
     step_report(visits, device)
+    if step_only:
+        return
     retirement_report(visits)
     print(*screen([v for v in visits if v["layer"]]), sep="\n")
 
@@ -302,11 +369,12 @@ def cases(root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", nargs="?", type=Path, default=ROOT)
+    parser.add_argument("--step-only", action="store_true", help="只输出跨轮次分析")
     args = parser.parse_args()
     print("只读一份真实 token128 的对齐采集，优先固定 Guard+margin。无模型、不访问 NPU、不写文件。")
     for folder in cases(args.root):
         try:
-            audit(folder)
+            audit(folder, step_only=args.step_only)
         except ERRORS as exc:
             print("SKIP", folder, str(exc))
             continue
