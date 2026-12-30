@@ -80,6 +80,24 @@ class TestMtpRows(unittest.TestCase):
                 runner.worker_cpus("auto", 1, self.base)
             self.assertEqual(runner.worker_cpus("0,1", 0, self.base), "0,1")
 
+    def test_tail_screen_launch_and_readback(self):
+        module = SimpleNamespace(analyze=self.analyze)
+        with (
+            patch.object(runner, "worker_cpus", return_value="7,6"),
+            patch.dict(sys.modules, {"analyze_native_tail_screen": module}),
+            patch.object(runner, "ROOT", self.base),
+        ):
+            self.assertEqual(runner.main(["--npu", "1", "--numa", "0", "--tail-screen"]), 0)
+            root = self.base / "bench_results/native_tail_screen_01"
+            flags = self.launch.call_args.args[0]
+            self.assertIn("--skip-profile", flags)
+            self.assertIn("--guard-audit", flags)
+            self.assertEqual(flags[-2:], ["--mtp-row-audit", "--tail-screen"])
+            self.analyze.assert_called_once_with(root / "token128" / runner.GROUP / "native")
+            self.assertEqual(runner.main(["--tail-screen", "--read", str(root)]), 0)
+            self.launch.assert_called_once()
+            self.assertEqual(self.analyze.call_count, 2)
+
     def test_existing_root_and_automatic_numbering(self):
         with patch.object(runner, "ROOT", self.base):
             first = runner.new_root(None)

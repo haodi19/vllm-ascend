@@ -16,7 +16,7 @@ MAX_STEPS = 128 + 4  # allow outstanding async work at the end of the request
 class MtpRowAudit:
     """Join native callback counts and actual verifier labels; never log raw token IDs."""
 
-    def __init__(self, directory):
+    def __init__(self, directory, *, gates=None):
         self.directory = Path(directory)
         shape = (MAX_STEPS * LAYERS + 1, RECORD_WORDS)
         with (self.directory / "demand_rows.bin").open("x+b") as stream:
@@ -24,6 +24,11 @@ class MtpRowAudit:
             self.arena = np.memmap(stream, mode="r+", dtype=np.uint64, shape=shape)
         self.pending = []
         self.steps = 0
+        self.tail_screen = None
+        if (self.directory / "mtp_rows.enabled").is_file() and (self.directory / "tail_screen.enabled").is_file():
+            from vllm_ascend.expert_offload.tail_capture import TailCapture
+
+            self.tail_screen = TailCapture(self.directory, gates)
 
     def draft(self, logits, ids):
         if self.arena[0, 0] != 1 or len(self.pending) >= 2:
@@ -68,6 +73,8 @@ class MtpRowAudit:
         if n == 2 and drafts == [token for token, _ in pending] and all(g is not None for _, g in pending):
             gaps = [gap for _, gap in pending]
         item = dict(step=self.steps, end=cursor, drafts=n, accepted=accept if ok else None, gaps=gaps)
+        if self.tail_screen is not None:
+            self.tail_screen.snapshot(self.arena, item)
         with (self.directory / "route_steps.jsonl").open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(item, allow_nan=False) + "\n")
         self.steps += 1

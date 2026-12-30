@@ -373,6 +373,10 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
                     before_wait_tail=prepare,
                     after_wait=publish,
                 )
+                audit = getattr(getattr(mgr, "_native_update", None), "route_audit", None)
+                screen = getattr(audit, "tail_screen", None)
+                if screen is not None:
+                    compute = partial(compute, record_experts=partial(screen.experts, mgr.moe_layers.index(layer)))
             final_hidden_states = compute(
                 fused_experts_input=build_fused_experts_input(
                     hidden_states=x,

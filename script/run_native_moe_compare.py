@@ -796,6 +796,7 @@ def main():
     parser.add_argument("--library", type=Path, help="existing handshake library, required with --skip-build")
     parser.add_argument("--guard-audit", action="store_true", help="Compare rankings on a separate untimed request")
     parser.add_argument("--mtp-row-audit", action="store_true", help="Audit MTP row ownership during Guard audit")
+    parser.add_argument("--tail-screen", action="store_true", help="Record candidate projections in the MTP audit")
     parser.add_argument("--skip-profile", action="store_true", help="Timing only; omit the diagnostic capture phase")
     parser.add_argument(
         "--profile-only", action="store_true", help="Warm up and capture once per service; no timing run"
@@ -850,6 +851,8 @@ def main():
         args.skip_profile and args.case == "native" and args.parallel_trial in (GUARD_TRIAL, *MARGIN_TRIALS)
     ):
         parser.error("--guard-audit requires --skip-profile and one parallel guard or margin trial")
+    if args.tail_screen and not args.mtp_row_audit:
+        parser.error("--tail-screen requires --mtp-row-audit")
     if args.mtp_row_audit and not (args.guard_audit and args.parallel_trial == MARGIN_TRIAL and args.max_tokens == 128):
         parser.error("--mtp-row-audit requires the fixed margin Guard audit at 128 output tokens")
     same_service_profile = not args.skip_profile
@@ -1067,6 +1070,8 @@ def main():
             artifacts = case_directory(root, case)
             if args.mtp_row_audit:
                 (artifacts / "mtp_rows.enabled").touch(exist_ok=False)
+                if args.tail_screen:
+                    (artifacts / "tail_screen.enabled").touch(exist_ok=False)
             if same_service_profile:
                 directory = root / "profile" / case
                 directory.mkdir(parents=True)

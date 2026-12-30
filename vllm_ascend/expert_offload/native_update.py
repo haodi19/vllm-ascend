@@ -399,7 +399,7 @@ class NativeUpdateRuntime:
         if audit_dir and (Path(audit_dir) / "mtp_rows.enabled").is_file():
             from vllm_ascend.expert_offload.mtp_row_audit import MtpRowAudit
 
-            self.route_audit = MtpRowAudit(audit_dir)
+            self.route_audit = MtpRowAudit(audit_dir, gates=getattr(manager, "_gate_weights_npu", None))
         self.reported_guard_ranking = False
         self.completed_fastpath = getattr(manager.offload_config, "native_parallel_completed_fastpath", False)
         if self.completed_fastpath and not hasattr(

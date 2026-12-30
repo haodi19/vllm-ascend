@@ -242,7 +242,14 @@ class AllGatherCommImpl(MoECommMethod):
     """
 
     def fused_experts_hit_first(
-        self, *, fused_experts_input, update, after_wait=None, prepare_merge=False, before_wait_tail=None
+        self,
+        *,
+        fused_experts_input,
+        update,
+        after_wait=None,
+        prepare_merge=False,
+        before_wait_tail=None,
+        record_experts=None,
     ):
         inputs = fused_experts_input
         slots = inputs.routing.num_local_experts
@@ -283,6 +290,9 @@ class AllGatherCommImpl(MoECommMethod):
         )
         if prepare_merge:
             logger.info_once("[MOE-NATIVE] HIT_MERGE_CAPTURED")
+        if record_experts is not None:
+            # Original per-route order, after the two dispatches and before weighted reduction.
+            record_experts(inputs.topk_ids, inputs.topk_weights, ordered)
         before_combine_evt = torch.npu.current_stream().record_event()
         routed_out = self.token_dispatcher.token_combine(hidden_states=ordered, combine_metadata=metadata)
         logger.info_once("[MOE-NATIVE] HIT_OVERLAP_CAPTURED")

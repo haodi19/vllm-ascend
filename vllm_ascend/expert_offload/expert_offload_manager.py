@@ -3944,6 +3944,10 @@ class ExpertOffloadManager:
             topk_weights_h.copy_(topk_weights.to(dtype=torch.float32),
                                  non_blocking=_EXTRA_CTX.capturing)
         log2phy_h = self._prefetch_log2phy_h
+        screen = getattr(getattr(native, "route_audit", None), "tail_screen", None)
+        if screen is not None and _EXTRA_CTX.capturing:
+            # Same stream as the baseline D2H, before the prefetch worker can change ownership.
+            screen.prediction(layer_idx, topk_ids, topk_weights, next_layer.log2phy)
         log2phy_h.copy_(next_layer.log2phy, non_blocking=_EXTRA_CTX.capturing)
         # (multi-card): mirror the active-token mask for the rows we predicted from
         mc2_mask_h = None

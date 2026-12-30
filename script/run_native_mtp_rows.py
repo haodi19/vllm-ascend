@@ -14,6 +14,10 @@ from run_native_overlap_suite import GUARD_DYNAMIC_STUDY, ROOT, command
 
 GROUP = GUARD_DYNAMIC_STUDY[0]
 SCOPE = "真实模型路由筛选。5 次预热、2 次输出校验、1 次独立诊断，不采集 profile。诊断结果不代表正式性能收益。"
+TAIL_SCOPE = (
+    "验证下一层缓存能否指导本层末轮分组。固定 Tail2、Event、Guard 和分差排序。"
+    "5 次预热、2 次输出校验、1 次独立诊断，不采集 profile。图中含诊断拷贝，所有时延均不用于性能比较。"
+)
 
 
 def worker_cpus(value, node, sysfs=Path("/sys/devices/system/cpu")):
@@ -28,13 +32,14 @@ def worker_cpus(value, node, sysfs=Path("/sys/devices/system/cpu")):
     return ",".join(map(str, cpus))
 
 
-def new_root(output_root):
+def new_root(output_root, tail_screen=False):
     if output_root is not None:
         root = output_root.resolve()
         root.mkdir(parents=True, exist_ok=False)
         return root
+    prefix = "native_tail_screen" if tail_screen else "native_mtp_rows"
     for number in itertools.count(1):
-        root = ROOT / "bench_results" / f"native_mtp_rows_{number:02d}"
+        root = ROOT / "bench_results" / f"{prefix}_{number:02d}"
         try:
             root.mkdir(parents=True, exist_ok=False)
         except FileExistsError:
@@ -54,24 +59,31 @@ def build_command(args, group):
         retest=True,
         guard_budget_study=True,
     )
-    return [*launch_prefix(args.numa), *command(options, TOKENS, GROUP, group), "--mtp-row-audit"]
+    cmd = [*launch_prefix(args.numa), *command(options, TOKENS, GROUP, group), "--mtp-row-audit"]
+    if args.tail_screen:
+        cmd.append("--tail-screen")
+    return cmd
 
 
-def analyze_group(group):
-    from audit_native_mtp_rows import analyze
+def analyze_group(group, tail_screen=False):
+    if tail_screen:
+        from analyze_native_tail_screen import analyze
+    else:
+        from audit_native_mtp_rows import analyze
 
     return analyze(group / "native")
 
 
 def run(args):
+    scope = TAIL_SCOPE if args.tail_screen else SCOPE
     if args.read is not None:
         group = args.read.resolve() / f"token{TOKENS}" / GROUP
-        print(f"{SCOPE}\nREAD {group}")
-        print(analyze_group(group))
+        print(f"{scope}\nREAD {group}")
+        print(analyze_group(group, args.tail_screen))
         return 0
 
     args.host_cpus = worker_cpus(args.host_cpus, args.numa)
-    root = new_root(args.output_root)
+    root = new_root(args.output_root, args.tail_screen)
     group = root / f"token{TOKENS}" / GROUP
     log = root / "run.log"
     path = root / "summary.txt"
@@ -81,7 +93,7 @@ def run(args):
             print(text, flush=True)
             print(text, file=summary, flush=True)
 
-        report(SCOPE)
+        report(scope)
         report(f"SUMMARY_FILE={path}")
         report(f"NPU={args.npu} NUMA={args.numa} CPU={args.host_cpus} PORT={args.port} TIMING_PORT={args.timing_port}")
         report(f"GROUP={group}\nLOG={log}")
@@ -90,7 +102,7 @@ def run(args):
                 subprocess.run(
                     build_command(args, group), cwd=ROOT, stdout=stream, stderr=subprocess.STDOUT, check=True
                 )
-            report(analyze_group(group))
+            report(analyze_group(group, args.tail_screen))
         except Exception as exc:
             report(f"INCOMPLETE {exc}\nLOG={log}\nGROUP={group}")
             return 1
@@ -99,9 +111,10 @@ def run(args):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tail-screen", action="store_true", help="Screen tail choices with a separate model audit")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--read", type=Path, metavar="ROOT", help="only print analysis of a saved audit")
-    mode.add_argument("--output-root", type=Path, help="new directory, defaults to bench_results/native_mtp_rows_NN")
+    mode.add_argument("--output-root", type=Path, help="new directory, defaults to a numbered folder in bench_results")
     parser.add_argument("--npu", type=int)
     parser.add_argument("--numa", type=int)
     parser.add_argument("--host-cpus", default="auto", help="auto selects cores on --numa, or specify PLANNER,DEMAND")
