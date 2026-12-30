@@ -36,6 +36,7 @@ from analyze_native_pair_process import (
     HIT_TRIALS,
     LAYER_FENCES,
     LAYER_TRIALS,
+    MARGIN_TRIAL,
     MARGIN_TRIALS,
     MERGE_TRIALS,
     MULTI_HIT_TRIALS,
@@ -97,6 +98,23 @@ PARALLEL_TRIAL_MODES = (
 )
 # One input token plus up to two MTP candidates in the test_graph2 decode graph.
 PREDICTION_ROWS = 3
+
+
+@contextlib.contextmanager
+def route_capture(directory, enabled):
+    if not enabled:
+        yield
+        return
+    with (directory / "demand_rows.bin").open("r+b", buffering=0) as stream:
+        if stream.read(24) != bytes(24):
+            raise ValueError("route audit must start with fresh counters")
+        stream.seek(0)
+        stream.write((1).to_bytes(8, sys.byteorder))
+        try:
+            yield
+        finally:
+            stream.seek(0)
+            stream.write(bytes(8))
 
 
 def wait_port_free(port, timeout=0):
@@ -184,6 +202,17 @@ def validate_native_components(library, args, step):
                 "tests/ut/expert_offload/test_native_parallel_demand.py",
                 "CompletedFastPath.test_second_slot_audit_preserves_real_mapping_and_replays_one_slot",
                 "CompletedFastPath.test_dynamic_second_slot_live_and_diagnostic",
+            ],
+        )
+    if getattr(args, "mtp_row_audit", False):
+        step(
+            "demand audit regression",
+            [
+                sys.executable,
+                "-B",
+                "tests/ut/expert_offload/test_native_parallel_demand.py",
+                "CompletedFastPath.test_demand_audit_captures_ordered_rows_and_actual_post_prefetch_mapping",
+                "CompletedFastPath.test_demand_audit_serial_and_parallel_share_arena",
             ],
         )
     step("original worker regression", [sys.executable, "-B", "tests/ut/expert_offload/test_worker_polling.py"])
@@ -766,6 +795,7 @@ def main():
     parser.add_argument("--skip-build", action="store_true")
     parser.add_argument("--library", type=Path, help="existing handshake library, required with --skip-build")
     parser.add_argument("--guard-audit", action="store_true", help="Compare rankings on a separate untimed request")
+    parser.add_argument("--mtp-row-audit", action="store_true", help="Audit MTP row ownership during Guard audit")
     parser.add_argument("--skip-profile", action="store_true", help="Timing only; omit the diagnostic capture phase")
     parser.add_argument(
         "--profile-only", action="store_true", help="Warm up and capture once per service; no timing run"
@@ -820,6 +850,8 @@ def main():
         args.skip_profile and args.case == "native" and args.parallel_trial in (GUARD_TRIAL, *MARGIN_TRIALS)
     ):
         parser.error("--guard-audit requires --skip-profile and one parallel guard or margin trial")
+    if args.mtp_row_audit and not (args.guard_audit and args.parallel_trial == MARGIN_TRIAL and args.max_tokens == 128):
+        parser.error("--mtp-row-audit requires the fixed margin Guard audit at 128 output tokens")
     same_service_profile = not args.skip_profile
     if args.profile_only_from and args.host_cpus != "none":
         parser.error("Profile continuation preserves saved CPU bindings; do not pass --host-cpus")
@@ -1033,6 +1065,8 @@ def main():
             check_host_memory(f"before timing/{case}", report)
             command = commands[case]
             artifacts = case_directory(root, case)
+            if args.mtp_row_audit:
+                (artifacts / "mtp_rows.enabled").touch(exist_ok=False)
             if same_service_profile:
                 directory = root / "profile" / case
                 directory.mkdir(parents=True)
@@ -1170,13 +1204,14 @@ def main():
                     report("RESULT " + json.dumps(result))
                     if args.guard_audit:
                         phase = "guard_audit"
-                        counts = audit_request(
-                            artifacts,
-                            lambda body=body: streaming_completion(
-                                opener, args.port, body, timeout=args.request_timeout
-                            ),
-                            outputs[0],
-                        )
+                        with route_capture(artifacts, args.mtp_row_audit):
+                            counts = audit_request(
+                                artifacts,
+                                lambda body=body: streaming_completion(
+                                    opener, args.port, body, timeout=args.request_timeout
+                                ),
+                                outputs[0],
+                            )
                         (artifacts / "guard_audit.json").write_text(json.dumps(counts), encoding="utf-8")
                         report("GUARD_AUDIT " + json.dumps(counts))
                     if same_service_profile:

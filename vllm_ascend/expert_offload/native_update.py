@@ -395,6 +395,11 @@ class NativeUpdateRuntime:
         self.guard_counts = (
             guard_counters(audit_dir, budget=self.guard_margin, dynamic=self.guard_dynamic) if audit_dir else None
         )
+        self.route_audit = None
+        if audit_dir and (Path(audit_dir) / "mtp_rows.enabled").is_file():
+            from vllm_ascend.expert_offload.mtp_row_audit import MtpRowAudit
+
+            self.route_audit = MtpRowAudit(audit_dir)
         self.reported_guard_ranking = False
         self.completed_fastpath = getattr(manager.offload_config, "native_parallel_completed_fastpath", False)
         if self.completed_fastpath and not hasattr(
@@ -764,6 +769,8 @@ class NativeUpdateRuntime:
             *extra,
         )
 
+        if not prefetch and getattr(self, "route_audit", None) is not None:
+            self.native.configure_demand_audit(task, self.route_audit.arena)
         if extra and (getattr(self, "guard_margin", False) or getattr(self, "guard_counts", None) is not None):
             dynamic = getattr(self, "guard_dynamic", False)
             if dynamic:

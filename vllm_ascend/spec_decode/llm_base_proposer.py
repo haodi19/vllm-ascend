@@ -1431,6 +1431,13 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
                     )
                 draft_token_ids = logits.argmax(dim=-1)
 
+        audit = getattr(self.runner, "_mtp_row_audit", None)
+        if audit is not None:
+            if get_ascend_config().enable_reduce_sample or self.num_speculative_tokens != 2 or self.parallel_drafting:
+                audit = None
+            else:
+                audit.draft(logits, draft_token_ids)
+
         # Early exit if there is only one draft token to be generated.
         if self.num_speculative_tokens == 1 or self.parallel_drafting:
             if self.method == "dspark":
@@ -1575,6 +1582,8 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
                     token_indices_to_sample = token_indices_to_sample[:num_indices]
                 draft_token_ids = logits.argmax(dim=-1)
 
+            if audit is not None:
+                audit.draft(logits, draft_token_ids)
             # TODO(wenlong): get more than one token for tree attention
             hidden_states = hidden_states[:batch_size]
             draft_token_ids_tensor[draft_index + 1] = draft_token_ids

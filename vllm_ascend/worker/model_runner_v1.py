@@ -2355,6 +2355,11 @@ class NPUModelRunner(GPUModelRunner):
         
         # Capture speculative-decoding acceptance for the end-of-run summary
         self._record_spec_decode_stats(spec_decode_metadata, valid_sampled_token_ids, invalid_req_indices)
+        audit = getattr(self, "_mtp_row_audit", None)
+        if audit is not None:
+            audit.verify(
+                spec_decode_metadata, sampler_output.sampled_token_ids, self.input_batch.vocab_size, invalid_req_indices
+            )
 
         with record_function_or_nullcontext("draft_token"):
             if self.speculative_config:
@@ -3988,6 +3993,8 @@ class NPUModelRunner(GPUModelRunner):
         """Post-weight-loading finalization for expert offload."""
         t_a = time.perf_counter()
         self.offload_manager._finalize_offload(self.model)
+        runtime = getattr(self.offload_manager, "_native_update", None)
+        self._mtp_row_audit = getattr(runtime, "route_audit", None)
         t_b = time.perf_counter()
         logger.info("offload finalize: %.1fs", t_b - t_a)
 

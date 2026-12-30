@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include <atomic>
 #include <cmath>
 #include <limits>
 #include <memory>
@@ -586,6 +587,72 @@ struct GuardRanking {
   }
 };
 
+// One arena is shared by the serialized demand callbacks of a diagnostic request.
+// The reader enables it between requests and reads it only after completion.
+// No Python objects, allocation or file operations are needed during replay.
+struct NativeDemandAudit {
+  static constexpr size_t kRows = 3, kColumns = 6, kSlots = 24;
+  static constexpr size_t kRoutes = 4, kMissing = kRoutes + kRows * kColumns;
+  static constexpr size_t kResident = kMissing + kRows * kColumns, kWords = kResident + kSlots;
+  enum Header { Enabled, Count, Error };
+  enum Failure : uint64_t { Overflow = 1, Invalid = 2 };
+  py::array owner;
+  volatile uint64_t* arena;
+  size_t capacity;
+  uint64_t pending = 0;
+
+  explicit NativeDemandAudit(py::array array) : owner(std::move(array)) {
+    if (owner.ndim() != 2 || owner.shape(0) < 2 || owner.shape(1) != kWords ||
+        !owner.dtype().is(py::dtype::of<uint64_t>()) || !owner.writeable() ||
+        !(owner.flags() & py::array::c_style) || reinterpret_cast<uintptr_t>(owner.data()) % alignof(uint64_t))
+      throw std::invalid_argument("invalid demand audit arena");
+    arena = static_cast<uint64_t*>(owner.mutable_data());
+    capacity = static_cast<size_t>(owner.shape(0)) - 1;
+  }
+
+  void stage(Id layer, Id experts, const std::vector<std::vector<Id>>& rows,
+             const std::vector<Id>& missing, const std::vector<Id>& resident) noexcept {
+    pending = 0;
+    if (arena[Enabled] != 1 || arena[Error]) return;
+    const uint64_t count = arena[Count];
+    if (count >= capacity) {
+      arena[Error] = Overflow;
+      return;
+    }
+    if (rows.empty() || rows.size() > kRows || rows.front().empty() || rows.front().size() > kColumns ||
+        missing.size() > kRows * kColumns || resident.size() > kSlots) {
+      arena[Error] = Invalid;
+      return;
+    }
+    auto* record = arena + (count + 1) * kWords;
+    std::fill_n(record, kWords, std::numeric_limits<uint64_t>::max());
+    record[0] = layer;
+    record[1] = rows.size();
+    record[2] = rows.front().size();
+    record[3] = missing.size();
+    size_t index = kRoutes;
+    for (const auto& row : rows) {
+      for (Id id : row) {
+        if (id < 0 || id >= experts) {
+          arena[Error] = Invalid;
+          return;
+        }
+        record[index++] = id;
+      }
+    }
+    std::copy(missing.begin(), missing.end(), record + kMissing);
+    std::copy(resident.begin(), resident.end(), record + kResident);
+    pending = count + 1;
+  }
+
+  void publish() noexcept {
+    if (!pending) return;
+    std::atomic_thread_fence(std::memory_order_release);
+    arena[Count] = pending;
+    pending = 0;
+  }
+};
+
 class NativeUpdate {
  public:
   MoeNativeTask task;
@@ -598,6 +665,7 @@ class NativeUpdate {
   std::unique_ptr<NativeArray> scores;
   Id layer, cap;
   std::shared_ptr<GuardRanking> ranking;
+  std::unique_ptr<NativeDemandAudit> demand_audit;
   Id guard_columns = 0;  // Additional low-ranked IDs are never load candidates.
   bool prefetch;
   std::shared_ptr<NativeParallelState> parallel;
@@ -1094,6 +1162,9 @@ class NativeUpdate {
     if (prefetch && ranking && ranking->audit) ranking->evicted = victims;
     std::vector<std::pair<Id, Id>> loads;
     for (size_t i = 0; i < missing.size(); ++i) loads.emplace_back(original[victims[i]], missing[i]);
+    // Both resident sources are post-prefetch, pre-demand. A failed in-flight
+    // capacity check returns before this point and its retry records only once.
+    if (demand_audit) demand_audit->stage(layer, n, rows, missing, resident);
     return {std::move(loads), std::move(victims), std::move(missing), third, votes, std::move(original_victims), routes};
   }
   void commit(const Plan& work) {
@@ -1101,6 +1172,7 @@ class NativeUpdate {
       mapping.write(work.victims[i], -1);
       mapping.write(work.missing[i], work.loads[i].first);
     }
+    if (demand_audit) demand_audit->publish();
   }
 };
 
@@ -1171,6 +1243,12 @@ inline void bind_native_update(py::module_& m) {
       throw std::invalid_argument("parallel pair requires native update tasks");
     return static_cast<NativeUpdate*>(task->context);
   };
+  m.def("configure_demand_audit", [get](py::capsule task, py::array arena) {
+    auto* update = get(task);
+    if (update->prefetch || update->demand_audit)
+      throw std::invalid_argument("demand audit requires an unconfigured demand task");
+    update->demand_audit = std::make_unique<NativeDemandAudit>(std::move(arena));
+  }, py::arg("task"), py::arg("arena").noconvert());
   m.def("link_native_next_prefetch", [get](py::capsule demand, py::capsule following) {
     auto* d = get(demand);
     auto* p = get(following);

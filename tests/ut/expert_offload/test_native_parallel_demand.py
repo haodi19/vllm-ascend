@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Deterministic replay/concurrency tests without Torch or an NPU."""
 
+import mmap
 import threading
 import time
 import unittest
@@ -13,6 +14,8 @@ except ImportError:
     lrc = None
 
 STALE_MAPPING = -777
+AUDIT_WORDS = 64
+AUDIT_EMPTY = np.iinfo(np.uint64).max
 
 
 @unittest.skipUnless(lrc is not None, "build lrc_policy extension")
@@ -141,8 +144,12 @@ class ParallelDemand(unittest.TestCase):
 
     def test_slot_shortage_waits_then_reclaims_unused_prefetch(self):
         self.fixture(demand=(0, 1, 6, 7), prefetch=(4, 5), cap=2)
+        arena = np.zeros((2, AUDIT_WORDS), dtype=np.uint64)
+        lrc.configure_demand_audit(self.tasks[1], arena)
+        arena[0, 0] = 1
         self.start(0)
         self.until(lambda: self.state.status()["ready"])
+        resident = np.flatnonzero(self.mapping >= 0)
         self.start(1)
         time.sleep(0.02)
         self.assertFalse(self.state.status()["demand_copied"])
@@ -150,6 +157,95 @@ class ParallelDemand(unittest.TestCase):
         self.until(lambda: self.state.status()["consumed"] == 1)
         self.assert_weights()
         self.assertFalse(self.errors)
+        np.testing.assert_array_equal(arena[0, :3], [1, 1, 0])
+        np.testing.assert_array_equal(arena[1, 40:44], resident)
+
+    def test_demand_audit_captures_ordered_rows_and_actual_post_prefetch_mapping(self):
+        demand = ((4, 5, 4, 5, 6, 4), (5, 4, 6, 6, 5, 4), (6, 4, 5, 4, 6, 5))
+        self.fixture(demand=demand, hold=False)
+        storage = mmap.mmap(-1, 3 * AUDIT_WORDS * np.dtype(np.uint64).itemsize)
+        arena = np.ndarray((3, AUDIT_WORDS), dtype=np.uint64, buffer=storage)
+        lrc.configure_demand_audit(self.tasks[1], arena)
+        arena[0, 0] = 1
+        for index in (1, 2):
+            lrc.run_native_update_for_test(self.tasks[0])
+            resident = np.flatnonzero(self.mapping >= 0)
+            if self.reuse_plan:
+                self.demand_mapping.fill(STALE_MAPPING)
+            lrc.run_native_update_for_test(self.tasks[1])
+            self.assert_weights()
+            row = np.full(AUDIT_WORDS, AUDIT_EMPTY, dtype=np.uint64)
+            row[:4] = [0, 3, 6, 2 if index == 1 else 0]
+            row[4:22] = np.ravel(demand)
+            if index == 1:
+                row[22:24] = [5, 6]
+            row[40:44] = resident
+            np.testing.assert_array_equal(arena[0, :3], [1, index, 0])
+            np.testing.assert_array_equal(arena[index], row)
+            self.mapping[:] = self.demand_mapping
+
+    def test_demand_audit_disabled_overflow_and_reset(self):
+        self.fixture(hold=False)
+        arena = np.zeros((2, AUDIT_WORDS), dtype=np.uint64)
+        lrc.configure_demand_audit(self.tasks[1], arena)
+        for enable, count, error in ((0, 0, 0), (2, 0, 0), (1, 1, 0), (1, 1, 1)):
+            arena[0, 0] = enable
+            before = arena[1].copy()
+            lrc.run_native_update_for_test(self.tasks[0])
+            lrc.run_native_update_for_test(self.tasks[1])
+            self.assert_weights()
+            self.mapping[:] = self.demand_mapping
+            np.testing.assert_array_equal(arena[0, :3], [enable, count, error])
+            if enable != 1 or error:
+                np.testing.assert_array_equal(arena[1], before)
+        arena[0] = 0
+        arena[0, 0] = 1
+        lrc.run_native_update_for_test(self.tasks[0])
+        lrc.run_native_update_for_test(self.tasks[1])
+        np.testing.assert_array_equal(arena[0, :3], [1, 1, 0])
+
+    def test_demand_audit_registration(self):
+        self.fixture(hold=False)
+        arena = np.zeros((2, AUDIT_WORDS), dtype=np.uint64)
+        with self.assertRaises(ValueError):
+            lrc.configure_demand_audit(self.tasks[0], arena)
+        readonly = arena.view()
+        readonly.flags.writeable = False
+        for bad in (readonly, arena.astype(np.int64), arena[0], arena[:1], arena[:, :-1].copy(), arena[:, ::-1]):
+            with self.assertRaises(ValueError):
+                lrc.configure_demand_audit(self.tasks[1], bad)
+        lrc.configure_demand_audit(self.tasks[1], arena)
+        with self.assertRaises(ValueError):
+            lrc.configure_demand_audit(self.tasks[1], arena)
+
+    def test_demand_audit_unsupported_prefill_shape_is_not_truncated(self):
+        self.fixture(demand=((4,), (5,), (4,), (5,)), hold=False)
+        arena = np.zeros((2, AUDIT_WORDS), dtype=np.uint64)
+        lrc.configure_demand_audit(self.tasks[1], arena)
+        arena[0, 0] = 1
+        lrc.run_native_update_for_test(self.tasks[0])
+        lrc.run_native_update_for_test(self.tasks[1])
+        self.assert_weights()
+        np.testing.assert_array_equal(arena[0, :3], [1, 0, 2])
+
+    def test_demand_audit_serial_and_parallel_share_arena(self):
+        self.fixture(hold=False)
+        ids = np.array([[2, 4, 2]], dtype=np.int32)
+        mapping = self.mapping.copy()
+        serial = lrc.native_update_task(self.policy, self.table, 0, ids, None, mapping, False, 1, None)
+        arena = np.zeros((3, AUDIT_WORDS), dtype=np.uint64)
+        for task in (serial, self.tasks[1]):
+            lrc.configure_demand_audit(task, arena)
+        arena[0, 0] = 1
+        lrc.run_native_update_for_test(serial)
+        self.mapping[:] = mapping
+        lrc.run_native_update_for_test(self.tasks[0])
+        lrc.run_native_update_for_test(self.tasks[1])
+        self.assert_weights()
+        np.testing.assert_array_equal(arena[0, :3], [1, 2, 0])
+        np.testing.assert_array_equal(arena[1, :8], [0, 1, 3, 1, 2, 4, 2, AUDIT_EMPTY])
+        np.testing.assert_array_equal(arena[1, 40:44], [0, 1, 2, 3])
+        np.testing.assert_array_equal(arena[2, :6], [0, 1, 2, 1, 4, 5])
 
     def test_serial_completion_and_replay_use_fresh_mapping(self):
         self.fixture(hold=False)
