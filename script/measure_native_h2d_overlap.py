@@ -137,7 +137,7 @@ def select_decode_rows(rows, windows, margin, role, *, by_call=None):
     return selected, info
 
 
-def copies(trace, keys, *, callbacks=None, audit=None, by_call=None, observe_device=None):
+def copies(trace, keys, *, callbacks=None, audit=None, by_call=None, observe_device=None, evidence=None):
     tasks = defaultdict(list)
     records = defaultdict(dict)
     if callbacks is not None:
@@ -177,6 +177,8 @@ def copies(trace, keys, *, callbacks=None, audit=None, by_call=None, observe_dev
         tasks[keys[key]].append((*interval(e), next(iter(sizes), None)))
     if callbacks is not None:
         windows = decode_windows(records, callbacks, limits)
+        if evidence is not None:
+            evidence.update({call: stages["expert_load_evidence"][2] for call, stages in records.items()})
     roles = ROLES
     if callbacks is not None and set(keys.values()) == {"serial"}:
         roles = ("serial",)
@@ -222,7 +224,7 @@ def bounds(rows, peer):
     return active, common, exclusive_bytes, exclusive_us, lower, upper
 
 
-def read_model_rows(folder, *, serial=False, by_call=None, observe_device=None):
+def read_model_rows(folder, *, serial=False, by_call=None, observe_device=None, evidence=None):
     trace = aligned_trace_path(one_trace(folder / "profile"))
     markers = []
     counts, names, callbacks, _ = read_offload_header(trace, loading_streams=markers)
@@ -235,7 +237,13 @@ def read_model_rows(folder, *, serial=False, by_call=None, observe_device=None):
         raise ValueError(f"expected {len(roles)} distinct loading stream(s) on one NPU")
     audit = []
     rows = copies(
-        trace, keys, callbacks=callbacks, audit=audit, by_call=by_call, observe_device=observe_device
+        trace,
+        keys,
+        callbacks=callbacks,
+        audit=audit,
+        by_call=by_call,
+        observe_device=observe_device,
+        evidence=evidence,
     )
     return rows, audit
 
