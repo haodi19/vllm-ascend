@@ -16,6 +16,7 @@ FIRST_LEARNED = 3
 TOP_K = 6
 DRAFTS = 2
 TOKENS = 128
+PROMPT_TOKENS = 5
 WORDS = 64
 MISSING = 22
 RESIDENT = 40
@@ -51,30 +52,111 @@ def unpack(row):
     return n, len(requested), misses, unique
 
 
-def decode_steps(records, steps, guard):
+def _inventory(records, steps):
+    """Describe raw boundaries without using them to guess missing labels."""
+    boundaries = []
+    shapes = Counter()
+    start = 0
+    for i, label in enumerate(steps):
+        end = label["end"]
+        if type(end) is not int or not start <= end <= len(records):
+            boundaries.append(f"step={i} cursor={start}->{end} invalid")
+            break
+        span = records[start:end]
+        ids = list(map(int, span[:, 0]))
+        shape = "empty" if not ids else f"{ids[0]}..{ids[-1]}"
+        if ids and ids != list(range(ids[0], ids[-1] + 1)):
+            shape = repr(ids[: LAYERS + 1])
+        shapes[shape] += 1
+        if i < 2 or i >= len(steps) - 2 or len(ids) != LAYERS or label["accepted"] is None:
+            boundaries.append(
+                f"step={i} drafts={label['drafts']} accepted={label['accepted']} end={end} layers={shape}"
+            )
+        start = end
+    return (
+        f"records={len(records)} labels={len(steps)} unlabeled={len(records) - start} shapes={dict(shapes)}\n"
+        + "\n".join(boundaries[:8])
+    )
+
+
+def _prefill(records, steps, prompt_tokens):
+    # The five-token eager prefill uses the full-layer pool, with no demand
+    # callbacks. The sampler sees a zero-draft label and one output token.
+    # The audit flag may also catch the previous request's last graph, with
+    # its own sampler label or only as a suffix before that prefill cursor.
+    if prompt_tokens != PROMPT_TOKENS:
+        return None
+    candidates = [i for i, s in enumerate(steps) if s["drafts"] == 0 and s["accepted"] == 0]
+    if not candidates:
+        raise ValueError("missing 5-token prefill label")
+    index = candidates[0]
+    end = steps[index]["end"]
+    if index > 1 or (index and (steps[0]["drafts"] == 0 or steps[0]["end"] != end)):
+        raise ValueError("ambiguous labels before prefill")
+    if end > LAYERS or list(records[:end, 0]) != list(range(LAYERS - end, LAYERS)):
+        raise ValueError("records before prefill must be an ordered suffix ending at layer 42")
+    return index
+
+
+def _check_cursors(records, steps):
+    start = 0
+    for step, label in enumerate(steps):
+        end, n = label["end"], label["drafts"]
+        if (
+            label["step"] != step
+            or type(end) is not int
+            or not start <= end <= len(records)
+            or type(n) is not int
+            or not 0 <= n <= DRAFTS
+        ):
+            raise ValueError(f"step {step}: invalid verifier cursor {start} -> {end}")
+        start = end
+
+
+def _audit_rows(records, guard):
+    # Guard covers the entire capture, including rows excluded from attribution.
+    totals = Counter()
+    unique_rows = []
+    for index, row in enumerate(records):
+        try:
+            _, requested, loaded, unique = unpack(row)
+        except ValueError as error:
+            raise ValueError(f"record {index}: {error}") from error
+        if row[0] >= FIRST_LEARNED:
+            totals.update(pairs=1, requested=requested, loaded=loaded)
+        unique_rows.append(unique)
+    for key in ("pairs", "requested", "loaded"):
+        if totals[key] != guard[key]:
+            raise ValueError(f"Guard {key} differs: {totals[key]} vs {guard[key]}")
+    return unique_rows, totals
+
+
+def decode_steps(records, steps, guard, *, prompt_tokens=None):
+    _check_cursors(records, steps)
+    prefill = _prefill(records, steps, prompt_tokens)
+    unique_rows, totals = _audit_rows(records, guard)
     start = 0
     produced = 0
     visits = []
-    totals = Counter()
     for step, label in enumerate(steps):
         end, n, accepted = label["end"], label["drafts"], label["accepted"]
-        if label["step"] != step or not start <= end <= len(records) or n not in (0, 1, 2):
-            raise ValueError(f"step {step}: invalid verifier cursor {start} -> {end}")
+        if prefill is not None and step <= prefill:
+            if step == prefill:
+                totals["leading_rows"] = end
+                totals["leading_labels"] = prefill
+                start = end
+                produced = 1
+            continue
         layers = records[start:end]
+        exclusive = unique_rows[start:end]
         start = end
         if not len(layers) and step == 0 and not n and accepted == 0:
             produced += 1
             continue
         if len(layers) != LAYERS or list(layers[:, 0]) != list(range(LAYERS)):
             raise ValueError(f"step {step}: expected layers 0..42, got {len(layers)}, cursor={end}")
-        exclusive = []
-        for row in layers:
-            size, requested, loaded, unique = unpack(row)
-            if n == DRAFTS and size != DRAFTS + 1:
-                raise ValueError(f"step {step}: incomplete verification rows")
-            if row[0] >= FIRST_LEARNED:
-                totals.update(pairs=1, requested=requested, loaded=loaded)
-            exclusive.append(unique)
+        if n == DRAFTS and any(len(group) != DRAFTS + 1 for group in exclusive):
+            raise ValueError(f"step {step}: incomplete verification rows")
         if produced >= TOKENS:
             totals["lookahead"] += 1
             continue
@@ -88,13 +170,16 @@ def decode_steps(records, steps, guard):
         else:
             totals["other"] += 1
         produced += accepted + 1
-    if start != len(records) or produced < TOKENS or not visits:
+    if produced < TOKENS or not visits:
         raise ValueError(
             f"unfinished request: observed={start}/{len(records)} output={produced} eligible={len(visits)}"
         )
-    for key in ("pairs", "requested", "loaded"):
-        if totals[key] != guard[key]:
-            raise ValueError(f"Guard {key} differs: {totals[key]} vs {guard[key]}")
+    # After the output limit the service can issue one more async graph.
+    # Never borrow those records to finish a preceding verifier step.
+    trailing = len(records) - start
+    if trailing and (prefill is None or trailing > LAYERS or list(records[start:, 0]) != list(range(trailing))):
+        raise ValueError(f"unverified trailing records after cursor {start}: {trailing}")
+    totals["trailing_rows"] = trailing
     return visits, totals
 
 
@@ -122,10 +207,17 @@ def analyze(directory):
     if enabled or error or not 0 < count < len(raw):
         raise ValueError(f"invalid demand audit: active={enabled} rows={count} fault={error}")
     steps = [json.loads(line) for line in (directory / "route_steps.jsonl").read_text(encoding="utf-8").splitlines()]
-    visits, totals = decode_steps(raw[1 : count + 1], steps, guard)
+    records = raw[1 : count + 1]
+    try:
+        visits, totals = decode_steps(records, steps, guard, prompt_tokens=checks[0]["usage"].get("prompt_tokens"))
+    except ValueError as exc:
+        raise ValueError(f"{exc}\nMTP_BOUNDARIES {_inventory(records, steps)}") from exc
     hist = Counter(v.accepted for v in visits)
     usable = sum(v.gaps is not None for v in visits)
     out = [
+        f"MTP_BOUNDARIES {_inventory(records, steps)}",
+        f"首个预填充边界前排除 {totals['leading_rows']} 层、{totals['leading_labels']} 条标签，"
+        f"达到输出上限后另排除 {totals['trailing_rows']} 层无标签记录。边界记录只参与 Guard 总量核对。",
         f"MTP_ROWS 路由与 Guard 交叉核对通过，按需记录 {count}，完整双草稿步 {len(visits)}，"
         f"接受 0/1/2 枚 {hist[0]}/{hist[1]}/{hist[2]}，草稿分差可用 {usable}。"
         f"排除非双草稿或截尾 {totals['other']}，超出预算 {totals['lookahead']}。",

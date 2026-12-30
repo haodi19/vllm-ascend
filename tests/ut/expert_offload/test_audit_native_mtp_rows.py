@@ -50,6 +50,54 @@ class TestRoutes(unittest.TestCase):
         row[4:22] = row[4:22].reshape(3, 6)[::-1].flatten()
         self.assertEqual(audit.unpack(row), (3, 9, 3, (2, 0, 0)))
 
+    @staticmethod
+    def boundary_capture(previous_label=False):
+        # Previous request's layer 1..42, prefill token, 52 verifier steps
+        # (25 accepting one, 25 accepting two, 2 accepting none) and async lookahead.
+        accepted = [1] * 25 + [2] * 24 + [0] * 2 + [2]
+        steps = [dict(step=0, end=42, drafts=2, accepted=2, gaps=None)] if previous_label else []
+        steps.append(dict(step=len(steps), end=42, drafts=0, accepted=0, gaps=None))
+        for i, value in enumerate(accepted):
+            steps.append(dict(step=len(steps), end=42 + 43 * (i + 1), drafts=2, accepted=value, gaps=[0.1, 0.2]))
+        rows = np.vstack([layer(i) for i in range(43)])
+        records = np.vstack([rows[1:]] + [rows] * 53)
+        guard = dict(pairs=2160, requested=2160 * 9, loaded=2160 * 3)
+        return records, steps, guard
+
+    def test_boundary_only_rows_are_never_attributed(self):
+        for previous_label in (True, False):
+            records, steps, guard = self.boundary_capture(previous_label)
+            visits, totals = audit.decode_steps(records, steps, guard, prompt_tokens=5)
+            self.assertEqual(len(visits), 52)
+            self.assertEqual((totals["leading_rows"], totals["trailing_rows"]), (42, 43))
+            self.assertEqual(totals["leading_labels"], int(previous_label))
+            self.assertEqual([v.accepted for v in visits], [1] * 25 + [2] * 24 + [0] * 2 + [2])
+            self.assertEqual(totals["pairs"], 2160)
+            with self.assertRaisesRegex(ValueError, "Guard"):
+                audit.decode_steps(records, steps, {**guard, "requested": guard["requested"] - 1}, prompt_tokens=5)
+
+    def test_boundary_requires_verified_prompt_and_exact_order(self):
+        records, steps, guard = self.boundary_capture()
+        with self.assertRaisesRegex(ValueError, "expected layers"):
+            audit.decode_steps(records, steps, guard, prompt_tokens=3)
+        for index, message in ((0, "suffix"), (42, "expected layers"), (-1, "trailing")):
+            invalid = records.copy()
+            invalid[index, 0] = 41 if index == -1 else 2
+            with self.assertRaisesRegex(ValueError, message):
+                audit.decode_steps(invalid, steps, guard, prompt_tokens=5)
+        steps[0]["drafts"] = 2
+        with self.assertRaisesRegex(ValueError, "missing .*prefill"):
+            audit.decode_steps(records, steps, guard, prompt_tokens=5)
+
+    def test_no_repair_of_interior_gaps_or_short_outputs(self):
+        records, steps, guard = self.boundary_capture()
+        with self.assertRaisesRegex(ValueError, "unfinished"):
+            audit.decode_steps(records, steps[:-1], guard, prompt_tokens=5)
+        steps[2]["end"] -= 1
+        with self.assertRaisesRegex(ValueError, "expected layers"):
+            audit.decode_steps(records, steps, guard, prompt_tokens=5)
+        self.assertIn("step=2 drafts=2", audit._inventory(records, steps))
+
     def test_capture_is_gated_and_failure_closes(self):
         with tempfile.TemporaryDirectory() as name:
             path = Path(name)
@@ -82,7 +130,7 @@ class TestRoutes(unittest.TestCase):
             guard = dict.fromkeys(FIELDS, 0)
             guard.update(pairs=43 * 40, requested=43 * 40 * 9, loaded=43 * 40 * 3)
             (path / "guard_audit.json").write_text(json.dumps(guard), encoding="utf-8")
-            row = dict(digest="a", usage=dict(completion_tokens=128), decode_us=4700000)
+            row = dict(digest="a", usage=dict(prompt_tokens=5, completion_tokens=128), decode_us=4700000)
             timing = dict(requests=2, output_match=True, parallel_trial=audit.MARGIN_TRIAL, stream_samples=[row, row])
             (path / "timing_result.json").write_text(json.dumps(timing), encoding="utf-8")
             text = audit.analyze(path)
