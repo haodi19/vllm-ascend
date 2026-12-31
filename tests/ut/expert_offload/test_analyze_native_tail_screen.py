@@ -123,3 +123,35 @@ def test_end_to_end_report_holdout_and_failure_modes():
         screen.report(frames[:-1] + [replace(frames[-1], prefetched=frozenset())])
     with pytest.raises(ValueError, match="all expert projections zero"):
         screen.report([replace(f, projection=f.projection * 0) for f in frames])
+
+
+def test_variable_outcomes_count_windows_and_compare_scales_without_reselecting():
+    frames = [frame(i) for i in range(8)]
+    for f in frames:
+        f.predicted_ids[1:] = np.arange(8)
+    report = screen.report(frames)
+    assert "改变尾对后命中数有差异 4 对" in report
+    assert "可优于 ID 的有 4 对，联合策略改善 0 对，错过 4 对" in report
+    trials = report.splitlines()[-len(screen.SCALES) :]
+    assert sum(row.startswith("*") for row in trials) == 1
+    assert trials[0].startswith("*") and trials[0].endswith(" | +0 | +0 | +0 | +4")
+    assert trials[1].endswith(" | +0 | +0 | +0 | +0")
+    # Change only held-out evidence. Now the positive scale loses to negative scales at ID.
+    for f in frames[4:]:
+        f.projection[0, 3, 2] = 0
+        f.projection[0, 0, 2] = -100
+    new_trials = screen.report(frames).splitlines()[-len(screen.SCALES) :]
+    assert new_trials[0].split(" | ")[0] == trials[0].split(" | ")[0]
+    assert new_trials[0].endswith(" | +0 | +0 | +0 | +0")
+    assert new_trials[1].endswith(" | +4 | +4 | +0 | +0")
+
+
+def test_opportunity_summary_separates_window_count_from_expert_count():
+    rows = {
+        "id": np.array([0, 1, 2, 1, 0]),
+        "joint": np.array([2, 0, 1, 1, 0]),
+        "oracle": np.array([2, 2, 2, 1, 1]),
+    }
+    summary = screen.opportunity_summary(4, rows)
+    assert "可优于 ID 的有 3 对，联合策略改善 1 对，错过 2 对" in summary
+    assert "换尾后命中数持平 1 对，退步 2 对（其中原本有改善空间 1 对）" in summary

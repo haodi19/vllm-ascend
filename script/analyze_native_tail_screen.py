@@ -151,16 +151,19 @@ def train(frames):
     # Calibrate on ID order, before comparing schedules. Keep the unmodified
     # predictor as a separate baseline even if every nonzero scale loses.
     best = int(score.argmax())
-    policies = {}
+    policies = [{} for _ in trials]
     for label in FIT_MODES:
         x = np.concatenate([d.features[label] / np.sqrt(len(d.tails)) for d, _ in training])
-        y = np.concatenate([(g[best] - g[best].mean()) / np.sqrt(len(d.tails)) for d, g in training])
         rms = np.sqrt(np.sum(x**2, axis=0) / len(training))
         rms[rms == 0] = 1
         x /= rms
         penalty = RIDGE * len(training) * np.eye(x.shape[1])
-        policies[label] = np.linalg.solve(x.T @ x + penalty, x.T @ y) / rms
-    return trials[best], policies
+        # The sensitivity check needs only the joint policy at other scales.
+        indices = range(len(trials)) if label == "joint" else (best,)
+        for index in indices:
+            y = np.concatenate([(g[index] - g[index].mean()) / np.sqrt(len(d.tails)) for d, g in training])
+            policies[index][label] = np.linalg.solve(x.T @ x + penalty, x.T @ y) / rms
+    return best, list(zip(trials, policies, strict=True))
 
 
 def pick(d, label, policies):
@@ -222,7 +225,8 @@ def evaluate(frame, scale, policies, previous=None):
         windows=1,
         eligible=len(d.tails) > 1,
         competing=len(d.tails) > 1 and len(d.cold) > CAP,
-        variable=early.min() != early.max(),
+        # NumPy boolean addition in Counter.update would collapse multiple matches into True.
+        variable=int(early.min() != early.max()),
         comparable=comparable,
         unequal=unequal,
         changed=selected["joint"] != d.by_id,
@@ -233,19 +237,55 @@ def evaluate(frame, scale, policies, previous=None):
     return stats, gains
 
 
+def opportunity_summary(changed, rows):
+    """Count windows separately from the number of experts saved."""
+    possible = rows["oracle"] > rows["id"]
+    better = rows["joint"] > rows["id"]
+    worse = rows["joint"] < rows["id"]
+    tied = changed - int(better.sum() + worse.sum())
+    return (
+        f"固定首轮投影，枚举尾对后可优于 ID 的有 {possible.sum()} 对，联合策略改善 {better.sum()} 对，"
+        f"错过 {(possible & ~better).sum()} 对。换尾后命中数持平 {tied} 对，退步 {worse.sum()} 对"
+        f"（其中原本有改善空间 {(possible & worse).sum()} 对）。"
+    )
+
+
+def sensitivity_report(held_out, best, trials):
+    """Freeze the training prefix's scale selection and compare against ID at each scale."""
+    totals = np.zeros((len(trials), 4), dtype=int)
+    for frame in held_out:
+        d = plan(frame)
+        original = len(frame.prefetched & frame.requested)
+        selected = [pick(d, "joint", policies) for _, policies in trials]
+        observed = evidence(frame, d)[:-1]
+        for index, (scale, _) in enumerate(trials):
+            early = hits(frame, rankings(d, observed, scale))
+            control = early[d.by_id]
+            joint = early[selected[index]]
+            totals[index] += (control - original, joint - original, joint - control, early.max() - control)
+    lines = [
+        "投影系数敏感性。每个系数单独用训练段拟合联合策略，* 为原训练段选定系数，评估段不参与选取。",
+        "系数 | ID 较原预取少搬 | 联合较原预取少搬 | 联合较同系数 ID 少搬 | 最优尾对较同系数 ID 少搬（上界）",
+    ]
+    for index, (scale, _) in enumerate(trials):
+        marker = "*" if index == best else ""
+        lines.append(f"{marker}{scale:.6g} | " + " | ".join(f"{value:+d}" for value in totals[index]))
+    return lines
+
+
 def report(frames):
     steps = sorted({f.step for f in frames})
     if len(steps) < MIN_STEPS:
         raise ValueError("need at least four complete two-draft steps for holdout")
     split = steps[len(steps) // 2]
     train_set = [f for f in frames if f.step < split]
-    scale, policies = train(train_set)
+    held_out = [f for f in frames if f.step >= split]
+    best, trials = train(train_set)
+    scale, policies = trials[best]
     previous = {f.layer: f.before for f in train_set}
     stats = Counter()
     results = []
-    for f in frames:
-        if f.step < split:
-            continue
+    for f in held_out:
         row, gains = evaluate(f, scale, policies, previous[f.layer])
         previous[f.layer] = f.before
         stats.update(row)
@@ -273,9 +313,10 @@ def report(frames):
         "仅调整候选排名，不推演后续缓存。",
         "投影近似不含完整残差或 Attention。分组假设原输入预测能提前计算，延迟选择忽略等待开销。均非实测时延。",
         f"评估 {stats['windows']} 对，能换尾对 {stats['eligible']}，其中冷候选多于两名 {stats['competing']}，"
-        f"改变尾对后命中数有差异 {stats['variable']}。",
+        f"改变尾对后命中数有差异 {stats['variable']} 对。",
         f"同一行至少四名独占缺失 {stats['comparable']} 对，其中尾对损失不能按单专家相加 {stats['unequal']} 对。"
         f"联合策略相对 ID 换尾 {stats['changed']} 对。",
+        opportunity_summary(stats["changed"], rows),
         f"只把分组依据改成同层上次缓存，尾对变化 {stats['switched']} 对。预取仍用本次缓存。",
         f"固定预取 {stats['prefetch']} 次。正值为减少搬运的专家次数，胜负以相同投影的 ID 顺序为参照。",
         "方案 | 预取有效 | 按需加载 | 两批合计 | 较原预取少搬 | 较 ID 少搬 | 胜/负",
@@ -300,6 +341,7 @@ def report(frames):
             f"对比{labels[key]} {net.sum():+d}，胜/平/负 {(net > 0).sum()}/{(net == 0).sum()}/{(net < 0).sum()}，"
             f"前后半 {net[:mid].sum():+d}/{net[mid:].sum():+d}"
         )
+    lines.extend(sensitivity_report(held_out, best, trials))
     return "\n".join(lines)
 
 
