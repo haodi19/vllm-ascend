@@ -76,6 +76,7 @@ class TestTailCaptureReader(unittest.TestCase):
         self.assertEqual(frames[0].evicted, {22, 23})
         self.assertEqual(frames[0].prefetched, {24, 25})
         self.assertEqual(frames[0].missing, (26, 27, 28))
+        np.testing.assert_array_equal(frames[-1].next_route_ids, np.tile([0, 1, 24, 26, 27, 28], (3, 1)))
         np.testing.assert_array_equal(frames[0].projection, self.data["projection"][0])
 
     def test_missing_or_unrelated_snapshot(self):

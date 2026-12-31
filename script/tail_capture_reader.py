@@ -32,6 +32,7 @@ class Frame:
     requested: frozenset[int]
     prefetched: frozenset[int]
     evicted: frozenset[int]
+    next_route_ids: np.ndarray | None = None
 
 
 def select_prefetch(predicted_ids, probabilities, before):
@@ -104,10 +105,11 @@ def _frame(step, layer, current, following, route_ids, weights, predicted_ids, p
     tag = f"step {step}, layer {layer}"
     if not np.array_equal(current[4 : audit.MISSING], route_ids.ravel()):
         raise ValueError(f"{tag}: route order does not match the native demand audit")
-    if (current[4 : audit.MISSING] >= before.size).any() or (following[4 : audit.MISSING] >= before.size).any():
+    next_ids = following[4 : audit.MISSING].reshape(ROWS, audit.TOP_K)
+    if (current[4 : audit.MISSING] >= before.size).any() or (next_ids >= before.size).any():
         raise ValueError(f"{tag}: out-of-range demand ID")
     missing = tuple(sorted(map(int, current[audit.MISSING : audit.MISSING + int(current[3])])))
-    requested = frozenset(map(int, following[4 : audit.MISSING]))
+    requested = frozenset(map(int, next_ids.flat))
     after = frozenset(map(int, following[audit.RESIDENT :]))
     if len(after) != SLOTS or max(after) >= before.size:
         raise ValueError(f"{tag}: incomplete post-prefetch resident set")
@@ -136,6 +138,7 @@ def _frame(step, layer, current, following, route_ids, weights, predicted_ids, p
         requested,
         prefetched,
         evicted,
+        next_ids.copy(),
     )
 
 
