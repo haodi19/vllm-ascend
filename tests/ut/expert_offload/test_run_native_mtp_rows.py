@@ -106,6 +106,32 @@ class TestMtpRows(unittest.TestCase):
                 runner.new_root(first)
             self.assertEqual(runner.new_root(None), first.with_name("native_mtp_rows_02"))
 
+    def test_prefix_timeline_launch_and_readback(self):
+        with (
+            patch.object(runner, "worker_cpus", return_value="7,6"),
+            patch.dict(sys.modules, {"verify_mtp_schedule": SimpleNamespace(report=self.analyze)}),
+            patch.object(runner, "ROOT", self.base),
+        ):
+            self.assertEqual(runner.main(["--npu", "1", "--numa", "0", "--prefix-timeline"]), 0)
+            root = self.base / "bench_results/native_prefix_timeline_01"
+            flags = self.launch.call_args.args[0]
+            for flag in ("--skip-profile", "--guard-audit", "--tail-screen", "--profile-only"):
+                self.assertNotIn(flag, flags)
+            self.assertEqual(flags[-2:], ["--mtp-row-audit", "--prefix-timeline"])
+            self.assertEqual(flags[flags.index("--requests") + 1], "2")
+            self.assertEqual(flags[flags.index("--warmup-requests") + 1], "5")
+            self.assertEqual(flags[flags.index("--max-tokens") + 1], "128")
+            self.analyze.assert_called_once_with(root / "token128" / runner.GROUP)
+            self.assertEqual(runner.main(["--prefix-timeline", "--read", str(root)]), 0)
+            self.launch.assert_called_once()
+            self.assertEqual(self.analyze.call_count, 2)
+
+    def test_prefix_timeline_excludes_tail_screen(self):
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            runner.main([*self.args, "--tail-screen", "--prefix-timeline"])
+        self.assertFalse(self.root.exists())
+        self.launch.assert_not_called()
+
     def test_failure_keeps_log_and_skips_analysis(self):
         self.launch.side_effect = subprocess.CalledProcessError(1, ["launcher"])
         with (

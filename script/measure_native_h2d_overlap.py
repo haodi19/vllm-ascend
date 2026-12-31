@@ -137,7 +137,9 @@ def select_decode_rows(rows, windows, margin, role, *, by_call=None):
     return selected, info
 
 
-def copies(trace, keys, *, callbacks=None, audit=None, by_call=None, observe_device=None, evidence=None):
+def copies(
+    trace, keys, *, callbacks=None, audit=None, by_call=None, observe_device=None, evidence=None, host_marks=None
+):
     tasks = defaultdict(list)
     records = defaultdict(dict)
     if callbacks is not None:
@@ -145,11 +147,18 @@ def copies(trace, keys, *, callbacks=None, audit=None, by_call=None, observe_dev
         if {k[0] for k in keys} != pids or not callbacks:
             raise ValueError("device or callback mismatch")
         pid = callbacks[0]["pid"]
+    if host_marks is not None and callbacks is None:
+        raise ValueError("Host timing requires calibrated model callbacks")
     for e in events(trace, parse_float=Decimal):
         if e.get("ph") != "X":
             continue
         name = str(e.get("name", ""))
         key = (str(e.get("pid")), str(e.get("tid")))
+        if host_marks is not None and key[0] == pid and name.startswith("moe_offload/host_callback|"):
+            call = int(fields(e)["call"])
+            if call in host_marks:
+                raise ValueError(f"duplicate Host callback {call}")
+            host_marks[call] = interval(e)
         if (
             callbacks is not None
             and key[0] == pid
@@ -177,6 +186,15 @@ def copies(trace, keys, *, callbacks=None, audit=None, by_call=None, observe_dev
         tasks[keys[key]].append((*interval(e), next(iter(sizes), None)))
     if callbacks is not None:
         windows = decode_windows(records, callbacks, limits)
+        if host_marks is not None:
+            if host_marks.keys() != records.keys():
+                raise ValueError("incomplete Host planning intervals")
+            for call, stages in records.items():
+                start, end = host_marks[call]
+                submit = stages["load_submit"][0]
+                if not start <= submit <= end:
+                    raise ValueError(f"submission outside callback {call}")
+                host_marks[call] = start, submit
         if evidence is not None:
             evidence.update({call: stages["expert_load_evidence"][2] for call, stages in records.items()})
     roles = ROLES
@@ -224,7 +242,7 @@ def bounds(rows, peer):
     return active, common, exclusive_bytes, exclusive_us, lower, upper
 
 
-def read_model_rows(folder, *, serial=False, by_call=None, observe_device=None, evidence=None):
+def read_model_rows(folder, *, serial=False, by_call=None, observe_device=None, evidence=None, host_marks=None):
     trace = aligned_trace_path(one_trace(folder / "profile"))
     markers = []
     counts, names, callbacks, _ = read_offload_header(trace, loading_streams=markers)
@@ -244,6 +262,7 @@ def read_model_rows(folder, *, serial=False, by_call=None, observe_device=None, 
         by_call=by_call,
         observe_device=observe_device,
         evidence=evidence,
+        host_marks=host_marks,
     )
     return rows, audit
 

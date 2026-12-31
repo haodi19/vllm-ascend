@@ -7,6 +7,7 @@ import runpy
 import sys
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
@@ -135,8 +136,8 @@ class NativeProfileTests(unittest.TestCase):
                 profile.check_timing_status(dict(before, **changed), "native", before)
 
     def test_live_profile_never_relaunches_rewarms_or_stops_timed_service(self):
-        for fail_request in (False, True):
-            with self.subTest(fail_request=fail_request), tempfile.TemporaryDirectory() as temp:
+        for fail_request, capture in ((False, False), (True, False), (False, True), (True, True)):
+            with self.subTest(fail_request=fail_request, capture=capture), tempfile.TemporaryDirectory() as temp:
                 root = Path(temp)
                 args = SimpleNamespace(
                     port=8156,
@@ -146,7 +147,7 @@ class NativeProfileTests(unittest.TestCase):
                     warmup_requests=5,
                     request_timeout=60,
                     profile_timeout=60,
-                    profile_requests=2,
+                    profile_requests=1 if capture else 2,
                     min_profile_free_gib=5,
                     bubble_stream_name="auto",
                 )
@@ -158,6 +159,15 @@ class NativeProfileTests(unittest.TestCase):
                 )
                 sample = dict(digest="same", usage=dict(completion_tokens=5))
                 controls = []
+                gates = []
+
+                @contextmanager
+                def audit(controls=controls, gates=gates):
+                    gates.append(("arm", controls[-1]))
+                    try:
+                        yield
+                    finally:
+                        gates.append(("disarm", controls[-1]))
 
                 def request(_opener, _port, path, *args, controls=controls, status=status, **kwargs):
                     controls.append(path)
@@ -207,6 +217,7 @@ class NativeProfileTests(unittest.TestCase):
                                 [("same", sample["usage"])],
                                 live_service=child,
                                 timing_status=status,
+                                audit_scope=audit() if capture else None,
                             )
                     else:
                         result = profile.profile_cases(
@@ -220,6 +231,7 @@ class NativeProfileTests(unittest.TestCase):
                             [("same", sample["usage"])],
                             live_service=child,
                             timing_status=status,
+                            audit_scope=audit() if capture else None,
                         )
                         self.assertEqual(set(result), {"python"})
                         self.assertEqual(requests.call_count, args.profile_requests)
@@ -233,6 +245,22 @@ class NativeProfileTests(unittest.TestCase):
                 self.assertEqual(
                     controls[-2:], ["/clock/after", "/stop_profile"] if not fail_request else ["/stop", "/stop_profile"]
                 )
+                self.assertEqual(gates, [("arm", "/clock/before"), ("disarm", "/stop")] if capture else [])
+
+    def test_profile_row_capture_rejects_multiple_requests(self):
+        with self.assertRaisesRegex(ValueError, "single profiled request"):
+            profile.profile_cases(
+                SimpleNamespace(profile_requests=2),
+                {"native": []},
+                Path("."),
+                {},
+                Mock(),
+                Mock(),
+                Mock(),
+                [],
+                live_service=Mock(),
+                audit_scope=Mock(),
+            )
 
     def test_full_submission_must_be_exercised_not_just_registered(self):
         with tempfile.TemporaryDirectory() as directory:

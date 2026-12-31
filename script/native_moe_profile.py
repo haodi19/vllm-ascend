@@ -234,10 +234,13 @@ def profile_cases(
     *,
     live_service=None,
     timing_status=None,
+    audit_scope=None,
 ):
     """Reuse a timed service, or launch once for profile-only/continuation."""
     if live_service is not None and len(commands) != 1:
         raise ValueError("A live service can profile only its own case")
+    if audit_scope is not None and (live_service is None or args.profile_requests != 1):
+        raise ValueError("Row capture requires a single profiled request on a live service")
     scheduler_diagnosis = getattr(args, "diagnose_scheduler", False)
     if scheduler_diagnosis:
         require_schedstats()
@@ -336,18 +339,22 @@ def profile_cases(
                 try:
                     before = request(opener, args.timing_port, "/clock/before", {}, timeout=args.profile_timeout)
                     (artifacts / "clock_samples.json").write_text(json.dumps(before), encoding="utf-8")
-                    request(opener, args.timing_port, "/start", {})
-                    scheduler_before = safe_snapshot(child.pid) if scheduler_diagnosis else None
-                    try:
-                        samples = [
-                            streaming_completion(opener, args.port, body, timeout=args.request_timeout)
-                            for _ in range(args.profile_requests)
-                        ]
-                    finally:
-                        if scheduler_diagnosis:
-                            resources = dict(before=scheduler_before, after=safe_snapshot(child.pid))
-                            (artifacts / "scheduler_resources.json").write_text(json.dumps(resources), encoding="utf-8")
-                        counters = request(opener, args.timing_port, "/stop", {}, timeout=40)
+                    # Arm after calibration. Keep recording until the collector drains in-flight callbacks.
+                    with audit_scope if audit_scope is not None else contextlib.nullcontext():
+                        request(opener, args.timing_port, "/start", {})
+                        scheduler_before = safe_snapshot(child.pid) if scheduler_diagnosis else None
+                        try:
+                            samples = [
+                                streaming_completion(opener, args.port, body, timeout=args.request_timeout)
+                                for _ in range(args.profile_requests)
+                            ]
+                        finally:
+                            if scheduler_diagnosis:
+                                resources = dict(before=scheduler_before, after=safe_snapshot(child.pid))
+                                (artifacts / "scheduler_resources.json").write_text(
+                                    json.dumps(resources), encoding="utf-8"
+                                )
+                            counters = request(opener, args.timing_port, "/stop", {}, timeout=40)
                     after = request(opener, args.timing_port, "/clock/after", {}, timeout=args.profile_timeout)
                     (artifacts / "clock_samples.json").write_text(json.dumps(after), encoding="utf-8")
                     (artifacts / "profile_samples.json").write_text(json.dumps(samples), encoding="utf-8")

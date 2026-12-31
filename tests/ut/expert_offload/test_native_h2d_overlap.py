@@ -122,6 +122,15 @@ class TestNativeOverlapBandwidth(unittest.TestCase):
             result = h2d.model_lines(folder)
             self.assertIn("33.33%", result[0])
             self.assertIn("Decode匹配=4/4", result[1])
+            with self.assertRaisesRegex(ValueError, "submission outside callback"):
+                h2d.read_model_rows(folder, host_marks={})
+            for e in records:
+                if e["name"].startswith("moe_offload/host_callback|"):
+                    e["dur"] = 8
+            trace.write_text(json.dumps(records))
+            marks = {}
+            h2d.read_model_rows(folder, host_marks=marks)
+            self.assertEqual(marks, {31: (0, 1), 32: (0, 3)})
             self.assertIn("排除首批之前=4", result[1])
             trace.write_text(json.dumps(records[:-1]))
             with self.assertRaisesRegex(ValueError, "disagree"):

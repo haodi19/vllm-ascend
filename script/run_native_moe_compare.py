@@ -11,7 +11,6 @@ import errno
 import hashlib
 import json
 import os
-import re
 import shlex
 import signal
 import socket
@@ -24,6 +23,7 @@ import urllib.request
 from collections import Counter
 from pathlib import Path
 
+import regex as re
 from analyze_native_pair_process import (
     ADAPTIVE_TRIAL,
     BASE_HIT_TRIALS,
@@ -795,7 +795,8 @@ def main():
     parser.add_argument("--skip-build", action="store_true")
     parser.add_argument("--library", type=Path, help="existing handshake library, required with --skip-build")
     parser.add_argument("--guard-audit", action="store_true", help="Compare rankings on a separate untimed request")
-    parser.add_argument("--mtp-row-audit", action="store_true", help="Audit MTP row ownership during Guard audit")
+    parser.add_argument("--mtp-row-audit", action="store_true", help="Record MTP row ownership on one audit request")
+    parser.add_argument("--prefix-timeline", action="store_true", help="Collect MTP rows on the profiled request")
     parser.add_argument("--tail-screen", action="store_true", help="Record candidate projections in the MTP audit")
     parser.add_argument("--skip-profile", action="store_true", help="Timing only; omit the diagnostic capture phase")
     parser.add_argument(
@@ -853,7 +854,19 @@ def main():
         parser.error("--guard-audit requires --skip-profile and one parallel guard or margin trial")
     if args.tail_screen and not args.mtp_row_audit:
         parser.error("--tail-screen requires --mtp-row-audit")
-    if args.mtp_row_audit and not (args.guard_audit and args.parallel_trial == MARGIN_TRIAL and args.max_tokens == 128):
+    if args.prefix_timeline and (
+        not args.mtp_row_audit
+        or args.case != "native"
+        or args.skip_profile
+        or args.profile_only
+        or args.profile_only_from
+        or args.tail_screen
+        or args.guard_audit
+        or args.requests != 2
+    ):
+        parser.error("--prefix-timeline requires --mtp-row-audit and two checks followed by a same-service profile")
+    audit_routes = args.guard_audit or args.prefix_timeline
+    if args.mtp_row_audit and not (audit_routes and args.parallel_trial == MARGIN_TRIAL and args.max_tokens == 128):
         parser.error("--mtp-row-audit requires the fixed margin Guard audit at 128 output tokens")
     same_service_profile = not args.skip_profile
     if args.profile_only_from and args.host_cpus != "none":
@@ -969,7 +982,7 @@ def main():
                 args.parallel_completed_fastpath,
                 args.expert_host_allocator,
                 args.parallel_trial,
-                case_directory(root, case) if args.guard_audit else None,
+                case_directory(root, case) if audit_routes else None,
             )
             for case in cases
         }
@@ -1048,7 +1061,7 @@ def main():
                 args.parallel_completed_fastpath,
                 args.expert_host_allocator,
                 args.parallel_trial,
-                case_directory(root, case) if args.guard_audit else None,
+                case_directory(root, case) if audit_routes else None,
             )
             for case in cases
         }
@@ -1234,6 +1247,7 @@ def main():
                                 outputs,
                                 live_service=proc,
                                 timing_status=timing_after,
+                                audit_scope=route_capture(artifacts, True) if args.prefix_timeline else None,
                             )
                         )
                 except Exception as exc:
