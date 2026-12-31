@@ -35,8 +35,8 @@ class Frame:
     next_route_ids: np.ndarray | None = None
 
 
-def select_prefetch(predicted_ids, probabilities, before):
-    """Replay GuardRanking::select, with native double arithmetic and stable ties."""
+def prefetch_priority(predicted_ids, probabilities, before):
+    """Return GuardRanking::select priority before native ID sorting for transfer."""
     peak, evidence = {}, {}
     for ids, scores in zip(predicted_ids, probabilities, strict=True):
         cutoff = float(scores[audit.TOP_K])
@@ -49,11 +49,16 @@ def select_prefetch(predicted_ids, probabilities, before):
             evidence.setdefault(expert, 0.0)
             if value > cutoff:
                 evidence[expert] += 1.0 - cutoff / value
-    # With <= CAP cold candidates the native peak-only sort selects the same set.
+    # With <= CAP cold candidates the native code uses peak-only priority.
     if len(peak) <= CAP:
-        return frozenset(peak)
+        return tuple(sorted(peak, key=lambda e: -peak[e]))
     ranked = sorted(peak, key=lambda e: (-evidence[e], -peak[e]))
-    return frozenset(ranked[:CAP])
+    return tuple(ranked[:CAP])
+
+
+def select_prefetch(predicted_ids, probabilities, before):
+    """Replay the fixed-cap selection as an unordered set."""
+    return frozenset(prefetch_priority(predicted_ids, probabilities, before))
 
 
 def _load_step(path, end):

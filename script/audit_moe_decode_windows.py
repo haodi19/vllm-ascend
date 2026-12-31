@@ -170,6 +170,7 @@ def map_stages(visits, stages):
         _, ready, up, down, _, _, last = stages[index]
         if visit["prefetch"] and visit["prefetch"][-1][1] > up[0]:
             raise ValueError("prefetch not complete at first GMM")
+        visit["stage_index"] = index
         visit["finished"] = last[1]
         if len(visit["dm"]) <= TAIL:
             continue

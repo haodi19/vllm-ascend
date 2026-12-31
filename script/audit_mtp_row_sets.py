@@ -70,7 +70,7 @@ def screen(frame, tail, mode):
     return counts
 
 
-def confirmed(frame, size, order):
+def confirmed_priority(frame, size, order):
     """Break ties using the existing input-only scores, never observed later rows."""
     first = {}
     for row, ids in enumerate(frame.next_route_ids[:size]):
@@ -87,7 +87,11 @@ def confirmed(frame, size, order):
             if score > cutoff:
                 margin[expert] += 1 - cutoff / float(score)
     ranked = sorted(first, key=lambda e: (first[e] if order == ROW else 0, -margin[e], -peak[e], e))
-    return frozenset(ranked[:CAP])
+    return tuple(ranked[:CAP])
+
+
+def confirmed(frame, size, order):
+    return frozenset(confirmed_priority(frame, size, order))
 
 
 def remaining(frame, chosen):
